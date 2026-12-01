@@ -17,7 +17,7 @@ output = "../../target/reference/html"
 # next generator run would overwrite the file it pointed at. The doc
 # block in `libs/` is what anyone should be editing.
 [site]
-url = "https://zuri-lang.github.io/zuri/reference/"
+url = "https://zurilang.org/reference/"
 repository = "https://github.com/zuri-lang/zuri"
 logo = "../site/zuri-butterfly.svg"
 favicon = "../site/zuri-butterfly.svg"

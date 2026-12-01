@@ -12,13 +12,13 @@
 </p>
 
 <p align="center">
-  <a href="https://zuri-lang.github.io/zuri/">Website</a>
+  <a href="https://zurilang.org/">Website</a>
   &nbsp;&middot;&nbsp;
   <a href="#install">Install</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://zuri-lang.github.io/zuri/book">The Book</a>
+  <a href="https://zurilang.org/book/">The Book</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://zuri-lang.github.io/zuri/reference">Standard Library</a>
+  <a href="https://zurilang.org/reference/">Standard Library</a>
   &nbsp;&middot;&nbsp;
   <a href="LICENSE">BSD 2-Clause</a>
 </p>
@@ -35,13 +35,13 @@ machines that don't have Zuri installed.
 On Linux and macOS:
 
 ```sh
-curl -fsSL https://zuri-lang.github.io/zuri/install.sh | sh
+curl -fsSL https://zurilang.org/install.sh | sh
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-powershell -c "irm https://zuri-lang.github.io/zuri/install.ps1 | iex"
+powershell -c "irm https://zurilang.org/install.ps1 | iex"
 ```
 
 Prebuilt releases are available for Linux and macOS on x86-64 and ARM,
@@ -247,16 +247,16 @@ this.
 
 ## Documentation
 
-- [**The Zuri Programming Language**](https://zuri-lang.github.io/zuri/book)
+- [**The Zuri Programming Language**](https://zurilang.org/book/)
   is the main guide. It starts with installation and goes all the way to
   publishing packages, and its appendices cover the keywords, the
   operators and every method of the built-in types.
-- [**The Zuri Standard Library**](https://zuri-lang.github.io/zuri/reference)
+- [**The Zuri Standard Library**](https://zurilang.org/reference/)
   is the API reference for every module. It's generated from the doc
   comments in the library source, so it always matches the code.
 
 Both live in [`docs/`](docs) and are published on the
-[website](https://zuri-lang.github.io/zuri/). To build and browse them
+[website](https://zurilang.org/). To build and browse them
 locally, you need `cargo`:
 
 ```console

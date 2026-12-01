@@ -20,7 +20,7 @@ this page.
 ## Linux and macOS
 
 ```console
-$ curl -fsSL https://zuri-lang.github.io/zuri/install.sh | sh
+$ curl -fsSL https://zurilang.org/install.sh | sh
 Downloading zuri 0.1.0 for x86_64-unknown-linux-gnu
 Installed zuri 0.1.0 in /home/ada/.zuri/runtime
 Added /home/ada/.zuri/bin to PATH in /home/ada/.bashrc
@@ -54,7 +54,7 @@ use the GNU C library.
 To pass options to the installer, put them after `sh -s --`:
 
 ```console
-$ curl -fsSL https://zuri-lang.github.io/zuri/install.sh | sh -s -- --version 0.2.0
+$ curl -fsSL https://zurilang.org/install.sh | sh -s -- --version 0.2.0
 ```
 
 | Option | What it does |
@@ -68,7 +68,7 @@ $ curl -fsSL https://zuri-lang.github.io/zuri/install.sh | sh -s -- --version 0.
 In PowerShell:
 
 ```console
-> powershell -c "irm https://zuri-lang.github.io/zuri/install.ps1 | iex"
+> powershell -c "irm https://zurilang.org/install.ps1 | iex"
 ```
 
 The Windows installer performs the same checks and installs Zuri into
@@ -81,7 +81,7 @@ On Windows, the options are parameters. To use them, run the installer as a
 script block:
 
 ```console
-> & ([scriptblock]::Create((irm https://zuri-lang.github.io/zuri/install.ps1))) -Version 0.2.0
+> & ([scriptblock]::Create((irm https://zurilang.org/install.ps1))) -Version 0.2.0
 ```
 
 `-Version`, `-Prerelease` and `-NoModifyPath` work like the options

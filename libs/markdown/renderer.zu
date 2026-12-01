@@ -23,7 +23,7 @@
  * }
  *
  * var md = markdown({ renderer: NewTabLinks })
- * echo md.render('[Zuri](https://zuri-lang.github.io/zuri/)')
+ * echo md.render('[Zuri](https://zurilang.org/)')
  * ```
  *
  * Inside a method, `write()` adds markup unchanged, `text()` adds

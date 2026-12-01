@@ -1,11 +1,11 @@
 #!/bin/sh
 # Installs Zuri on Linux or macOS from its published releases.
 #
-#   curl -fsSL https://zuri-lang.github.io/zuri/install.sh | sh
+#   curl -fsSL https://zurilang.org/install.sh | sh
 #
 # Options go after `sh -s --`:
 #
-#   curl -fsSL https://zuri-lang.github.io/zuri/install.sh | sh -s -- --version 0.2.0
+#   curl -fsSL https://zurilang.org/install.sh | sh -s -- --version 0.2.0
 #
 #   --version <version>  the release to install; the newest one by default
 #   --prerelease         consider pre-releases when picking the newest
@@ -150,7 +150,7 @@ detect_target() {
       ;;
     Darwin) system='apple-darwin' ;;
     MINGW* | MSYS* | CYGWIN*)
-      fail 'on Windows, install from PowerShell: irm https://zuri-lang.github.io/zuri/install.ps1 | iex'
+      fail 'on Windows, install from PowerShell: irm https://zurilang.org/install.ps1 | iex'
       ;;
     *) fail "there is no Zuri release for $(uname -s)" ;;
   esac
