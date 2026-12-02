@@ -1,0 +1,372 @@
+#!-- part of the http module
+
+/**
+ * @module http.oauth2.token
+ *
+ * `Token`, what a token endpoint hands back, and `DeviceAuthorization`,
+ * what a device authorization endpoint hands back.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import .errors { OAuthError, TokenError }
+
+# The fields of a token response that `Token` has a field for. Anything
+# else the server sent goes in `extra`.
+var _KNOWN = [
+  'access_token',
+  'token_type',
+  'refresh_token',
+  'expires_in',
+  'scope',
+  'id_token',
+]
+
+/**
+ * An access token, with what came with it: a refresh token, an expiry,
+ * the scopes granted and, from an OpenID Connect provider, an ID token
+ * and its checked claims.
+ *
+ * A `Token` can be passed as the `auth` of an `HttpClient` or of a
+ * single request, which sends it as a bearer token. To have it renewed
+ * when it expires, pass `Client.bearer(token)` instead.
+ *
+ * A session holds JSON only, so keep a token there with `to_dict()`, and
+ * read it back with `Token.from_dict()`.
+ *
+ * Printing a token never shows the token itself.
+ *
+ * @printable
+ */
+class Token {
+
+  /**
+   * The access token.
+   * @type string
+   */
+  var access_token
+
+  /**
+   * The token type, which is `'Bearer'` for nearly every provider.
+   * @type string
+   */
+  var token_type = 'Bearer'
+
+  /**
+   * The refresh token, or `nil` when the server didn't issue one.
+   * @type ?string
+   */
+  var refresh_token
+
+  /**
+   * When the access token expires, in seconds since the epoch, or `nil`
+   * when the server didn't say.
+   * @type ?number
+   */
+  var expires_at
+
+  /**
+   * The scopes the token was granted.
+   * @type list
+   */
+  var scopes = []
+
+  /**
+   * The OpenID Connect ID token, as the server sent it, or `nil`.
+   * @type ?string
+   */
+  var id_token
+
+  /**
+   * The ID token's claims, once they've been checked, or `nil` when
+   * there's no ID token.
+   * @type ?dict
+   */
+  var claims
+
+  /**
+   * Everything else the server sent with the token.
+   * @type dict
+   */
+  var extra = {}
+
+  /**
+   * @param dict fields: the fields above, by name
+   * @throws OAuthError if `access_token` is missing
+   */
+  @new(fields: dict) {
+    var access_token = fields.get('access_token', nil)
+
+    if !is_string(access_token) or access_token.is_empty() {
+      raise OAuthError('a token needs an access_token')
+    }
+
+    self.access_token = access_token
+    self.token_type = fields.get('token_type', 'Bearer') or 'Bearer'
+    self.refresh_token = fields.get('refresh_token', nil)
+    self.expires_at = fields.get('expires_at', nil)
+    self.scopes = fields.get('scopes', []) or []
+    self.id_token = fields.get('id_token', nil)
+    self.claims = fields.get('claims', nil)
+    self.extra = fields.get('extra', {}) or {}
+  }
+
+  /**
+   * Builds a token from a token endpoint's response, as RFC 6749 §5.1
+   * describes it.
+   *
+   * @param dict body: the decoded response
+   * @param ?list requested: the scopes asked for, which RFC 6749 says
+   *    were granted when the response doesn't list any
+   * @returns Token
+   * @throws TokenError if the response has no access token
+   */
+  static from_response(body: dict, requested: ?list) {
+    var access_token = body.get('access_token', nil)
+
+    if !is_string(access_token) or access_token.is_empty() {
+      raise TokenError('the token response has no access_token')
+    }
+
+    var fields = {
+      access_token,
+      token_type: _token_type(body.get('token_type', nil)),
+      refresh_token: _text(body.get('refresh_token', nil)),
+      id_token: _text(body.get('id_token', nil)),
+      expires_at: nil,
+      scopes: requested == nil ? [] : requested.clone(),
+      extra: {},
+    }
+
+    # Some servers send expires_in as a string.
+    var lifetime = body.get('expires_in', nil)
+
+    if is_string(lifetime) and lifetime.match('/^[0-9]+$/') {
+      lifetime = lifetime.to_number()
+    }
+
+    if is_number(lifetime) and lifetime >= 0 {
+      fields['expires_at'] = (time() + lifetime).floor()
+    }
+
+    var scope = body.get('scope', nil)
+
+    if is_string(scope) {
+      fields['scopes'] = _split_scopes(scope)
+    }
+
+    for name, value in body {
+      if !_KNOWN.contains(name) {
+        fields.extra[name] = value
+      }
+    }
+
+    return Token(fields)
+  }
+
+  /**
+   * Builds a token from what `to_dict()` returned.
+   *
+   * @param dict data
+   * @returns Token
+   * @throws OAuthError if `data` has no access token
+   */
+  static from_dict(data: dict) {
+    return Token(data)
+  }
+
+  /**
+   * The token as a dictionary of plain values, ready to keep in a
+   * session or a database.
+   *
+   * @returns dict
+   */
+  to_dict() {
+    return {
+      access_token: self.access_token,
+      token_type: self.token_type,
+      refresh_token: self.refresh_token,
+      expires_at: self.expires_at,
+      scopes: self.scopes.clone(),
+      id_token: self.id_token,
+      claims: self.claims == nil ? nil : self.claims.clone(),
+      extra: self.extra.clone(),
+    }
+  }
+
+  /**
+   * Whether the access token has expired, or will within `leeway`
+   * seconds. A token whose expiry isn't known never has.
+   *
+   * @param ?number leeway: defaults to `0`
+   * @returns bool
+   */
+  is_expired(leeway: ?number) {
+    if self.expires_at == nil {
+      return false
+    }
+
+    return time() + (leeway == nil ? 0 : leeway) >= self.expires_at
+  }
+
+  /**
+   * Whether the token was granted `scope`.
+   *
+   * @param string scope
+   * @returns bool
+   */
+  has_scope(scope: string) {
+    return self.scopes.contains(scope)
+  }
+
+  /**
+   * Adds the token to an outgoing request's `Authorization` header.
+   * `HttpClient` calls this for a token passed as `auth`.
+   *
+   * @param HttpRequest request
+   * @throws OAuthError if the token isn't a bearer token
+   */
+  authorize(request) {
+    if self.token_type.lower() != 'bearer' {
+      raise OAuthError(
+        "a '${self.token_type}' token can't be sent as a bearer token",
+      )
+    }
+
+    request.headers.set('Authorization', 'Bearer ${self.access_token}')
+  }
+
+  /**
+   * Returns `false`: a token on its own can't be renewed. `HttpClient`
+   * calls this when a response is a `401`.
+   *
+   * @param HttpResponse response
+   * @returns bool
+   */
+  retry(response) {
+    return false
+  }
+
+  to_string() {
+    var expiry = self.expires_at == nil
+        ? 'no expiry'
+        : 'expires at ${self.expires_at}'
+
+    return '<Token ${self.token_type}, ${expiry}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * What a device authorization endpoint hands back (RFC 8628): the code
+ * a person types on another device, and where they type it.
+ *
+ * Show `user_code` and `verification_uri`, or `verification_uri_complete`
+ * when there is one, then pass this to `Client.wait_for_device()`.
+ *
+ * @printable
+ */
+class DeviceAuthorization {
+
+  /**
+   * The code the client polls the token endpoint with. Unlike
+   * `user_code`, it's never shown to the person.
+   * @type string
+   */
+  var device_code
+
+  /**
+   * The code the person types.
+   * @type string
+   */
+  var user_code
+
+  /**
+   * Where the person goes to type the code.
+   * @type string
+   */
+  var verification_uri
+
+  /**
+   * A link with the code already in it, or `nil` when the server
+   * doesn't offer one.
+   * @type ?string
+   */
+  var verification_uri_complete
+
+  /**
+   * When the codes expire, in seconds since the epoch.
+   * @type number
+   */
+  var expires_at
+
+  /**
+   * How many seconds to wait between polls.
+   * @type number
+   */
+  var interval = 5
+
+  /**
+   * @param dict body: the decoded response of the device authorization
+   *    endpoint
+   * @throws TokenError if the response is missing a field RFC 8628
+   *    requires
+   */
+  @new(body: dict) {
+    for name in ['device_code', 'user_code', 'verification_uri'] {
+      if !is_string(body.get(name, nil)) {
+        raise TokenError('the device authorization response has no ${name}')
+      }
+    }
+
+    self.device_code = body.device_code
+    self.user_code = body.user_code
+    self.verification_uri = body.verification_uri
+    self.verification_uri_complete = _text(
+      body.get('verification_uri_complete', nil),
+    )
+
+    var lifetime = body.get('expires_in', 1800)
+    var interval = body.get('interval', 5)
+
+    self.expires_at = time() + (is_number(lifetime) ? lifetime : 1800)
+    self.interval = is_number(interval) and interval > 0 ? interval : 5
+  }
+
+  to_string() {
+    return '<DeviceAuthorization ${self.user_code} at ${self.verification_uri}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# RFC 6749 §7.1 names the type case-insensitively, and most servers
+# write it in lower case. It's kept as `Bearer` when it's that type.
+def _token_type(value) {
+  if !is_string(value) or value.is_empty() {
+    return 'Bearer'
+  }
+
+  return value.lower() == 'bearer' ? 'Bearer' : value
+}
+
+def _text(value) {
+  return is_string(value) and !value.is_empty() ? value : nil
+}
+
+def _split_scopes(value) {
+  var scopes = []
+
+  for part in value.split(' ') {
+    if !part.is_empty() {
+      scopes.append(part)
+    }
+  }
+
+  return scopes
+}

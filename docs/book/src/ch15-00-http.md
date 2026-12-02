@@ -526,6 +526,24 @@ to. If the response redirects to a different scheme, host or port, the
 credentials are dropped. Otherwise, a redirect to a host chosen by someone
 else would be a way to collect your `Authorization` header.
 
+To send the same credentials with every request, set them on the client:
+
+```zuri,ignore
+var api = http.client('https://api.example.com', {
+  auth: ['bearer', token],
+})
+```
+
+A request's own `auth` replaces the client's.
+
+Credentials that change, such as an OAuth token that has to be renewed, can
+be given as an object with two methods. `authorize(request)` is called
+before each request is sent, and sets whatever headers the scheme needs.
+`retry(response)` is called when a response is a `401`, and returns `true`
+when it has new credentials worth one more attempt. The request is then
+sent once more, and only once. The tokens that `http.oauth2` hands out work this way. See
+[OAuth 2.0](#oauth-20).
+
 ### Redirects
 
 Redirects are followed by default, up to `max_redirects` (10 by default),
@@ -2235,9 +2253,9 @@ server.use(http.csrf())
 
 ### How a Request Is Judged
 
-Requests that only read, `GET`, `HEAD`, `OPTIONS` and `TRACE`, always pass.
-For any other method, and for a WebSocket handshake, the middleware decides
-in this order:
+A `GET`, `HEAD`, `OPTIONS` or `TRACE` request only reads, so it always
+passes. For any other method, and for a WebSocket handshake, the middleware
+decides in this order:
 
 1. A path in `exempt` passes.
 2. A request carrying `Authorization: Bearer` passes. A browser never adds
@@ -2331,8 +2349,8 @@ being listed, so an API authenticated that way needs no exemption.
 A WebSocket handshake is a `GET`, but a page on another site can still open
 a socket to your server, and the browser sends your visitor's cookies with
 the handshake when their `SameSite` setting allows it. `csrf()` applies the
-origin check to every handshake. A handshake is never asked for a token, because the browser's
-WebSocket API can't send one.
+origin check to every handshake. It never asks a handshake for a token,
+because the browser's WebSocket API can't send one.
 
 ### When a Request Is Refused
 
@@ -2345,7 +2363,7 @@ server.use(
     tokens: true,
     on_reject: @(request, response, reason) {
       echo 'refused ${request.method} ${request.path}: ${reason}'
-      response.html('<p>That form has expired. Reload the page and send it again.</p>')
+      response.html('<p>That form has expired. Reload the page.</p>')
     },
   }),
 )
@@ -2370,7 +2388,7 @@ rewrites `Host`, list your public origin in `origins`.
 An origin that `middleware.cors()` allows to send credentials, such as a
 front end on its own subdomain, has to be listed in `origins` too. `cors()`
 decides whether a script may read your response, and `csrf()` decides
-whether the request may act at all.
+whether the request may change anything.
 
 ```zuri
 server.use(
@@ -2387,6 +2405,325 @@ server.use(http.csrf({ origins: ['https://app.example.com'] }))
 | `field` | `'_csrf'` | The form field a token is read from |
 | `header` | `'X-CSRF-Token'` | The header a token is read from |
 | `on_reject` | `nil` | A function of `(request, response, reason)` that writes the response to a refused request |
+
+## OAuth 2.0
+
+OAuth 2.0 is how an application gets permission to act for someone at
+another service, and OpenID Connect builds sign-in on top of it. With
+`http.oauth2`, an application can:
+
+- Sign visitors in through a provider such as Google or GitHub
+- Call an API with a visitor's token, or with a token of its own
+- Sign in from a command-line tool, which has no page to redirect to
+- Check the access tokens that its own API receives
+
+It's a separate import, so a program that doesn't use it never loads it, or
+the `jwt` module it uses to check tokens:
+
+```zuri
+import http.oauth2
+```
+
+The module doesn't include an authorization server, the service that
+issues tokens. That needs accounts, consent screens and key management, and
+belongs in an application of its own.
+
+### Signing In with a Provider
+
+A provider that supports OpenID Connect publishes its endpoints, and
+`oauth2.discover()` reads them:
+
+```zuri,ignore
+import env
+import http
+import http.oauth2
+
+var google = oauth2.discover('https://accounts.google.com', {
+  client_id: env.require('GOOGLE_CLIENT_ID'),
+  client_secret: env.require('GOOGLE_CLIENT_SECRET'),
+  redirect_uri: 'https://app.example.com/auth/google/callback',
+  scopes: ['openid', 'email'],
+})
+
+var server = http.server(3000)
+
+server.use(http.session({ secret: env.require('SESSION_SECRET') }))
+
+server.get('/auth/google', @(request, response) {
+  google.redirect(request, response)
+})
+
+server.get('/auth/google/callback', @(request, response) {
+  var token = google.callback(request)
+
+  request.session().regenerate()
+  request.session().set('account', account_for(token.claims['sub']))
+  response.redirect('/')
+})
+```
+
+`redirect()` sends the visitor to the provider, and keeps what checking
+their return needs in their session. `callback()` checks the parameters the
+provider sent them back with, exchanges the code for a token, and returns
+the token. Call `regenerate()` once the visitor is signed in, for the reason
+[Signing In](#signing-in) gives.
+
+The sign-in in progress lives in the session, so it needs `http.session()`,
+and the session cookie has to come back with the visitor. A `same_site` of
+`'Lax'`, the default, allows that. `'Strict'` doesn't, because the browser
+doesn't send a strict cookie on a redirect from another site.
+
+`discover()` fetches the provider's metadata when it's called, so a provider
+that can't be reached stops the program with a clear error when it starts.
+Build the client in `setup` when the server runs on several workers. For a
+provider that doesn't publish metadata, `oauth2.client()` takes the
+endpoints directly:
+
+```zuri
+import http.oauth2
+
+var github = oauth2.client({
+  authorization_url: 'https://github.com/login/oauth/authorize',
+  token_url: 'https://github.com/login/oauth/access_token',
+  client_id: 'the id GitHub gave you',
+  client_secret: 'the secret GitHub gave you',
+  redirect_uri: 'https://app.example.com/auth/github/callback',
+  scopes: ['read:user'],
+})
+```
+
+A call to the provider waits for its answer, so a handler that makes one,
+such as a callback exchanging its code, holds its worker until the answer
+comes.
+
+### What the Callback Checks
+
+A forged callback is how an attacker would sign a visitor into the
+attacker's own account, or trick your server into using a code it never
+asked for. `callback()` refuses one before it exchanges anything:
+
+- The `state` has to be one this server sent from this session, and each one
+  is used once. A visitor can have several sign-ins in progress, one per tab.
+- The sign-in has to have been started by the same client. An application
+  with two providers can't have one provider's callback finish the other's
+  sign-in.
+- The visitor has ten minutes to come back.
+- When the provider names itself in an `iss` parameter (RFC 9207), it has to
+  be the provider the visitor was sent to. A provider that says in its
+  metadata that it always sends `iss` has to send it.
+- The code can only be exchanged together with its PKCE verifier, which
+  never passes through the browser.
+
+A request to the token endpoint never follows a redirect. It carries the
+code and your client secret, and a redirect would send them on to wherever
+it pointed. Every endpoint has to use `https`, except on this machine's
+loopback addresses.
+
+Each failure raises its own error, and all of them descend from
+`oauth2.OAuthError`:
+
+| Error | Raised when |
+| --- | --- |
+| `AuthorizationError` | The provider sent the visitor back with an error, such as `access_denied` when they declined |
+| `CallbackError` | The callback doesn't belong to a sign-in that this client started in this session |
+| `TokenError` | The token endpoint refused, such as `invalid_grant` for a code that was already used |
+| `IdTokenError` | The ID token failed a check |
+
+Each carries the provider's `error` code and `description`. A description
+is the provider's text, so log it and show the visitor something of your
+own:
+
+```zuri,ignore
+server.get('/auth/google/callback', @(request, response) {
+  var token
+
+  catch {
+    token = google.callback(request)
+  } as error
+
+  if instance_of(error, oauth2.AuthorizationError) {
+    response.redirect('/?declined=1')
+    return
+  }
+
+  if error {
+    raise error
+  }
+
+  request.session().regenerate()
+  request.session().set('account', account_for(token.claims['sub']))
+  response.redirect('/')
+})
+```
+
+### OpenID Connect
+
+When the scopes include `openid`, the provider sends an ID token along with
+the access token. `callback()` makes the checks that OpenID Connect Core
+§3.1.3.7 lists:
+
+- The signature, with the key the token names in the provider's published
+  key set. RS256 is what most providers use, and ES256, EdDSA and the PS
+  algorithms are accepted too. An HMAC algorithm is accepted only from a
+  client with a secret, which is its key. An unsigned token never is.
+- The issuer, the audience, and `azp` when there's more than one audience
+- The expiry and the time it was issued, with `clock_tolerance` seconds
+  allowed for clocks that differ
+- The `nonce`, which has to be the one this sign-in sent
+
+The checked claims are on the token, as `token.claims`. Use `sub`, which is
+the provider's permanent identifier for the account, to find the visitor's
+account. An email address can change hands.
+
+`userinfo()` asks the provider for the rest of what it holds about the
+visitor. An answer about a different account from the one in the ID token
+is refused.
+
+### Keeping a Token
+
+A session holds JSON only, so keep a token there as a dictionary:
+
+```zuri,ignore
+request.session().set('github', token.to_dict())
+
+var token = oauth2.Token.from_dict(request.session().get('github'))
+```
+
+The dictionary holds the access token and the refresh token, so keep it
+where only your server can read it. Printing a `Token` never shows either.
+
+### Calling an API with a Token
+
+A token can be the `auth` of a client or of a single request:
+
+```zuri,ignore
+var me = http.get('https://api.github.com/user', { auth: token }).as_dict()
+```
+
+Access tokens expire. `bearer()` renews one with its refresh token shortly
+before it does, or when the API refuses it with a `401`. Pass `on_refresh`
+to keep each new token:
+
+```zuri,ignore
+var api = http.client('https://api.github.com', {
+  auth: github.bearer(token, {
+    on_refresh: @(fresh) {
+      request.session().set('github', fresh.to_dict())
+    },
+  }),
+})
+```
+
+A refresh token that the provider has revoked raises a `TokenError` with
+the code `invalid_grant` from the request that needed it. The visitor has
+to sign in again.
+
+### Calling an API as the Application
+
+An application calling another service as itself, with no visitor
+involved, uses the client credentials grant. `credentials()` gets a token
+on the first request and a new one when it expires:
+
+```zuri,ignore
+var billing = http.client('https://billing.internal', {
+  auth: issuer.credentials({ scopes: ['invoices:read'] }),
+})
+```
+
+`client_credentials()` gets a single token, for when you want to manage it
+yourself. Each worker of `http.serve()` gets its own tokens, just as each
+keeps its own `rate_limit()` counts.
+
+### Command-Line Tools
+
+A command-line tool has no page for the provider to redirect to. The device
+flow (RFC 8628) shows the person a code to enter in a browser, on this
+machine or any other, and waits for them to approve it:
+
+```zuri,ignore
+var device = cli.device_authorization()
+
+echo 'Open ${device.verification_uri} and enter ${device.user_code}'
+
+var token = cli.wait_for_device(device)
+```
+
+`wait_for_device()` polls no more often than the provider allows, and slows
+down when the provider tells it to. A person who declines raises a
+`TokenError` with the code
+`access_denied`, and codes that expire raise one with `expired_token`. A
+tool that runs on other people's machines can't keep a secret, so register
+it as a public client and leave `client_secret` out.
+
+### Protecting an API
+
+An API that accepts access tokens checks them with
+`middleware.jwt_auth()`, which handles the `Authorization` header, the
+scopes and the RFC 6750 challenges. `http.oauth2` gives it a verifier for
+each kind of token.
+
+Tokens that are JWTs, as RFC 9068 describes, are checked against the
+issuer's published keys:
+
+```zuri,ignore
+server.use(
+  middleware.jwt_auth(
+    oauth2.jwt_verifier('https://login.example.com', { audience: 'orders' }),
+    { scopes: ['orders:read'] },
+  ),
+)
+```
+
+`audience` is required, so that a token the same issuer made for another of
+its APIs is refused. The issuer's keys are fetched when the first token
+arrives, and again when a token names a key that's new, at most once a
+minute.
+
+Tokens that only the issuer can read are checked by asking it, with token
+introspection (RFC 7662). Your API needs its own registration with the
+issuer to ask:
+
+```zuri,ignore
+var issuer = oauth2.discover('https://login.example.com', {
+  client_id: 'orders-api',
+  client_secret: env.require('ORDERS_API_SECRET'),
+})
+
+server.use(middleware.jwt_auth(issuer.introspector()))
+```
+
+An answer for an active token is kept for a minute, so a client making many
+requests doesn't cost a round trip each. A token revoked in that minute is
+still accepted until the answer expires. Pass `{ cache_for: 0 }` to ask
+about every request.
+
+### Revoking a Token
+
+When a visitor signs out, tell the provider their token is no longer
+needed:
+
+```zuri,ignore
+github.revoke(token)
+```
+
+For a token with a refresh token, `revoke()` revokes the refresh token,
+which ends the grant and the access tokens issued under it.
+
+### Client Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `client_id` | required | The client's identifier at the provider |
+| `client_secret` | `nil` | The client's secret. Leave it out for a public client, such as a command-line tool. |
+| `redirect_uri` | `nil` | Where the provider sends a visitor back to, as registered with it |
+| `scopes` | `[]` | The scopes asked for when a call doesn't name its own |
+| `issuer` | from `discover()` | The provider's issuer identifier, which ID tokens are checked against |
+| `authorization_url`, `token_url`, `revocation_url`, `introspection_url`, `userinfo_url`, `device_authorization_url`, `jwks_url` | from `discover()` | The provider's endpoints. Each is needed only by the calls that use it. |
+| `token_auth_method` | `client_secret_basic` with a secret, `none` without | `client_secret_basic`, `client_secret_post`, `private_key_jwt` or `none` |
+| `signer` | `nil` | For `private_key_jwt`, an object with `sign(payload, options)`, such as a `jwt.Signer` holding the client's private key |
+| `pkce` | `true` | Whether sign-ins use PKCE. Turn it off only for a provider that refuses it. |
+| `clock_tolerance` | `60` | Seconds of difference allowed between your clock and the provider's |
+| `http_client` | a new one | The `HttpClient` that talks to the provider, for a proxy, a certificate authority or timeouts |
 
 ## TLS
 
@@ -2878,6 +3215,7 @@ them explicitly, because other implementations would accept each of these:
 | `http.session` | `Session`, `SessionStore`, `FileStore`, `MemoryStore` |
 | `http.session.sql` | `SqlStore`, for sessions stored in a database |
 | `http.csrf` | `csrf()`, the middleware against cross-site request forgery, and `CsrfError` |
+| `http.oauth2` | OAuth 2.0 and OpenID Connect: `Client`, `Token`, `BearerAuth`, `JwtVerifier`, `Introspector` |
 | `http.request` | `HttpRequest`, and encoding and decoding query strings |
 | `http.response` | `HttpResponse` |
 | `http.router` | `Router`, `Route`, `RouteMatch` |
@@ -2900,10 +3238,12 @@ Two other standard library modules work with this one without it depending
 on either of them. `HttpRequest.validate()` accepts a schema from
 `validate`, and `middleware.jwt_auth()` accepts a verifier from `jwt`. Both
 rely on duck typing, so a server that doesn't use them never loads either
-module.
+module. `http.oauth2` does use `jwt`, to check ID tokens and access tokens,
+which is why it's an import of its own.
 
 Every error this module raises descends from `HttpError`:
 `ProtocolError` for a malformed message, `ConnectionError` for a
 connection that failed, `TimeoutError`, `TooLargeError`,
 `TooManyRedirectsError`, `StatusError`, `UnsupportedProtocolError`,
-`SessionError` and `CsrfError`.
+`SessionError`, `CsrfError`, and `OAuthError` with the errors `http.oauth2`
+raises under it.

@@ -196,6 +196,7 @@ class.
 | `http.session` | Server-side sessions, and the stores that keep them |
 | `http.session.sql` | Keeping sessions in a relational database |
 | `http.csrf` | Refusing forged cross-site requests |
+| `http.oauth2` | OAuth 2.0 and OpenID Connect, for clients and for APIs |
 | `http.body` | Reading and writing message bodies |
 | `http.multipart` | `multipart/form-data`, including file uploads |
 | `http.files` | Serving files from disk, with ranges and caching |

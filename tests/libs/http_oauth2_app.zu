@@ -1,0 +1,719 @@
+/**
+ * Helper module for `tests/libs/http_oauth2.zu` - a small OAuth 2.0 and
+ * OpenID Connect provider for the test to sign in against, in its own
+ * file because a spawned isolate resolves a function by module binding
+ * and a closure holding an imported module cannot cross the boundary.
+ *
+ * It serves discovery, authorization, token, key set, userinfo,
+ * introspection, revocation and device endpoints, and an API that
+ * accepts the access tokens it issued. `POST /control` sets switches
+ * that make it misbehave in the ways the test checks for, and
+ * `GET /stats` reports what it has been asked.
+ */
+
+import http
+import http.util
+
+import base64
+import crypto
+import hash
+import jwt
+
+# Binds first, so the port can be reported, and then serves on the
+# connection loop, since the test talks to the provider through several
+# clients at once and each keeps its connection open.
+def _run(server, port_channel) {
+  server.bind()
+  port_channel.send(server.address().to_string())
+  server.listen()
+}
+
+def _b64url(source) {
+  var text = base64.encode(source)
+
+  return text
+      .replace('+', '-', false)
+      .replace('/', '_', false)
+      .replace('=', '', false)
+}
+
+def _der(pem) {
+  var body = ''
+
+  for line in pem.trim().split('\n') {
+    if !line.starts_with('-----') {
+      body += line.trim()
+    }
+  }
+
+  return base64.decode(body)
+}
+
+# One DER element at `offset`: its tag, its length, and where its value
+# starts.
+def _element(der, offset) {
+  var length = der[offset + 1]
+  var start = offset + 2
+
+  if length & 0x80 != 0 {
+    var count = length & 0x7f
+
+    length = 0
+
+    iter var i = 0; i < count; i++ {
+      length = length * 256 + der[start + i]
+    }
+
+    start += count
+  }
+
+  return [der[offset], length, start]
+}
+
+# The modulus and exponent of an RSA public key, as a JWK carries them.
+def _rsa_numbers(pem) {
+  var der = _der(pem)
+  var outer = _element(der, 0)
+  var algorithm = _element(der, outer[2])
+  var bits = _element(der, algorithm[2] + algorithm[1])
+  var key = _element(der, bits[2] + 1)
+  var n = _element(der, key[2])
+  var e = _element(der, n[2] + n[1])
+
+  var modulus = der[n[2], n[2] + n[1]]
+
+  while modulus.length() > 1 and modulus[0] == 0 {
+    modulus = modulus[1,]
+  }
+
+  return { n: _b64url(modulus), e: _b64url(der[e[2], e[2] + e[1]]) }
+}
+
+def _ec_point(pem) {
+  var point = _der(pem)[26,]
+
+  return { x: _b64url(point[1, 33]), y: _b64url(point[33, 65]) }
+}
+
+def _random(prefix) {
+  return prefix + _b64url(crypto.random_bytes(18))
+}
+
+def _error(response, status, code) {
+  response.json({ error: code, error_description: 'refused: ${code}' }, status)
+}
+
+/**
+ * The provider.
+ *
+ * @param Channel port_channel
+ */
+def provider(port_channel) {
+  var server = http.HttpServer(0, '127.0.0.1')
+
+  var rsa = crypto.rsa.generate(2048)
+  var ec = crypto.ecdsa.generate('P-256')
+  var rotated = crypto.ecdsa.generate('P-256')
+
+  var rsa_jwk = _rsa_numbers(rsa.public_pem)
+  rsa_jwk.extend({ kty: 'RSA', kid: 'rsa', use: 'sig', alg: 'RS256' })
+
+  var ec_jwk = _ec_point(ec.public_pem)
+  ec_jwk.extend({ kty: 'EC', crv: 'P-256', kid: 'ec', use: 'sig' })
+
+  var rotated_jwk = _ec_point(rotated.public_pem)
+  rotated_jwk.extend({ kty: 'EC', crv: 'P-256', kid: 'rotated', use: 'sig' })
+
+  var clients = {
+    web: { secret: 'w:e b%secret', method: 'basic' },
+    form: { secret: 'form secret', method: 'post' },
+    cli: { secret: nil, method: 'none' },
+    signed: { secret: nil, method: 'jwt' },
+  }
+
+  var codes = {}
+  var tokens = {}
+  var refreshes = {}
+  var devices = {}
+  var settings = {}
+  var stats = {
+    token: 0,
+    jwks: 0,
+    introspect: 0,
+    api: 0,
+    client_credentials: 0,
+  }
+
+  var base = @() => 'http://' + server.address().to_string()
+
+  # The client a request to the token endpoint authenticates as, or
+  # `nil`.
+  var authenticate = @(request, form) {
+    var header = request.header('authorization', nil)
+
+    if header != nil {
+      var pair = util.parse_basic(header)
+
+      if pair == nil {
+        return nil
+      }
+
+      var id = util.percent_decode(pair[0], true)
+      var secret = util.percent_decode(pair[1], true)
+      var known = clients.get(id, nil)
+
+      if known != nil and known.method == 'basic' and known.secret == secret {
+        return id
+      }
+
+      return nil
+    }
+
+    var id = form.get('client_id', nil)
+    var known = clients.get(id, nil)
+
+    if known == nil {
+      return nil
+    }
+
+    if known.method == 'post' {
+      return form.get('client_secret', nil) == known.secret ? id : nil
+    }
+
+    if known.method == 'none' {
+      return form.contains('client_secret') ? nil : id
+    }
+
+    if known.method == 'jwt' {
+      catch {
+        jwt.verify(form.get('client_assertion', ''), settings.signed_key, {
+          algorithms: ['ES256'],
+          issuer: id,
+          subject: id,
+          audience: base() + '/token',
+        })
+      } as error {
+        return nil
+      }
+
+      if form.get('client_assertion_type', nil) !=
+          'urn:ietf:params:oauth:client-assertion-type:jwt-bearer' {
+        return nil
+      }
+
+      return id
+    }
+
+    return nil
+  }
+
+  var id_token = @(client, sub, nonce) {
+    var claims = {
+      iss: base(),
+      sub,
+      aud: client,
+      iat: time().floor(),
+      exp: time().floor() + 300,
+    }
+
+    if nonce != nil {
+      claims['nonce'] = nonce
+    }
+
+    claims.extend(settings.get('id_claims', {}))
+
+    var alg = settings.get('id_alg', 'RS256')
+    var kid = settings.get('id_kid', nil)
+
+    if alg == 'none' {
+      return jwt.sign(claims, '', {
+        algorithm: 'none',
+        allow_none: true,
+        no_timestamp: true,
+      })
+    }
+
+    if alg == 'HS256' {
+      return jwt.sign(claims, clients[client].secret, {
+        algorithm: 'HS256',
+        no_timestamp: true,
+      })
+    }
+
+    if alg == 'ES256' {
+      var key = kid == 'rotated' ? rotated.private_pem : ec.private_pem
+
+      return jwt.sign(claims, key, {
+        algorithm: 'ES256',
+        header: { kid: kid == nil ? 'ec' : kid },
+        no_timestamp: true,
+      })
+    }
+
+    return jwt.sign(claims, rsa.private_pem, {
+      algorithm: 'RS256',
+      header: { kid: kid == nil ? 'rsa' : kid },
+      no_timestamp: true,
+    })
+  }
+
+  # Issues an access token and answers the token request with it.
+  var grant = @(response, client, sub, scope, nonce, openid, refresh) {
+    var access = _random('at-')
+    var lifetime = settings.get('lifetime', 3600)
+
+    tokens[access] = {
+      client,
+      sub,
+      scope,
+      expires_at: time() + lifetime,
+      revoked: false,
+    }
+
+    var body = {
+      access_token: access,
+      token_type: 'bearer',
+      expires_in: settings.get('expires_in_string', false)
+          ? '${lifetime}'
+          : lifetime,
+    }
+
+    if !settings.get('omit_scope', false) and scope != nil {
+      body['scope'] = scope
+    }
+
+    var refresh_token = nil
+
+    if refresh {
+      refresh_token = _random('rt-')
+
+      refreshes[refresh_token] = { client, sub, scope, openid }
+      body['refresh_token'] = refresh_token
+    }
+
+    if openid {
+      body['id_token'] = id_token(client, sub, nonce)
+    }
+
+    if settings.get('token_form', false) {
+      response.content_type('application/x-www-form-urlencoded')
+      response.write(http.build_query_string(body))
+      return refresh_token
+    }
+
+    response.json(body)
+
+    return refresh_token
+  }
+
+  var metadata = @() {
+    var root = base()
+
+    return {
+      issuer: settings.get('issuer', root),
+      authorization_endpoint: root + '/authorize',
+      token_endpoint: root + '/token',
+      jwks_uri: root + '/jwks',
+      userinfo_endpoint: root + '/userinfo',
+      revocation_endpoint: root + '/revoke',
+      introspection_endpoint: root + '/introspect',
+      device_authorization_endpoint: root + '/device',
+      authorization_response_iss_parameter_supported: true,
+      id_token_signing_alg_values_supported: ['RS256', 'ES256', 'HS256'],
+      token_endpoint_auth_methods_supported: [
+        'client_secret_basic',
+        'client_secret_post',
+        'private_key_jwt',
+        'none',
+      ],
+    }
+  }
+
+  server.get('/.well-known/openid-configuration', @(request, response) {
+    if settings.get('no_oidc', false) {
+      response.status = 404
+      response.text('not here')
+      return
+    }
+
+    response.json(metadata())
+  })
+
+  server.get('/.well-known/oauth-authorization-server', @(request, response) {
+    response.json(metadata())
+  })
+
+  server.get('/authorize', @(request, response) {
+    var query = {}
+
+    for name, values in request.query {
+      query[name] = values[0]
+    }
+
+    var target = query.get('redirect_uri', '')
+    var state = query.get('state', '')
+    var joiner = target.contains('?') ? '&' : '?'
+    var iss = settings.get('iss', base())
+
+    var back = target + joiner + 'state=' + util.percent_encode(state)
+
+    if iss != 'omit' {
+      back += '&iss=' + util.percent_encode(iss)
+    }
+
+    if settings.get('deny', false) {
+      response.redirect(back + '&error=access_denied&error_description=no', 302)
+      return
+    }
+
+    if query.get('code_challenge_method', 'S256') != 'S256' {
+      response.redirect(back + '&error=invalid_request', 302)
+      return
+    }
+
+    var code = _random('code-')
+
+    codes[code] = {
+      client: query.get('client_id', nil),
+      redirect_uri: target,
+      challenge: query.get('code_challenge', nil),
+      nonce: query.get('nonce', nil),
+      scope: query.get('scope', nil),
+      used: false,
+    }
+
+    response.redirect(back + '&code=' + code, 302)
+  })
+
+  server.post('/token', @(request, response) {
+    stats['token'] = stats.token + 1
+
+    if settings.get('redirect_token', false) {
+      response.redirect(base() + '/elsewhere', 307)
+      return
+    }
+
+    if settings.get('error_200', false) {
+      response.json({ error: 'bad_verification_code' })
+      return
+    }
+
+    var form = request.form()
+    var client = authenticate(request, form)
+
+    if client == nil {
+      _error(response, 401, 'invalid_client')
+      return
+    }
+
+    var kind = form.get('grant_type', nil)
+
+    if kind == 'authorization_code' {
+      var entry = codes.get(form.get('code', ''), nil)
+
+      if entry == nil or entry.used or entry.client != client {
+        _error(response, 400, 'invalid_grant')
+        return
+      }
+
+      entry['used'] = true
+
+      if form.get('redirect_uri', nil) != entry.redirect_uri {
+        _error(response, 400, 'invalid_grant')
+        return
+      }
+
+      if entry.challenge != nil {
+        var verifier = form.get('code_verifier', '')
+
+        if _b64url(hash.sha256(verifier, true)) != entry.challenge {
+          _error(response, 400, 'invalid_grant')
+          return
+        }
+      }
+
+      var scope = entry.scope == nil ? '' : entry.scope
+      var openid = scope.split(' ').contains('openid')
+
+      grant(response, client, 'user-1', entry.scope, entry.nonce, openid, true)
+      return
+    }
+
+    if kind == 'refresh_token' {
+      var presented = form.get('refresh_token', '')
+      var entry = refreshes.get(presented, nil)
+
+      if entry == nil or entry.client != client {
+        _error(response, 400, 'invalid_grant')
+        return
+      }
+
+      var rotate = settings.get('rotate_refresh', true)
+
+      if rotate {
+        refreshes.remove(presented)
+      }
+
+      var issued = grant(
+        response,
+        client,
+        settings.get('refresh_sub', entry.sub),
+        entry.scope,
+        nil,
+        entry.openid and settings.get('refresh_id_token', false),
+        rotate,
+      )
+
+      # The new refresh token belongs to the same grant.
+      if issued != nil {
+        refreshes[issued]['openid'] = entry.openid
+      }
+
+      return
+    }
+
+    if kind == 'client_credentials' {
+      stats['client_credentials'] = stats.client_credentials + 1
+      grant(response, client, client, form.get('scope', nil), nil, false, false)
+      return
+    }
+
+    if kind == 'urn:ietf:params:oauth:grant-type:device_code' {
+      var device = devices.get(form.get('device_code', ''), nil)
+
+      if device == nil {
+        _error(response, 400, 'invalid_grant')
+        return
+      }
+
+      var script = settings.get('device_script', ['ok'])
+      var step = device.polls < script.length()
+          ? script[device.polls]
+          : script[script.length() - 1]
+
+      device['polls'] = device.polls + 1
+
+      if step != 'ok' {
+        _error(response, 400, step)
+        return
+      }
+
+      grant(response, client, 'user-2', 'read', nil, false, true)
+      return
+    }
+
+    _error(response, 400, 'unsupported_grant_type')
+  })
+
+  server.get('/jwks', @(request, response) {
+    stats['jwks'] = stats.jwks + 1
+
+    var keys = [rsa_jwk, ec_jwk]
+
+    if settings.get('publish_rotated', false) {
+      keys.append(rotated_jwk)
+    }
+
+    response.json({ keys })
+  })
+
+  # The access token a request carries, when it's live.
+  var live = @(request) {
+    var presented = request.bearer_token()
+
+    if presented == nil {
+      return nil
+    }
+
+    var entry = tokens.get(presented, nil)
+
+    if entry == nil or entry.revoked or entry.expires_at <= time() {
+      return nil
+    }
+
+    return entry
+  }
+
+  server.get('/userinfo', @(request, response) {
+    var entry = live(request)
+
+    if entry == nil {
+      response.status = 401
+      response.json({ error: 'invalid_token' }, 401)
+      return
+    }
+
+    response.json({
+      sub: settings.get('userinfo_sub', entry.sub),
+      email: 'ada@example.com',
+    })
+  })
+
+  server.post('/introspect', @(request, response) {
+    stats['introspect'] = stats.introspect + 1
+
+    var form = request.form()
+
+    if authenticate(request, form) == nil {
+      _error(response, 401, 'invalid_client')
+      return
+    }
+
+    var entry = tokens.get(form.get('token', ''), nil)
+
+    if entry == nil or entry.revoked or entry.expires_at <= time() {
+      response.json({ active: false })
+      return
+    }
+
+    response.json({
+      active: true,
+      sub: entry.sub,
+      client_id: entry.client,
+      scope: entry.scope,
+      exp: entry.expires_at.floor(),
+    })
+  })
+
+  server.post('/revoke', @(request, response) {
+    var form = request.form()
+
+    if authenticate(request, form) == nil {
+      _error(response, 401, 'invalid_client')
+      return
+    }
+
+    var presented = form.get('token', '')
+
+    if tokens.contains(presented) {
+      tokens[presented]['revoked'] = true
+    }
+
+    # Revoking a refresh token ends its grant, access tokens included,
+    # as RFC 7009 §2.1 asks of a server.
+    var grant_entry = refreshes.get(presented, nil)
+
+    if grant_entry != nil {
+      for access, info in tokens {
+        if info.client == grant_entry.client and info.sub == grant_entry.sub {
+          info['revoked'] = true
+        }
+      }
+
+      refreshes.remove(presented)
+    }
+
+    response.text('')
+  })
+
+  server.post('/device', @(request, response) {
+    var form = request.form()
+    var client = authenticate(request, form)
+
+    if client == nil {
+      _error(response, 401, 'invalid_client')
+      return
+    }
+
+    var device_code = _random('device-')
+
+    devices[device_code] = { client, polls: 0 }
+
+    response.json({
+      device_code,
+      user_code: 'WDJB-MJHT',
+      verification_uri: base() + '/activate',
+      verification_uri_complete: base() + '/activate?user_code=WDJB-MJHT',
+      expires_in: settings.get('device_lifetime', 60),
+      interval: 0.05,
+    })
+  })
+
+  server.get('/api/data', @(request, response) {
+    stats['api'] = stats.api + 1
+
+    var entry = settings.get('api_down', false) ? nil : live(request)
+
+    if entry == nil {
+      response.status = 401
+      response.headers.set(
+        'WWW-Authenticate',
+        'Bearer realm="api", error="invalid_token"',
+      )
+      response.json({ error: 'invalid_token' }, 401)
+      return
+    }
+
+    response.json({ ok: true, sub: entry.sub })
+  })
+
+  # Sends a client on to `bounce_to`, which the test sets to another
+  # server, and so another origin.
+  server.get('/bounce', @(request, response) {
+    response.redirect(settings.get('bounce_to', base()) + '/echo-auth', 302)
+  })
+
+  server.get('/echo-auth', @(request, response) {
+    response.json({ authorization: request.header('authorization', nil) })
+  })
+
+  # A JWT access token, as RFC 9068 describes, for the audience asked
+  # for.
+  server.get('/mint', @(request, response) {
+    var claims = {
+      iss: base(),
+      sub: 'user-1',
+      aud: request.query_param('aud', 'orders'),
+      scope: request.query_param('scope', 'orders:read'),
+      client_id: 'web',
+      iat: time().floor(),
+      exp: time().floor() + 300,
+    }
+
+    if request.query_param('kid', 'rsa') == 'rotated' {
+      response.text(
+        jwt.sign(claims, rotated.private_pem, {
+          algorithm: 'ES256',
+          header: { kid: 'rotated', typ: 'at+jwt' },
+          no_timestamp: true,
+        }),
+      )
+      return
+    }
+
+    response.text(
+      jwt.sign(claims, rsa.private_pem, {
+        algorithm: 'RS256',
+        header: { kid: 'rsa', typ: 'at+jwt' },
+        no_timestamp: true,
+      }),
+    )
+  })
+
+  server.post('/control', @(request, response) {
+    var changes = request.json_body()
+
+    if changes.get('reset', false) {
+      settings.clear()
+    }
+
+    for name, value in changes {
+      if name != 'reset' {
+        settings[name] = value
+      }
+    }
+
+    response.json(settings)
+  })
+
+  server.get('/stats', @(request, response) {
+    response.json(stats)
+  })
+
+  server.get('/quit', @(request, response) {
+    response.text('stopping')
+    server.close()
+  })
+
+  _run(server, port_channel)
+}

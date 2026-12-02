@@ -331,8 +331,8 @@ class HttpRequest {
    * response.render('profile', { csrf: request.csrf_token() })
    * ```
    *
-   * Each call returns a different string, and every one of them is
-   * accepted for as long as the session keeps its identifier. The
+   * Each call returns a different string, and all of them are accepted
+   * for as long as the session keeps its identifier. The
    * first call on a session without a token starts the session.
    *
    * @returns string

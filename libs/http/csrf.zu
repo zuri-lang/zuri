@@ -47,9 +47,9 @@
  * cross-origin request that changes something, which covers a site
  * served over plain HTTP.
  *
- * `same-site` is refused because a sibling subdomain is the same site.
- * A `SameSite=Lax` cookie is sent with its requests, so a forgotten
- * subdomain could otherwise act for your visitors.
+ * `same-site` is refused too. A sibling subdomain is part of the same
+ * site, so a `SameSite=Lax` cookie is sent with its requests, and a
+ * forgotten subdomain could otherwise act for your visitors.
  *
  * ### Tokens
  *
@@ -119,7 +119,8 @@
  *
  * An origin that `middleware.cors()` lets send credentials has to be
  * listed in `origins` too. `cors()` decides whether a script may read
- * the response, and `csrf()` decides whether the request may act.
+ * the response, and `csrf()` decides whether the request may change
+ * anything.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
@@ -256,8 +257,8 @@ class _Guard {
       return
     }
 
-    # Which check failed is for the server's logs, not for whoever sent
-    # the request.
+    # Which check failed belongs in the server's logs. Whoever sent the
+    # request learns only that it was refused.
     if request.wants_json() {
       response.json({ error: 'forbidden', status: 403 }, status.FORBIDDEN)
     } else {

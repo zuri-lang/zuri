@@ -155,6 +155,13 @@
  * server.use(http.csrf())
  * ```
  *
+ * ### OAuth 2.0
+ *
+ * `http.oauth2`, which is a separate import, signs visitors in through
+ * a provider with OAuth 2.0 and OpenID Connect, calls APIs with their
+ * tokens or the application's own, and checks the tokens an API
+ * receives.
+ *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 

@@ -2,12 +2,14 @@
  * @module jwt
  *
  * JSON Web Tokens (JWT), as defined in RFC 7519. The module signs,
- * verifies and inspects tokens, using the HMAC, RSA-PSS, ECDSA and
- * Ed25519 families of algorithms.
+ * verifies and inspects tokens, using the HMAC, RSA, ECDSA and Ed25519
+ * families of algorithms.
  *
  * Supported algorithms:
  *
  * - HS256, HS384 and HS512: HMAC with SHA-256, SHA-384 and SHA-512
+ * - RS256, RS384 and RS512: RSASSA-PKCS1-v1_5 with SHA-256, SHA-384
+ *   and SHA-512
  * - PS256, PS384 and PS512: RSASSA-PSS with SHA-256, SHA-384 and
  *   SHA-512
  * - ES256: ECDSA with P-256 and SHA-256
@@ -16,16 +18,20 @@
  * - none: an unsecured token, with no signature, which has to be
  *   enabled explicitly
  *
- * The module supports the PS algorithms, not the RS algorithms
- * (RSASSA-PKCS1-v1_5), on purpose. PKCS#1 v1.5 is an older,
- * deterministic scheme without a formal security proof, and its rigid
- * structure has led to implementation flaws in the past, such as
- * Bleichenbacher's attack on PKCS#1 v1.5 encryption. RSASSA-PSS is
- * probabilistic, has a security proof, and is harder to misuse.
+ * The RS algorithms are here because most identity providers sign
+ * their tokens with RS256, and some services accept nothing else from
+ * a client. For tokens that only your own services exchange, prefer
+ * PS256 or ES256. RSASSA-PSS is probabilistic, and it's the RSA scheme
+ * newer standards choose: TLS 1.3 signs its handshakes with PSS only.
  *
  * HMAC signatures are compared in constant time, to prevent timing
  * attacks on the shared secret, and every asymmetric algorithm uses the
  * verification routine of the underlying public-key implementation.
+ *
+ * When you verify a token, name the algorithms you accept in
+ * `algorithms`. The default accepts the HMAC algorithms only, and an
+ * HMAC algorithm refuses a PEM key, so a token that names HS256 can't
+ * turn a public key into a shared secret that anyone could sign with.
  *
  * ### A first example
  *

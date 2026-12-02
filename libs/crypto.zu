@@ -365,17 +365,19 @@ var chacha20 = _ChaCha20()
 # ---------------------------------------------------------------------------
 
 /**
- * RSA encryption (OAEP) and signing (PSS).
+ * RSA encryption (OAEP) and signing (PSS, or PKCS#1 v1.5 on request).
  *
  * RSA is widely deployed and many protocols require it. This module
- * always uses strong modern padding:
+ * uses strong modern padding unless told otherwise:
  *
  * - **Encryption:** RSA-OAEP with a SHA-256 digest and an MGF1-SHA-256
  *   mask. PKCS#1 v1.5 padding isn't available, because it's vulnerable
  *   to padding oracle attacks and shouldn't be used in new code.
  * - **Signing:** RSA-PSS with a SHA-256 digest, an MGF1-SHA-256 mask
  *   and a salt the same length as the digest. PKCS#1 v1.5 signatures
- *   (RSASSA-PKCS1) aren't available.
+ *   (RSASSA-PKCS1) are available through the `padding` argument of
+ *   `sign()` and `verify()`, for the standards that require them, such
+ *   as DKIM's `rsa-sha256` and JWT's `RS256`.
  *
  * **Key sizes:** 2048 or 4096 bits. Use 2048 for most applications, and
  * 4096 for long-lived keys or high-security environments.
@@ -479,7 +481,7 @@ class _Rsa {
    * PSS is the scheme unless `padding` says otherwise, and is the one
    * to choose for anything new. PKCS#1 v1.5 is there for the older
    * standards that name it and accept nothing else, DKIM's
-   * `rsa-sha256` among them.
+   * `rsa-sha256` and JWT's `RS256` among them.
    *
    * @param string private_pem PEM-encoded private key.
    * @param bytes message The raw bytes to sign.
@@ -494,7 +496,8 @@ class _Rsa {
   }
 
   /**
-   * Verifies an RSA-PSS signature.
+   * Verifies an RSA signature, made with PSS unless `padding` says
+   * otherwise.
    *
    * Returns `true` on a valid signature and `false` on any
    * mismatch. Unlike `decrypt`, this never raises for a bad

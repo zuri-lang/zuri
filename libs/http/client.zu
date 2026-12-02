@@ -198,6 +198,22 @@ class HttpClient {
    */
   var cookie_jar
 
+  /**
+   * Credentials sent with every request, in any form that `request()`'s
+   * `auth` option takes. A request's own `auth` replaces them. They're
+   * sent only while a request stays on the origin it was made to.
+   *
+   * An object with `authorize(request)` and `retry(response)` methods
+   * can supply credentials that change, such as an OAuth token that has
+   * to be renewed. `authorize()` is called before each request is sent,
+   * and adds whatever headers the scheme needs. `retry()` is called when
+   * a response is a `401`, and returns `true` when it has new
+   * credentials worth one more attempt. `http.oauth2` builds objects
+   * like this, and an `oauth2.Token` is one as well.
+   * @type any
+   */
+  var auth
+
   var _tls_config
   var _extra_cas = []
   var _pool = {}
@@ -353,7 +369,7 @@ class HttpClient {
    * | `form` | a dictionary, form-urlencoded |
    * | `multipart` | a `MultipartBuilder` |
    * | `query` | a dictionary merged into the URL's query string |
-   * | `auth` | `['basic', user, password]` or `['bearer', token]` |
+   * | `auth` | `['basic', user, password]`, `['bearer', token]`, the `Authorization` value itself, or an object as described for the `auth` field. Replaces the client's `auth`. |
    * | `follow_redirects` | overrides the client setting |
    * | `timeout` | read timeout for this request, in milliseconds |
    * | `stream` | leave the body unread on `response.body_reader` |
@@ -389,9 +405,14 @@ class HttpClient {
     # otherwise a way to collect whatever Authorization was in flight.
     var origin = _origin_of(url.parse(location))
 
+    var credentials = options.contains('auth') ? options.auth : self.auth
+    var renewed = false
+
     while true {
       var parsed = url.parse(current)
       self._check_scheme(parsed)
+
+      var same_origin = _origin_of(parsed) == origin
 
       request.method = request.method.upper()
       request.set_target(_origin_form(parsed, options.get('query', nil)))
@@ -400,8 +421,15 @@ class HttpClient {
         options,
         payload,
         request.method,
-        _origin_of(parsed) == origin,
+        same_origin,
       )
+
+      var signer = same_origin and is_instance(credentials) ? credentials : nil
+
+      if signer != nil {
+        request.scheme = parsed.scheme
+        signer.authorize(request)
+      }
 
       var attempt = 0
       var response = nil
@@ -466,6 +494,18 @@ class HttpClient {
         for cookie in response.cookies {
           self.cookie_jar.store(cookie, parsed.host, parsed.path)
         }
+      }
+
+      # Credentials that can be renewed get one more attempt after a
+      # 401, since an expired token is refused the same way as a bad
+      # one. The body is already bytes, so it can be sent again.
+      if response.status == status.UNAUTHORIZED and
+          signer != nil and
+          !renewed and
+          signer.retry(response) {
+        renewed = true
+        self.finish(response)
+        continue
       }
 
       if !follow or !response.is_redirect() {
@@ -635,8 +675,9 @@ class HttpClient {
     # server will send something that arrives as noise.
     result.set_default('Accept-Encoding', 'gzip, br, deflate, zstd')
 
-    var auth = options.get('auth', nil)
-    if auth != nil and same_origin {
+    # An object supplies its own headers once the request is built.
+    var auth = options.contains('auth') ? options.auth : self.auth
+    if auth != nil and same_origin and !is_instance(auth) {
       result.set('Authorization', _authorization(auth))
     }
 
