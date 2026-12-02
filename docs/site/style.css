@@ -1780,6 +1780,103 @@ pre {
   padding-top: 0.5rem;
 }
 
+/* Downloads */
+
+.release {
+  margin: 1rem 0 0;
+  font-weight: 650;
+}
+
+.release a {
+  font-weight: 750;
+}
+
+.yours {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+  margin: 0 0 2rem;
+}
+
+.yours[hidden] {
+  display: none;
+}
+
+.yours-file {
+  color: var(--muted);
+  font: 500 0.88rem/1.4 var(--mono);
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+.downloads {
+  width: 100%;
+  min-width: 40rem;
+  border-collapse: collapse;
+  border-top: 2px solid var(--fg);
+}
+
+.downloads th {
+  padding: 0.75rem 1rem 0.75rem 0;
+  border-bottom: 1px solid var(--rule-2);
+  font: 800 0.76rem/1.2 var(--display);
+  font-stretch: 120%;
+  letter-spacing: 0.06em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.downloads td {
+  padding: 0.9rem 1rem 0.9rem 0;
+  border-bottom: 1px solid var(--rule);
+  vertical-align: baseline;
+}
+
+.downloads :is(th, td):first-child {
+  padding-left: 0.85rem;
+}
+
+.downloads td:first-child {
+  font-weight: 750;
+}
+
+.downloads td small {
+  display: block;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 400;
+}
+
+.downloads [data-archive] {
+  font: 600 0.86rem/1.4 var(--mono);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.2em;
+}
+
+.downloads .size {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.downloads [data-sum] {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* The row for the visitor's own machine. */
+.downloads tr.mine td {
+  background: color-mix(in srgb, var(--gold) 22%, var(--paper));
+}
+
+.downloads tr.mine td:first-child {
+  box-shadow: inset 4px 0 0 var(--gold);
+}
+
 /* The footer */
 
 footer {

@@ -34,6 +34,7 @@
         <a class="opt" href="#toolchain">Toolchain</a>
         <a class="opt" href="#ship">Ship</a>
         <a class="opt" href="https://github.com/zuri-lang/zuri">GitHub</a>
+        <a href="#download">Download</a>
         <a class="nav-install" href="#install">Install</a>
       </nav>
     </div>
@@ -106,6 +107,7 @@
                 Linux and macOS on x86-64 and ARM, and Windows on x86-64.
                 Run <code>zuri upgrade</code> to update Zuri itself.
                 <a href="book/ch01-01-installation.html">Installation guide</a>
+                or <a href="#download">download an archive</a>
               </p>
             </div>
 
@@ -1209,8 +1211,103 @@ var account = Account(&#x27;ada&#x27;)</code></pre>
             Linux and macOS on x86-64 and ARM, and Windows on x86-64.
             Run <code>zuri upgrade</code> to update Zuri itself.
             <a href="book/ch01-01-installation.html">Installation guide</a>
+            or <a href="#download">download an archive</a>
           </p>
         </div>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="wrap">
+        <div class="head">
+          <p class="label">Download</p>
+          <h2>Or download a build yourself.</h2>
+          <p class="intro">
+            Every release has an archive for each platform, with a SHA-256
+            checksum next to it. Check the archive against its checksum,
+            unpack it, and add the <code>zuri</code> it contains to your
+            <code>PATH</code>. Keep the <code>libs</code> and
+            <code>cmds</code> directories next to it.
+          </p>
+          <p class="release" data-release>
+            Each link leads to the newest release on GitHub.
+          </p>
+        </div>
+
+        <div class="yours" data-yours hidden>
+          <a class="btn primary" data-yours-link href="https://github.com/zuri-lang/zuri/releases/latest"><span>Download
+              for <span data-yours-name></span></span></a>
+          <span class="yours-file" data-yours-file></span>
+        </div>
+
+        <div class="table-scroll">
+          <table class="downloads">
+            <thead>
+              <tr>
+                <th scope="col">System</th>
+                <th scope="col">Processor</th>
+                <th scope="col">Archive</th>
+                <th scope="col" class="size">Size</th>
+                <th scope="col">Checksum</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr data-target="aarch64-apple-darwin" data-name="macOS on Apple silicon">
+                <td>macOS</td>
+                <td>Apple silicon</td>
+                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">aarch64-apple-darwin.tar.gz</a></td>
+                <td class="size" data-size></td>
+                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+              </tr>
+              <tr data-target="x86_64-apple-darwin" data-name="macOS on Intel">
+                <td>macOS</td>
+                <td>Intel</td>
+                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-apple-darwin.tar.gz</a></td>
+                <td class="size" data-size></td>
+                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+              </tr>
+              <tr data-target="x86_64-unknown-linux-gnu" data-name="Linux on x86-64">
+                <td>Linux <small>glibc 2.28 or later</small></td>
+                <td>x86-64</td>
+                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-unknown-linux-gnu.tar.gz</a></td>
+                <td class="size" data-size></td>
+                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+              </tr>
+              <tr data-target="aarch64-unknown-linux-gnu" data-name="Linux on ARM">
+                <td>Linux <small>glibc 2.28 or later</small></td>
+                <td>ARM64</td>
+                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">aarch64-unknown-linux-gnu.tar.gz</a></td>
+                <td class="size" data-size></td>
+                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+              </tr>
+              <tr data-target="x86_64-unknown-linux-musl" data-name="Linux with musl on x86-64">
+                <td>Linux <small>musl, such as Alpine</small></td>
+                <td>x86-64</td>
+                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-unknown-linux-musl.tar.gz</a></td>
+                <td class="size" data-size></td>
+                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+              </tr>
+              <tr data-target="aarch64-unknown-linux-musl" data-name="Linux with musl on ARM">
+                <td>Linux <small>musl, such as Alpine</small></td>
+                <td>ARM64</td>
+                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">aarch64-unknown-linux-musl.tar.gz</a></td>
+                <td class="size" data-size></td>
+                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+              </tr>
+              <tr data-target="x86_64-pc-windows-msvc" data-name="Windows">
+                <td>Windows</td>
+                <td>x86-64</td>
+                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-pc-windows-msvc.zip</a></td>
+                <td class="size" data-size></td>
+                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="after">
+          <a class="more" href="https://github.com/zuri-lang/zuri/releases">Every release, with its notes</a>
+        </p>
       </div>
     </section>
   </main>
@@ -1249,6 +1346,7 @@ var account = Account(&#x27;ada&#x27;)</code></pre>
         <h4>Project</h4>
         <ul>
           <li><a href="https://github.com/zuri-lang/zuri">Source</a></li>
+          <li><a href="#download">Download</a></li>
           <li><a href="https://github.com/zuri-lang/zuri/releases">Releases</a></li>
           <li><a href="https://github.com/zuri-lang/zuri/blob/main/AI.md">AI.md</a></li>
           <li><a href="https://github.com/zuri-lang/zuri/blob/main/LICENSE">BSD 2-Clause</a></li>

@@ -139,9 +139,12 @@ target/site/reference/     the standard library reference
 
 That directory is the website as it's published, so you can open it
 locally to check it first. The landing page is plain HTML and CSS in
-[`site/`](site), and you edit it like any other file here. To assemble
-the site again after changing it, without rendering the book or the
-reference:
+[`site/`](site), and you edit it like any other file here. Its download
+table links each platform to the newest release on GitHub, and
+`site.js` replaces each link with the archive itself, its size and its
+checksum, which it reads from GitHub's API as the page loads. To
+assemble the site again after changing it, without rendering the book
+or the reference:
 
 ```console
 $ cargo docs site
