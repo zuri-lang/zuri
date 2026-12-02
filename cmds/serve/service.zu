@@ -1187,6 +1187,120 @@ def files_of(nyssa, version: dict) {
   return files
 }
 
+/**
+ * The pictures a version's files are served as, by extension. Nothing
+ * else in an archive is served as itself, so a page a package ships can
+ * never open on the repository's own site.
+ */
+var PICTURES = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
+}
+
+/**
+ * The type a file is served as, or `nil` when it is not a picture.
+ *
+ * @param string path
+ * @returns ?string
+ */
+def picture_type(path: string) {
+  var dot = path.last_index_of('.')
+
+  if dot < 0 or path.last_index_of('/') > dot {
+    return nil
+  }
+
+  return PICTURES.get(path[dot + 1,].lower(), nil)
+}
+
+/**
+ * Where a version's README is in its archive: the `readme` its
+ * project.toml names, or `README.md`.
+ *
+ * @param dict version: the version's row.
+ * @returns string
+ */
+def readme_path(version: dict) {
+  var data = version.manifest
+
+  if is_string(data) {
+    data = json.decode(data)
+  }
+
+  var project = is_dict(data) ? data.get('project', nil) : nil
+  var named = is_dict(project) ? project.get('readme', nil) : nil
+
+  return is_string(named) and !named.is_empty() ? named : 'README.md'
+}
+
+/**
+ * The path in an archive that _address_ names, read as GitHub reads a
+ * relative address in a file at _from_, or `nil` when it names
+ * somewhere else: another site, a page of this one, or a place above
+ * the archive's root.
+ *
+ * @param string address: as the text wrote it.
+ * @param string from: the path of the file it was written in.
+ * @returns ?string
+ */
+def archive_path(address: string, from: string) {
+  var trimmed = address.trim()
+
+  if trimmed.is_empty() or
+      trimmed.starts_with('/') or
+      trimmed.starts_with('#') or
+      trimmed.contains(':') {
+    return nil
+  }
+
+  for mark in ['?', '#'] {
+    var at = trimmed.index_of(mark)
+
+    if at >= 0 {
+      trimmed = trimmed[0, at]
+    }
+  }
+
+  var parts = from.split('/')
+
+  parts.pop()
+
+  # A path keeps a `+` as itself, where a query would read a space.
+  for part in url.decode(trimmed.replace('+', '%2B', false)).split('/') {
+    if part == '..' {
+      if parts.is_empty() {
+        return nil
+      }
+
+      parts.pop()
+    } else if part != '.' and !part.is_empty() {
+      parts.append(part)
+    }
+  }
+
+  return parts.is_empty() ? nil : '/'.join(parts)
+}
+
+/**
+ * The address the repository serves a picture from a version's archive
+ * at.
+ *
+ * @param string name: the package's name.
+ * @param string version
+ * @param string path: the picture's path in the archive.
+ * @returns string
+ */
+def picture_address(name: string, version: string, path: string) {
+  var encoded = path.split('/').map(@(part) => url.encode(part, false, false))
+
+  return '/packages/${name}/${version}/files/' + '/'.join(encoded)
+}
+
 # Which pages the repository has written: the generator's version, and
 # what it asks of the generator, such as links to the source, so that a
 # change to either has the pages written again.

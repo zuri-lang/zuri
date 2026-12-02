@@ -109,6 +109,21 @@ def _api_link(destination: string, base: string) {
   )
 }
 
+# What an image in text a version holds is shown from: the picture in
+# its archive that the address names, read from _from_, the file the
+# text was written in, or the address itself when it names none.
+def _pictures(name: string, version: dict, from: string) {
+  return @(address) {
+    var path = service.archive_path(address, from)
+
+    if path == nil or service.picture_type(path) == nil {
+      return address
+    }
+
+    return service.picture_address(name, version.version, path)
+  }
+}
+
 # What the API tab shows for _version_ of the package called _name_:
 # every module of its reference, and the page of the one asked for.
 def _api(nyssa, request, name: string, version: dict, base: string) {
@@ -142,6 +157,8 @@ def _api(nyssa, request, name: string, version: dict, base: string) {
             markup.render(
               row.markdown,
               @(destination) => _api_link(destination, base),
+              # A doc block's images are read from the package's root.
+              _pictures(name, version, 'project.toml'),
             ),
           ),
   }
@@ -587,7 +604,13 @@ def routes(server, nyssa) {
 
     var readme = shown.readme == nil
         ? nil
-        : wire.safe(markup.render(shown.readme))
+        : wire.safe(
+            markup.render(
+              shown.readme,
+              nil,
+              _pictures(package.name, shown, service.readme_path(shown)),
+            ),
+          )
     var tab = request.query_param('tab', TABS[0])
 
     if !TABS.contains(tab) {
@@ -741,6 +764,54 @@ def routes(server, nyssa) {
 
   server.get('/packages/:name', @(request, response) {
     show_package(request, response, nil)
+  })
+
+  # A picture from a published version, for the images in its README
+  # and its pages. Only pictures are served, under a policy that lets
+  # one opened on its own, as an SVG may be, run nothing.
+  server.get('/packages/:name/:version/files/*path', @(request, response) {
+    var package = nyssa.db.package_by_name(
+      names.normalized(request.param('name')),
+    )
+    var wanted = request.param('version')
+    var path = request.param('path')
+    var type = path == nil ? nil : service.picture_type(path)
+    var shown = nil
+
+    if package != nil and type != nil and semver.is_valid(wanted) {
+      var version = semver.parse(wanted).to_string()
+
+      for row in nyssa.db.versions_of(package.id) {
+        if row.version == version {
+          shown = row
+        }
+      }
+    }
+
+    var files = shown == nil ? {} : service.files_of(nyssa, shown)
+
+    if !files.contains(path) {
+      _message(
+        nyssa,
+        request,
+        response,
+        'No such picture',
+        'There is no picture at this address.',
+        404,
+      )
+
+      return
+    }
+
+    # What a version holds never changes once it is published.
+    response.cache_for(31536000, true)
+    response.header(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    )
+    response.header('X-Content-Type-Options', 'nosniff')
+    response.content_type(type)
+    response.write(files.get(path))
   })
 
   server.get('/packages/:name/:version', @(request, response) {

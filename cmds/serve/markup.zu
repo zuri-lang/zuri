@@ -70,11 +70,14 @@ def inline(text: string) {
  * @param ?function links: given each link's destination, the one to
  *    write in its place, for pages whose links are written for
  *    somewhere else.
+ * @param ?function images: given each image's address, written in
+ *    Markdown or in HTML, the one to write in its place, for pages
+ *    whose images are served from somewhere else.
  * @returns string
  */
-def render(source: string, links: ?function) {
+def render(source: string, links: ?function, images: ?function) {
   if links == nil {
-    return sanitize.clean(_renderer.render(source))
+    return sanitize.clean(_renderer.render(source), images)
   }
 
   var renderer = markdown(_OPTIONS).use(@(doc) {
@@ -83,5 +86,5 @@ def render(source: string, links: ?function) {
     }
   })
 
-  return sanitize.clean(renderer.render(source))
+  return sanitize.clean(renderer.render(source), images)
 }

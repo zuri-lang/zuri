@@ -653,6 +653,89 @@ describe('requests', @{
   })
 })
 
+describe('pictures in a README', @{
+  before_all(@{
+    var readme = '# Picture kit\n\n![logo](docs/logo.png)\n\n' +
+        '<picture>\n' +
+        '<source media="(prefers-color-scheme: dark)" srcset="./docs/night.svg">\n' +
+        '<img alt="Day" src="docs/day.png">\n' +
+        '</picture>\n\n' +
+        '![page](docs/page.html) ![elsewhere](https://example.com/x.png) ![up](../outside.png)\n'
+    var published = publish(
+      ADA,
+      tarball([
+        { name: 'project.toml', text: manifest('picture-kit', '1.0.0') },
+        { name: 'app/index.zu', text: 'echo "hello"\n' },
+        { name: 'README.md', text: readme },
+        { name: 'docs/logo.png', text: 'logo' },
+        { name: 'docs/day.png', text: 'day' },
+        {
+          name: 'docs/night.svg',
+          text: '<svg><script>alert(1)</script></svg>',
+        },
+        { name: 'docs/page.html', text: '<script>alert(1)</script>' },
+      ]),
+      'picture-kit',
+      '1.0.0',
+      nil,
+    )
+
+    expect(published.status).to_equal(201)
+  })
+
+  it('shows each image from the archive, as GitHub reads its address', @{
+    var page = http.get(world.url + '/packages/picture-kit').as_text()
+    var files = '/packages/picture-kit/1.0.0/files/'
+
+    expect(page).to_contain('<img src="${files}docs/logo.png" alt="logo">')
+    expect(page).to_contain('srcset="${files}docs/night.svg"')
+    expect(page).to_contain('<img alt="Day" src="${files}docs/day.png">')
+    expect(page).to_contain('src="https://example.com/x.png"')
+    expect(page).to_contain('src="docs/page.html"')
+    expect(page).to_contain('src="../outside.png"')
+  })
+
+  it('serves a picture under a policy that lets it run nothing', @{
+    var files = world.url + '/packages/picture-kit/1.0.0/files/'
+    var logo = http.get(files + 'docs/logo.png')
+    var night = http.get(files + 'docs/night.svg')
+
+    expect(logo.status).to_equal(200)
+    expect(logo.as_text()).to_equal('logo')
+    expect(logo.headers.get('Content-Type', '')).to_contain('image/png')
+    expect(night.headers.get('Content-Type', '')).to_contain('image/svg+xml')
+
+    for response in [logo, night] {
+      expect(response.headers.get('Content-Security-Policy', ''))
+          .to_contain('sandbox')
+      expect(response.headers.get('X-Content-Type-Options', ''))
+          .to_equal('nosniff')
+    }
+  })
+
+  it('serves nothing else from the archive', @{
+    var files = world.url + '/packages/picture-kit/1.0.0/files/'
+
+    for path in [
+      'docs/page.html',
+      'project.toml',
+      'app/index.zu',
+      'docs/missing.png',
+      '../picture-kit/1.0.0/files/docs/logo.png',
+      'docs/%2e%2e/%2e%2e/nyssa.db',
+    ] {
+      expect(http.get(files + path).status).to_equal(404)
+    }
+
+    expect(
+      http
+          .get(world.url + '/packages/picture-kit/9.9.9/files/docs/logo.png')
+          .status,
+    )
+        .to_equal(404)
+  })
+})
+
 describe('guessing passwords', @{
   it('holds an account after five wrong passwords, even for the right one', @{
     account('grace')

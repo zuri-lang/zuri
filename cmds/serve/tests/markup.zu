@@ -105,6 +105,39 @@ describe('render', @{
     expect(page).to_contain('click')
     expect(page).not.to_contain('javascript')
   })
+
+  it('keeps a picture that chooses an image for the colour scheme', @{
+    var page = render(
+      '<picture>\n<source media="(prefers-color-scheme: dark)" srcset="night.png 1x, night@2x.png 2x" onerror="steal()">\n<img src="day.png">\n</picture>\n',
+    )
+
+    expect(page).to_contain(
+      '<source media="(prefers-color-scheme: dark)" srcset="night.png 1x, night@2x.png 2x">',
+    )
+    expect(page).to_contain('<img src="day.png">')
+    expect(page).not.to_contain('steal')
+  })
+
+  it('drops a srcset with a script address in it', @{
+    var page = render(
+      '<picture><source srcset="a.png, javascript:alert(1) 2x"><img src="a.png"></picture>\n',
+    )
+
+    expect(page).to_contain('<source>')
+    expect(page).not.to_contain('javascript')
+  })
+
+  it("passes every image's address to the page's own resolver", @{
+    var page = render(
+      '![day](day.png)\n\n<picture><source srcset="night.png 2x"><img src="https://example.com/x.png"></picture>\n',
+      nil,
+      @(address) => '/files/' + address,
+    )
+
+    expect(page).to_contain('<img src="/files/day.png" alt="day">')
+    expect(page).to_contain('srcset="/files/night.png 2x"')
+    expect(page).to_contain('<img src="/files/https://example.com/x.png">')
+  })
 })
 
 describe('inline', @{
