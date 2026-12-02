@@ -2,21 +2,18 @@
   <define name="content">
     <section class="hero">
       <div class="inner">
-        <div>
-          <h1 x-if="site == 'Nyssa'">The Zuri package repository</h1>
-          <h1 x-else>{{ site }}</h1>
-          <p class="lead">Find, install and publish libraries and tools for Zuri. Every package installs with one command, pinned to the exact files that were published.</p>
-          <form class="search" method="get" action="/search" role="search">
-            <svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>
-            <input type="search" name="q" placeholder="Search {{ stats.packages|number_format }} packages" aria-label="Search packages" autofocus>
-          </form>
-          <p class="quick">
-            <code>zuri install http-extra</code>
-            <code>zuri publish</code>
-            <code>zuri search json</code>
-          </p>
-        </div>
-        <img class="mark" src="/static/zuri-butterfly-light.svg" alt="" width="372" height="281">
+        <h1 x-if="site == 'Nyssa'">The Zuri package repository</h1>
+        <h1 x-else>{{ site }}</h1>
+        <p class="lead">Find, install and publish libraries and tools for Zuri. Every package installs with one command, pinned to the exact files that were published.</p>
+        <form class="search" method="get" action="/search" role="search">
+          <svg class="icon" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>
+          <input type="search" name="q" placeholder="Search {{ stats.packages|number_format }} packages" aria-label="Search packages" autofocus>
+        </form>
+        <p class="quick">
+          <code>zuri install http-extra</code>
+          <code>zuri publish</code>
+          <code>zuri search json</code>
+        </p>
       </div>
     </section>
 
@@ -60,12 +57,12 @@
       </section>
 
       <div class="paths">
-        <a class="path tone-teal" href="/docs/installing">
+        <a class="path tone-gold" href="/docs/installing">
           <h3>Install a package</h3>
           <p>Add a dependency, pin it in the lockfile, and restore the same files anywhere.</p>
           <code>zuri install http-extra</code>
         </a>
-        <a class="path tone-gold" href="/docs/publishing">
+        <a class="path tone-red" href="/docs/publishing">
           <h3>Publish your own</h3>
           <p>Create an account, sign the command line in, and publish a version.</p>
           <code>zuri publish</code>

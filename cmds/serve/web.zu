@@ -34,6 +34,7 @@ import .service
 var PER_PAGE = 20
 
 var _ROOT = os.dir_name(__file__)
+var _FONTS = os.join_paths(os.dir_name(_ROOT), 'doc', 'theme', 'fonts')
 
 var _view = wire()
 
@@ -1209,6 +1210,8 @@ def routes(server, nyssa) {
     })
   })
 
+  # The site's fonts are the ones zuri doc's theme ships, beside it.
+  server.serve_files('/static/fonts', _FONTS, { cache_age: 86400 })
   server.serve_files('/static', os.join_paths(_ROOT, 'public'), {
     cache_age: 86400,
   })
