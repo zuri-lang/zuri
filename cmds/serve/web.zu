@@ -3,10 +3,11 @@
  * account and the packages it owns.
  *
  * Every page is a `wire` template, so everything shown is escaped for
- * where it lands. Every change is a `POST` carrying the form's CSRF
- * token, which is checked before anything else runs. Signing in
+ * where it lands. Every change is a `POST`, and `http.csrf` refuses one
+ * that a browser says another site sent, or that doesn't carry the
+ * token its form was given, before any handler runs. Signing in
  * replaces the session, so a session identifier planted beforehand is
- * worth nothing afterwards.
+ * worth nothing afterwards, and neither is a token issued under it.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
@@ -281,6 +282,10 @@ def _site_values(nyssa) {
   }
 }
 
+# The pages that show a form to a visitor who isn't signed in. Every
+# other form is only shown to a signed-in visitor.
+var _FORM_PAGES = ['login', 'signup', 'recover', 'reset']
+
 # Renders a page with what every page needs. A page's title is
 # `page_title` when the caller gives one, the name `_TITLES` holds for
 # it, or its own `title`.
@@ -296,7 +301,13 @@ def _page(
   var values = _site_values(nyssa)
 
   values.set('viewer', viewer == nil ? nil : viewer.username)
-  values.set('csrf', request.csrf_token())
+
+  # A form needs a token, and the first token starts a session. Pages a
+  # visitor can only read don't ask for one, so browsing, and a crawler
+  # that keeps no cookies, leaves no sessions behind.
+  if viewer != nil or _FORM_PAGES.contains(template) {
+    values.set('csrf', request.csrf_token())
+  }
   values.set('notice', request.session().take_flash('notice'))
 
   if variables != nil {
@@ -444,8 +455,11 @@ def _form(
 
 /**
  * Refuses a form that does not carry the session's CSRF token, or that
- * a browser says another site sent. The API is left to its bearer
- * tokens.
+ * a browser says another site sent, with the repository's own page.
+ *
+ * The API is exempt. It never reads the session, so a cookie gives a
+ * forged request nothing there, and the command line has no form to
+ * take a token from.
  *
  * @param nyssa
  * @returns function: middleware.
@@ -797,7 +811,6 @@ def routes(server, nyssa) {
 
       request.session().regenerate()
       request.session().set('publisher_id', publisher.id)
-      request.session().remove('csrf')
       response.redirect(next_path, 303)
     })
   })
@@ -855,7 +868,6 @@ def routes(server, nyssa) {
 
       request.session().regenerate()
       request.session().set('publisher_id', created.publisher.id)
-      request.session().remove('csrf')
 
       _page(nyssa, request, response, 'welcome', {
         recovery_key: created.recovery_key,

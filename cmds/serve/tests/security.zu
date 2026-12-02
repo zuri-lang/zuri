@@ -598,6 +598,19 @@ describe('requests', @{
     expect(sent.status).not.to_equal(403)
   })
 
+  it('starts no session for a visitor who only reads', @{
+    for path in ['/', '/search?q=kit', '/packages/safe-kit'] {
+      var page = http.HttpClient().get(world.url + path)
+
+      expect(page.status).to_equal(200)
+      expect(page.cookies.length()).to_equal(0)
+    }
+
+    var form = http.HttpClient().get(world.url + '/login')
+
+    expect(form.cookies.length()).to_equal(1)
+  })
+
   it('refuses a form that a browser says another site sent', @{
     var client = http.HttpClient()
     client.enable_cookies()
