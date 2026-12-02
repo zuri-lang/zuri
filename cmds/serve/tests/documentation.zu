@@ -248,6 +248,37 @@ describe('the Source tab', @{
     ).to_contain('Mostly sun.')
   })
 
+  it('lists the files as a tree, open down to the one shown', @{
+    var shown = page('/packages/weather-kit?tab=source&file=app/index.zu')
+
+    expect(shown).to_contain('<details open>')
+    expect(shown).to_contain('<span>app</span>')
+    expect(shown).to_contain(
+      '?tab=source&amp;file=app%2Findex.zu" aria-current="page">index.zu</a>',
+    )
+  })
+
+  it('narrows the tree to the files a filter matches', @{
+    var shown = page(
+      '/packages/weather-kit?tab=source&file=project.toml&find=RADAR',
+    )
+
+    expect(shown).to_contain('files match')
+    expect(shown).to_contain('>radar.zu</a>')
+    expect(shown).not.to_contain('index.zu</a>')
+  })
+
+  it('goes straight to a file a filter names in full', @{
+    var answer = http.get(
+      world.url + '/packages/weather-kit?tab=source&find=project.toml',
+      { follow_redirects: false },
+    )
+
+    expect(answer.status).to_equal(302)
+    expect(answer.headers.get('Location', ''))
+        .to_contain('?tab=source&file=project.toml')
+  })
+
   it('says so when the version has no such file', @{
     expect(page('/packages/weather-kit?tab=source&file=../../etc/passwd'))
         .to_contain('This version has no file called ../../etc/passwd.')
@@ -331,6 +362,33 @@ describe('the standard library', @{
 
     expect(shown).to_contain('href="/std/os-env#user-content-get_env"')
     expect(page('/std/os-env')).to_contain('id="user-content-get_env"')
+  })
+
+  it('folds each module with submodules, open around the one shown', @{
+    var shown = page('/std/compress-gzip')
+
+    expect(shown).to_contain('<details open>')
+    expect(shown).to_contain(
+      'href="/std/compress-gzip" aria-current="page">compress.gzip</a>',
+    )
+    expect(shown).to_contain('<details>')
+  })
+
+  it('offers a filter for its many modules, and narrows to what matches', @{
+    var shown = page('/std?find=gzip')
+
+    expect(shown).to_contain('placeholder="Filter ')
+    expect(shown).to_contain('<option value="compress.gzip"></option>')
+    expect(shown).to_contain('modules match')
+    expect(shown).to_contain('>compress.gzip</a>')
+    expect(shown).not.to_contain('href="/std/array-double"')
+  })
+
+  it('goes straight to a module a filter names in full', @{
+    var answer = unfollowed('/std?find=os.env')
+
+    expect(answer.status).to_equal(302)
+    expect(answer.headers.get('Location', '')).to_contain('/std/os-env')
   })
 
   it('says so when it has no such module', @{

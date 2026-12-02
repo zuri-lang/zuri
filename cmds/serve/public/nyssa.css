@@ -1120,6 +1120,11 @@ a.tag:hover small {
   gap: 3rem;
 }
 
+/* The API and Source tabs give what is read all the width there is. */
+.package-body.wide {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 @media (max-width: 960px) {
   .package-body {
     grid-template-columns: 1fr;
@@ -1517,51 +1522,138 @@ th.number {
   font-size: 0.85rem;
 }
 
-/* The API tab: the modules down the side, and the page of one beside them. */
+/* The API and Source tabs, and the standard library: what can be read
+   down the side, and the page of one beside it. */
 .api {
   display: grid;
-  grid-template-columns: minmax(0, 13rem) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 15rem) minmax(0, 1fr);
   gap: 2.25rem;
   align-items: start;
 }
 
-.api-modules {
+.side {
   position: sticky;
   top: 5rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.1rem;
-  font-family: var(--mono);
+  max-height: calc(100vh - 6rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 0.25rem;
+  scrollbar-width: thin;
+}
+
+.side-home {
+  display: block;
+  margin-bottom: 0.75rem;
+  padding: 0.3rem 0.55rem;
+  border-radius: 3px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.side-home[aria-current] {
+  background: var(--paper-2);
+}
+
+.filter {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0 0 0.6rem;
+  padding-bottom: 0.4rem;
+  background: var(--paper);
+}
+
+.filter input[type="search"] {
+  margin: 0;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.88rem;
+}
+
+.matched {
+  margin: 0 0 0.6rem;
+  color: var(--muted);
   font-size: 0.85rem;
 }
 
-.api-modules a {
-  padding: 0.3rem 0.55rem;
+.matched a {
+  margin-left: 0.35rem;
+  font-weight: 650;
+}
+
+.tree {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: 0.84rem;
+}
+
+.tree .tree {
+  margin-left: 0.7rem;
+  padding-left: 0.5rem;
+  border-left: 1px solid var(--edge);
+}
+
+.tree a,
+.tree summary span {
+  display: block;
+  padding: 0.28rem 0.5rem;
   border-radius: 3px;
   color: var(--muted);
   text-decoration: none;
   overflow-wrap: anywhere;
 }
 
-.api-modules a:hover {
+.tree a:hover {
   color: var(--ink);
   background: var(--paper-2);
 }
 
-.api-modules a[aria-current] {
-  background: var(--ink);
-  color: var(--paper);
+.tree a[aria-current] {
+  background: var(--paper-3);
+  color: var(--ink);
   font-weight: 700;
 }
 
-.api-modules .depth-1 {
-  padding-left: 1.25rem;
+.tree summary {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  list-style: none;
 }
 
-.api-modules .depth-2,
-.api-modules .depth-3,
-.api-modules .depth-4 {
-  padding-left: 2rem;
+.tree summary::-webkit-details-marker {
+  display: none;
+}
+
+.tree summary::before {
+  content: "";
+  flex: none;
+  width: 0.4rem;
+  height: 0.4rem;
+  margin: 0 0.25rem 0 0.15rem;
+  border-right: 1.5px solid var(--faint);
+  border-bottom: 1.5px solid var(--faint);
+  transform: rotate(-45deg);
+  transition: transform var(--ease);
+}
+
+.tree details[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.tree summary > * {
+  flex: 1;
+  min-width: 0;
+}
+
+.hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
 }
 
 @media (max-width: 720px) {
@@ -1569,8 +1661,9 @@ th.number {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .api-modules {
+  .side {
     position: static;
+    max-height: 22rem;
   }
 }
 
@@ -1696,12 +1789,6 @@ th.number {
 .names p {
   margin: 0.3rem 0 0;
   color: var(--muted);
-}
-
-/* A long list of modules scrolls on its own, beside the page. */
-.api-modules {
-  max-height: calc(100vh - 6rem);
-  overflow-y: auto;
 }
 
 .std {

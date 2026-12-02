@@ -1,0 +1,13 @@
+<nav class="navigator" aria-label="{{ label }}">
+  <form x-if="nav.searchable" class="filter" method="get" action="{{ nav.action }}" role="search">
+    <input x-for="nav.fields" x-value="field" type="hidden" name="{{ field.name }}" value="{{ field.value }}">
+    <label class="hidden" for="{{ list }}-find">Filter the {{ noun }}</label>
+    <input id="{{ list }}-find" type="search" name="find" value="{{ nav.find }}" list="{{ list }}" placeholder="Filter {{ nav.total }} {{ noun }}" autocomplete="off">
+    <datalist id="{{ list }}">
+      <option x-for="nav.names" x-value="name" value="{{ name }}"></option>
+    </datalist>
+    <button class="hidden">Filter</button>
+  </form>
+  <p class="matched" x-if="nav.find">{{ nav.matched }} of {{ nav.total }} {{ noun }} match <a href="{{ nav.clear }}">Show all</a></p>
+  <include path="tree.html" x-with="{ nodes: nav.nodes }" />
+</nav>

@@ -28,7 +28,7 @@
       <p class="warning" x-if="version.yanked">This version is yanked. Projects that already locked it still install it; nothing new will choose it.</p>
       <p class="warning" x-elif="latest and latest != version.version">This is not the newest version. The newest is <a href="/packages/{{ package.name }}">{{ latest }}</a>.</p>
 
-      <div class="package-body">
+      <div x-attr="{ 'class': tab == 'api' or tab == 'source' ? 'package-body wide' : 'package-body' }">
         <div>
           <template x-if="tab == 'versions'">
             <div class="table-wrap">
@@ -54,9 +54,9 @@
           </template>
           <template x-elif="tab == 'api'">
             <div class="api" x-if="api.modules">
-              <nav class="api-modules" aria-label="Modules">
-                <a x-for="api.modules" x-value="module" href="{{ module.url }}" class="depth-{{ module.depth }}" x-attr="{ 'aria-current': module.current ? 'page' : nil }">{{ module.name }}</a>
-              </nav>
+              <div class="side">
+                <include path="sidebar.html" x-with="{ nav: api.nav, label: 'Modules', noun: 'modules', list: 'api-modules' }" />
+              </div>
               <div>
                 <p class="coverage" x-if="coverage">{{ coverage.documented }} of {{ coverage.names }} public {{ coverage.names == 1 ? 'name has' : 'names have' }} a doc block.</p>
                 <article class="prose">{{ api.page }}</article>
@@ -65,20 +65,27 @@
             <p class="empty" x-not="api.modules">{{ package.name }} {{ version.version }} has no public modules to document.</p>
           </template>
           <template x-elif="tab == 'source'">
-            <template x-if="source.file">
-              <p class="source-path"><a href="{{ base }}?tab=source">All files</a> <span aria-hidden="true">/</span> <code>{{ source.file.path }}</code></p>
-              <p class="empty" x-if="source.file.note">{{ source.file.note }}</p>
-              <div class="code-view" x-if="source.file.lines">
-                <table>
-                  <tbody>
-                    <tr x-for="source.file.lines" x-value="line" id="L{{ line.number }}"><td class="line-number"><a href="#L{{ line.number }}">{{ line.number }}</a></td><td class="line"><code>{{ line.html }}</code></td></tr>
-                  </tbody>
-                </table>
+            <div class="api">
+              <div class="side">
+                <include path="sidebar.html" x-with="{ nav: source.nav, label: 'Files', noun: 'files', list: 'source-files' }" />
               </div>
-            </template>
-            <ul class="source-files" x-else>
-              <li x-for="source.files" x-value="entry"><a href="{{ entry.url }}">{{ entry.path }}</a> <span class="meta">{{ entry.size|filesize }}</span></li>
-            </ul>
+              <div>
+                <template x-if="source.file">
+                  <p class="source-path"><a href="{{ base }}?tab=source">All files</a> <span aria-hidden="true">/</span> <code>{{ source.file.path }}</code></p>
+                  <p class="empty" x-if="source.file.note">{{ source.file.note }}</p>
+                  <div class="code-view" x-if="source.file.lines">
+                    <table>
+                      <tbody>
+                        <tr x-for="source.file.lines" x-value="line" id="L{{ line.number }}"><td class="line-number"><a href="#L{{ line.number }}">{{ line.number }}</a></td><td class="line"><code>{{ line.html }}</code></td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </template>
+                <ul class="source-files" x-else>
+                  <li x-for="source.files" x-value="entry"><a href="{{ entry.url }}">{{ entry.path }}</a> <span class="meta">{{ entry.size|filesize }}</span></li>
+                </ul>
+              </div>
+            </div>
           </template>
           <template x-elif="tab == 'dependencies'">
             <div class="table-wrap" x-if="dependencies">
@@ -103,7 +110,7 @@
           </template>
         </div>
 
-        <aside class="sidebar">
+        <aside class="sidebar" x-not="tab == 'api' or tab == 'source'">
           <h2>Install</h2>
           <pre><code>zuri install {{ package.name }}{{ registry_flag }}</code></pre>
           <p class="caption">Or add it to <code>project.toml</code>:</p>

@@ -1,0 +1,12 @@
+<ul class="tree">
+  <li x-for="nodes" x-value="node">
+    <details x-if="node.children" x-attr="{ open: node.open }">
+      <summary>
+        <a x-if="node.url" href="{{ node.url }}" x-attr="{ 'aria-current': node.current ? 'page' : nil }">{{ node.label }}</a>
+        <span x-else>{{ node.label }}</span>
+      </summary>
+      <include path="tree.html" x-with="{ nodes: node.children }" />
+    </details>
+    <a x-else href="{{ node.url }}" x-attr="{ 'aria-current': node.current ? 'page' : nil }">{{ node.label }}</a>
+  </li>
+</ul>

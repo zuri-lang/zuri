@@ -141,16 +141,27 @@ def _api(nyssa, request, name: string, version: dict, base: string) {
   }
 
   var row = nyssa.db.doc_page(version.id, slug)
+  var entries = modules.map(
+    @(module) => {
+      name: module.name,
+      url: '${base}?tab=api&module=${module.slug}',
+      current: module.slug == slug,
+    },
+  )
+  var find = request.query_param('find', nil)
+  var named = _named(entries, find)
 
   return {
-    modules: modules.map(
-      @(module) => {
-        name: module.name,
-        url: '${base}?tab=api&module=${module.slug}',
-        current: module.slug == slug,
-        depth: module.name.count('.'),
-      },
-    ),
+    modules: entries,
+    nav: _sidebar(entries, '.', find, {
+      action: base,
+      fields: [
+        { name: 'tab', value: 'api' },
+        { name: 'module', value: slug },
+      ],
+      clear: '${base}?tab=api&module=${slug}',
+    }),
+    go: named == nil ? nil : named.url,
     page: row == nil
         ? nil
         : wire.safe(
@@ -164,6 +175,130 @@ def _api(nyssa, request, name: string, version: dict, base: string) {
   }
 }
 
+/** A sidebar offers a filter once it lists more than this many entries. */
+var FILTER_FROM = 20
+
+# _entries_, each `{ name, url, current }`, as the nodes of a sidebar's
+# tree. A name is split on _separator_, so `compress.gzip` sits under
+# `compress`, and `app/index.zu` under a folder `app` that has no page
+# of its own. A module keeps its whole name, and a file only its own. A
+# group starts open when what is shown is inside it, or when the whole
+# list is short enough to read at a glance.
+def _tree(entries: list, separator: string) {
+  var roots = []
+  var short = entries.length() <= FILTER_FROM
+
+  for entry in entries {
+    var parts = entry.name.split(separator)
+    var level = roots
+    var trail = []
+
+    iter var i = 0; i < parts.length(); i++ {
+      var name = separator.join(parts[0, i + 1])
+      var node = level.find(@(candidate) => candidate.name == name)
+
+      if node == nil {
+        node = {
+          name,
+          label: separator == '/' ? parts[i] : name,
+          url: nil,
+          current: false,
+          open: short,
+          children: [],
+        }
+
+        level.append(node)
+      }
+
+      trail.append(node)
+      level = node.children
+    }
+
+    var leaf = trail.last()
+
+    leaf['url'] = entry.url
+    leaf['current'] = entry.current
+
+    if entry.current {
+      for node in trail {
+        node['open'] = true
+      }
+    }
+  }
+
+  _order(roots, separator == '/')
+
+  return roots
+}
+
+# _nodes_ in order of name, with each folder ahead of the files beside
+# it when _folders_ is `true`, as a listing of a directory reads.
+def _order(nodes: list, folders: bool) {
+  nodes.sort(@(a, b) {
+    var a_file = folders and a.children.is_empty() ? 1 : 0
+    var b_file = folders and b.children.is_empty() ? 1 : 0
+
+    return a_file != b_file ? a_file - b_file : a.name.compare(b.name)
+  })
+
+  for node in nodes {
+    _order(node.children, folders)
+  }
+}
+
+# What a sidebar of _entries_ shows: their tree, or, with _find_, the
+# entries whose names hold it. _form_ says where its filter is sent:
+# `{ action, fields, clear }`, `fields` being the query parameters it
+# keeps and `clear` the address without a filter.
+def _sidebar(entries: list, separator: string, find: ?string, form: dict) {
+  var wanted = find == nil ? '' : find.trim()
+  var nodes = nil
+  var matched = entries.length()
+
+  if wanted.is_empty() {
+    nodes = _tree(entries, separator)
+  } else {
+    var lower = wanted.lower()
+    var found = entries.filter(@(entry) => entry.name.lower().contains(lower))
+
+    matched = found.length()
+    nodes = found.map(
+      @(entry) => {
+        name: entry.name,
+        label: entry.name,
+        url: entry.url,
+        current: entry.current,
+        open: false,
+        children: [],
+      },
+    )
+  }
+
+  return {
+    nodes,
+    find: wanted.is_empty() ? nil : wanted,
+    total: entries.length(),
+    matched,
+    searchable: entries.length() > FILTER_FROM,
+    names: entries.map(@(entry) => entry.name),
+    action: form.action,
+    fields: form.fields,
+    clear: form.clear,
+  }
+}
+
+# The entry _find_ names exactly, as a filter does once the browser has
+# filled in one of its suggestions, or `nil`.
+def _named(entries: list, find: ?string) {
+  if find == nil {
+    return nil
+  }
+
+  var wanted = find.trim()
+
+  return entries.find(@(entry) => entry.name == wanted)
+}
+
 # What the Source tab shows for _version_ of the package at _base_: every
 # file the version holds, or the one asked for, a line at a time.
 def _source(request, files: dict, base: string) {
@@ -172,21 +307,45 @@ def _source(request, files: dict, base: string) {
   paths.sort()
 
   var wanted = request.query_param('file', nil)
+  var address = @(path) {
+    return '${base}?tab=source&file=${url.encode(path, false, false)}'
+  }
   var listing = paths.map(
-    @(path) => {
-      path,
-      url: '${base}?tab=source&file=${url.encode(path, false, false)}',
-      size: files.get(path).length(),
-    },
+    @(path) => { path, url: address(path), size: files.get(path).length() },
   )
+  var entries = paths.map(
+    @(path) => { name: path, url: address(path), current: path == wanted },
+  )
+  var find = request.query_param('find', nil)
+  var fields = [
+    { name: 'tab', value: 'source' },
+  ]
+
+  if wanted != nil {
+    fields.append({ name: 'file', value: wanted })
+  }
+
+  var named = _named(entries, find)
+  var nav = _sidebar(entries, '/', find, {
+    action: base,
+    fields,
+    clear: wanted == nil ? '${base}?tab=source' : address(wanted),
+  })
 
   if wanted == nil {
-    return { files: listing, file: nil }
+    return {
+      files: listing,
+      file: nil,
+      nav,
+      go: named == nil ? nil : named.url,
+    }
   }
 
   if !files.contains(wanted) {
     return {
       files: listing,
+      nav,
+      go: named == nil ? nil : named.url,
       file: {
         path: wanted,
         lines: nil,
@@ -200,6 +359,8 @@ def _source(request, files: dict, base: string) {
   if data.length() > MAX_SOURCE {
     return {
       files: listing,
+      nav,
+      go: named == nil ? nil : named.url,
       file: {
         path: wanted,
         lines: nil,
@@ -217,6 +378,8 @@ def _source(request, files: dict, base: string) {
   if text == nil or text.contains('\0') {
     return {
       files: listing,
+      nav,
+      go: named == nil ? nil : named.url,
       file: { path: wanted, lines: nil, note: 'This file is not text.' },
     }
   }
@@ -240,6 +403,8 @@ def _source(request, files: dict, base: string) {
 
   return {
     files: listing,
+    nav,
+    go: named == nil ? nil : named.url,
     file: { path: wanted, lines: numbered, note: nil },
   }
 }
@@ -624,6 +789,22 @@ def routes(server, nyssa) {
     var api = tab == 'api'
         ? _api(nyssa, request, package.name, shown, base)
         : nil
+    var source = tab == 'source'
+        ? _source(request, service.files_of(nyssa, shown), base)
+        : nil
+    var go = api != nil ? api.get('go', nil) : nil
+
+    if go == nil and source != nil {
+      go = source.go
+    }
+
+    # A whole name in a sidebar's filter goes straight to what it names.
+    if go != nil {
+      response.redirect(go)
+
+      return
+    }
+
     var docs = nyssa.db.docs_of(shown.id)
     var guide = nyssa.db.guide_of(shown.id)
 
@@ -646,9 +827,7 @@ def routes(server, nyssa) {
               documented: docs.documented,
               percent: docs.documented * 100 // docs.names,
             },
-      source: tab == 'source'
-          ? _source(request, service.files_of(nyssa, shown), base)
-          : nil,
+      source,
       latest: package.latest,
       manifest_line: _manifest_line(nyssa, package.name, shown.version),
       package: {
@@ -732,6 +911,18 @@ def routes(server, nyssa) {
                 : wire.safe(markup.inline(module.summary)),
           },
         )
+    var find = request.query_param('find', nil)
+    var named = _named(modules, find)
+
+    # A whole name, as the filter's suggestions fill one in, goes
+    # straight to its page.
+    if named != nil {
+      response.redirect(named.url)
+
+      return
+    }
+
+    var here = slug == nil ? '/std' : service.std_address(slug, nil)
 
     _page(nyssa, request, response, 'std', {
       page_title: row == nil
@@ -739,6 +930,11 @@ def routes(server, nyssa) {
           : '${row.name} · Standard library',
       runtime: os.version,
       modules,
+      nav: _sidebar(modules, '.', find, {
+        action: here,
+        fields: [],
+        clear: here,
+      }),
       roots: modules.filter(@(module) => module.depth == 0),
       page: row == nil
           ? nil

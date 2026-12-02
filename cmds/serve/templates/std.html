@@ -2,10 +2,10 @@
   <define name="content">
     <div class="inner std">
       <div class="api">
-        <nav class="api-modules" aria-label="Modules">
-          <a href="/std" x-attr="{ 'aria-current': page ? nil : 'page' }">The standard library</a>
-          <a x-for="modules" x-value="module" href="{{ module.url }}" class="depth-{{ module.depth }}" x-attr="{ 'aria-current': module.current ? 'page' : nil }">{{ module.name }}</a>
-        </nav>
+        <div class="side">
+          <a class="side-home" href="/std" x-attr="{ 'aria-current': page ? nil : 'page' }">The standard library</a>
+          <include path="sidebar.html" x-with="{ label: 'Modules', noun: 'modules', list: 'std-modules' }" />
+        </div>
         <article class="prose" x-if="page">{{ page }}</article>
         <article class="prose" x-else>
           <h1>The standard library</h1>
