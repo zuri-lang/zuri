@@ -1,0 +1,628 @@
+#!-- part of the http module
+
+/**
+ * @module http.csrf
+ *
+ * Protection against cross-site request forgery. A browser sends a
+ * site's cookies with every request to that site, including a request
+ * that a page on another site started, such as a form that posts to
+ * your server. Without protection, that page can act as whoever is
+ * signed in.
+ *
+ * ```zuri,ignore
+ * import http
+ *
+ * var server = http.server(3000)
+ *
+ * server.use(http.session())
+ * server.use(http.csrf())
+ * ```
+ *
+ * ### The origin check
+ *
+ * `csrf()` refuses a request that changes something when a browser
+ * says it came from another origin. It looks at every request whose
+ * method isn't safe (anything other than `GET`, `HEAD`, `OPTIONS` and
+ * `TRACE`), and at every WebSocket handshake, and decides in this
+ * order:
+ *
+ * 1. A path in `exempt` passes.
+ * 2. A request carrying `Authorization: Bearer` passes. A browser
+ *    never attaches a bearer token by itself, so a page on another
+ *    site can't have sent it. `Basic` credentials don't pass, because
+ *    browsers resend those on their own.
+ * 3. `Sec-Fetch-Site: same-origin` or `none` passes.
+ * 4. An `Origin` listed in `origins` passes.
+ * 5. Any other `Sec-Fetch-Site`, which means `same-site` or
+ *    `cross-site`, is refused.
+ * 6. Without `Sec-Fetch-Site`, an `Origin` naming this server's host
+ *    and port passes, and any other `Origin` is refused, `null`
+ *    included.
+ * 7. A request with neither header passes. It didn't come from a
+ *    browser, and only a browser adds cookies by itself.
+ *
+ * This keeps no state, so it works for forms and JSON APIs alike, and
+ * needs no session. Current browsers send `Sec-Fetch-Site` with their
+ * requests to an HTTPS site or to `localhost`, and `Origin` with every
+ * cross-origin request that changes something, which covers a site
+ * served over plain HTTP.
+ *
+ * `same-site` is refused because a sibling subdomain is the same site.
+ * A `SameSite=Lax` cookie is sent with its requests, so a forgotten
+ * subdomain could otherwise act for your visitors.
+ *
+ * ### Tokens
+ *
+ * With `tokens: true`, a request that changes something must also
+ * carry a token that the server issued to the same session. That
+ * covers browsers that send neither header. It needs `http.session()`,
+ * registered before `csrf()`:
+ *
+ * ```zuri,ignore
+ * server.use(http.session({ secret: env.require('SESSION_SECRET') }))
+ * server.use(http.csrf({ tokens: true }))
+ *
+ * server.get('/profile', @(request, response) {
+ *   response.render('profile', { csrf: request.csrf_token() })
+ * })
+ * ```
+ *
+ * The template puts the token in a hidden field:
+ *
+ * ```html
+ * <input type="hidden" name="_csrf" value="{{ csrf }}">
+ * ```
+ *
+ * Script sends it in the `X-CSRF-Token` header instead, which it can
+ * read from a `<meta>` tag the page renders. A token is never read from
+ * the query string, where it would end up in logs and in the `Referer`
+ * sent to other sites. A WebSocket handshake is held to the origin
+ * check only, because the browser's WebSocket API can't send a token.
+ *
+ * `request.csrf_token()` returns a differently masked copy of the
+ * session's token each time it's called. A page that's compressed on
+ * its way to the browser, by this server or by a proxy, can otherwise
+ * give the token away one character at a time to a page that measures
+ * the compressed size (the BREACH attack).
+ *
+ * The token is tied to the session's identifier. After
+ * `regenerate()`, which a sign-in should call, the next
+ * `csrf_token()` issues a new token, and a token issued before is
+ * refused. An identifier planted before sign-in therefore can't carry
+ * a known token across it.
+ *
+ * A page that never calls `csrf_token()` doesn't start a session.
+ *
+ * ### Options
+ *
+ * | Option | Default | Meaning |
+ * | - | - | - |
+ * | `origins` | `[]` | other origins trusted to send requests that change something, such as `'https://app.example.com'` |
+ * | `exempt` | `nil` | a list of path prefixes, or a function that takes the request and returns `true`, for requests the check skips |
+ * | `tokens` | `false` | whether to require a token from the session as well |
+ * | `field` | `'_csrf'` | the form field a token is read from |
+ * | `header` | `'X-CSRF-Token'` | the header a token is read from |
+ * | `on_reject` | `nil` | a function of `(request, response, reason)` that writes the response to a refused request |
+ *
+ * A refused request gets a `403`. Its body never says which check
+ * failed. `on_reject` gets the reason, `'cross-origin'`,
+ * `'missing token'` or `'invalid token'`, so that it can be logged,
+ * and can write a page that suits the application.
+ *
+ * ### Behind a proxy
+ *
+ * A browser that sends `Sec-Fetch-Site` is judged by that header
+ * alone, so a proxy in front of the server makes no difference to it.
+ * For one that only sends `Origin`, the origin is compared with the
+ * request's `Host`. A proxy that rewrites `Host` needs the public
+ * origin listed in `origins`.
+ *
+ * An origin that `middleware.cors()` lets send credentials has to be
+ * listed in `origins` too. `cors()` decides whether a script may read
+ * the response, and `csrf()` decides whether the request may act.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import .errors { HttpError }
+import .session.store { storage_key }
+import .status
+import .util
+
+import base64
+import crypto
+
+/**
+ * Raised for a `csrf()` option that isn't one, or holds a value it
+ * can't mean, and by `request.csrf_token()` on a request that
+ * `csrf()` doesn't protect with tokens.
+ *
+ * @printable
+ */
+class CsrfError < HttpError {
+  to_string() {
+    return '<CsrfError: ${self.message}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# Every option `csrf()` accepts, with the value each takes when it is
+# not given.
+var _DEFAULTS = {
+  origins: [],
+  exempt: nil,
+  tokens: false,
+  field: '_csrf',
+  header: 'X-CSRF-Token',
+  on_reject: nil,
+}
+
+# Where the token is kept in the session.
+var _SESSION_KEY = '_csrf'
+
+# The size of the token's secret, in bytes, and the length of a masked
+# copy: the pad and the masked secret together, in base64url without
+# padding.
+var _SECRET_BYTES = 32
+var _MASKED_LENGTH = 86
+
+/**
+ * Middleware that refuses forged requests, as the module description
+ * sets out.
+ *
+ * The middleware also makes `request.csrf_token()` available to every
+ * handler after it, for a server that has `tokens` on.
+ *
+ * @param ?dict options: see the table in the module description
+ * @returns function(3)
+ * @throws CsrfError if an option isn't one this module has, or holds
+ *    a value it can't mean
+ */
+def csrf(options: ?dict) {
+  var guard = _Guard(_configure(options))
+
+  return @(request, response, next) {
+    request.context['csrf'] = guard
+
+    var reason = guard.check(request)
+
+    if reason != nil {
+      guard.reject(request, response, reason)
+      return
+    }
+
+    next()
+  }
+}
+
+# The settings one `csrf()` call made, and the checks it runs. Handlers
+# reach it through `request.csrf_token()`.
+class _Guard {
+
+  var _config
+  var _origins = []
+
+  @new(config: dict) {
+    self._config = config
+    self._origins = config.origins
+  }
+
+  # A masked copy of the session's token, which is created on first
+  # use.
+  token(request) {
+    if !self._config.tokens {
+      raise CsrfError(
+        'tokens are off; register http.csrf() with tokens: true to issue them',
+      )
+    }
+
+    return _mask(self._secret(self._session(request), true))
+  }
+
+  # Why `request` is refused, or `nil` when it may go on.
+  check(request) {
+    var upgrade = request.is_upgrade('websocket')
+
+    if request.is_safe() and !upgrade {
+      return nil
+    }
+
+    if self._exempt(request) or request.bearer_token() != nil {
+      return nil
+    }
+
+    var reason = self._check_origin(request)
+
+    # The browser's WebSocket API can't send a header or a form, so a
+    # handshake is held to the origin check alone.
+    if reason == nil and self._config.tokens and !upgrade {
+      reason = self._check_token(request)
+    }
+
+    return reason
+  }
+
+  # Writes the response to a refused request.
+  reject(request, response, reason) {
+    response.status = status.FORBIDDEN
+
+    var handler = self._config.on_reject
+
+    if handler != nil {
+      handler(request, response, reason)
+      return
+    }
+
+    # Which check failed is for the server's logs, not for whoever sent
+    # the request.
+    if request.wants_json() {
+      response.json({ error: 'forbidden', status: 403 }, status.FORBIDDEN)
+    } else {
+      response.text('403 Forbidden', status.FORBIDDEN)
+    }
+  }
+
+  _exempt(request) {
+    var exempt = self._config.exempt
+
+    if exempt == nil {
+      return false
+    }
+
+    if is_list(exempt) {
+      for prefix in exempt {
+        if request.path.starts_with(prefix) {
+          return true
+        }
+      }
+
+      return false
+    }
+
+    return exempt(request) == true
+  }
+
+  _check_origin(request) {
+    var site = request.header('sec-fetch-site', nil)
+
+    if site != nil {
+      site = site.trim().lower()
+
+      if site == 'same-origin' or site == 'none' {
+        return nil
+      }
+    }
+
+    var origin = request.header('origin', nil)
+    var parsed = _parse_origin(origin)
+
+    if parsed != nil and self._origins.contains(parsed[0]) {
+      return nil
+    }
+
+    # The browser said where the request came from, and it was neither
+    # this origin nor one the server trusts.
+    if site != nil {
+      return 'cross-origin'
+    }
+
+    if origin == nil {
+      return nil
+    }
+
+    if parsed != nil and parsed[1] == _request_authority(request, parsed[2]) {
+      return nil
+    }
+
+    return 'cross-origin'
+  }
+
+  _check_token(request) {
+    var given = request.header(self._config.header, nil)
+
+    if given == nil and _is_form(request) {
+      given = request.form_field(self._config.field, nil)
+    }
+
+    if given == nil or (is_string(given) and given.is_empty()) {
+      return 'missing token'
+    }
+
+    var secret = self._secret(self._session(request), false)
+    var presented = _unmask(given)
+
+    if secret == nil or presented == nil {
+      return 'invalid token'
+    }
+
+    return util.secure_equals(presented, secret) ? nil : 'invalid token'
+  }
+
+  _session(request) {
+    var current = request.context.get('session', nil)
+
+    if current == nil {
+      raise CsrfError(
+        'csrf tokens are kept in the session; register http.session() ' +
+            'before http.csrf()',
+      )
+    }
+
+    return current
+  }
+
+  # The session's secret, when it has one issued under its current
+  # identifier. With `create`, a missing or stale one is replaced.
+  _secret(session, create) {
+    var stored = session.get(_SESSION_KEY, nil)
+    var id = session.id()
+
+    if is_dict(stored) and
+        id != nil and
+        stored.get('bound', nil) == storage_key(id) and
+        is_string(stored.get('secret', nil)) {
+      return stored['secret']
+    }
+
+    if !create {
+      return nil
+    }
+
+    var source = crypto.random_bytes(_SECRET_BYTES)
+    var secret = _encode(source)
+
+    source.dispose()
+
+    # A new session gets its identifier from its first write, and the
+    # secret is bound to that identifier.
+    if id == nil {
+      session.set(_SESSION_KEY, nil)
+    }
+
+    session.set(_SESSION_KEY, { secret, bound: storage_key(session.id()) })
+
+    return secret
+  }
+}
+
+# Fills in what was not given, and refuses what cannot be meant.
+def _configure(options) {
+  var given = options == nil ? {} : options
+
+  for name in given.keys() {
+    if !_DEFAULTS.contains(name) {
+      raise CsrfError("'${name}' is not a csrf option")
+    }
+  }
+
+  var config = _DEFAULTS.clone()
+
+  config.extend(given)
+
+  if !is_list(config.origins) {
+    raise CsrfError('origins has to be a list of origins')
+  }
+
+  var origins = []
+
+  for origin in config.origins {
+    var parsed = _parse_origin(origin)
+
+    if parsed == nil {
+      raise CsrfError(
+        "'${origin}' is not an origin; write it as scheme://host or " +
+            'scheme://host:port, with no path',
+      )
+    }
+
+    origins.append(parsed[0])
+  }
+
+  config['origins'] = origins
+
+  var exempt = config.exempt
+
+  if exempt != nil and !is_function(exempt) and !is_callable(exempt) {
+    if !is_list(exempt) {
+      raise CsrfError(
+        'exempt has to be a list of path prefixes, or a function of the request',
+      )
+    }
+
+    for prefix in exempt {
+      if !is_string(prefix) or !prefix.starts_with('/') {
+        raise CsrfError(
+          "exempt holds '${prefix}'; a path prefix starts with '/'",
+        )
+      }
+    }
+  }
+
+  if !is_bool(config.tokens) {
+    raise CsrfError('tokens has to be true or false')
+  }
+
+  for name in ['field', 'header'] {
+    var value = config[name]
+
+    if !is_string(value) or value.is_empty() {
+      raise CsrfError('${name} has to be a name')
+    }
+  }
+
+  var handler = config.on_reject
+
+  if handler != nil and !is_function(handler) and !is_callable(handler) {
+    raise CsrfError('on_reject has to be a function')
+  }
+
+  return config
+}
+
+# An origin as `[canonical form, authority with its port, default
+# port]`, or `nil` when the text isn't a serialized origin. `null`,
+# which a browser sends when it won't say where a request came from,
+# is not one.
+def _parse_origin(value) {
+  if !is_string(value) {
+    return nil
+  }
+
+  var text = value.trim().lower()
+
+  if text.ends_with('/') {
+    text = text[0, text.length() - 1]
+  }
+
+  var separator = text.index_of('://')
+
+  if separator < 1 {
+    return nil
+  }
+
+  var scheme = text[0, separator]
+  var authority = text[separator + 3,]
+
+  if authority.is_empty() {
+    return nil
+  }
+
+  for mark in ['/', '?', '#', '@', ' '] {
+    if authority.contains(mark) {
+      return nil
+    }
+  }
+
+  var default_port = scheme == 'https' ? '443' : '80'
+  var full = _with_port(authority, default_port)
+
+  return ['${scheme}://${full}', full, default_port]
+}
+
+# The authority the request was addressed to, with its port written
+# out. A port left out is the default for the origin's scheme, since a
+# proxy that terminates TLS can pass the request on over plain HTTP.
+def _request_authority(request, default_port) {
+  var authority = request.authority or request.header('host', nil)
+
+  if authority == nil {
+    return nil
+  }
+
+  return _with_port(authority.trim().lower(), default_port)
+}
+
+def _with_port(authority, default_port) {
+  var from = 0
+
+  # The colons inside a bracketed IPv6 address are not the port's.
+  if authority.starts_with('[') {
+    var close = authority.index_of(']')
+    from = close > -1 ? close : 0
+  }
+
+  var colon = authority.index_of(':', from)
+
+  if colon < 0 {
+    return '${authority}:${default_port}'
+  }
+
+  if colon == authority.length() - 1 {
+    return authority + default_port
+  }
+
+  return authority
+}
+
+# Whether the body is a form, which is where a token can come from
+# besides the header.
+def _is_form(request) {
+  var type = request.content_type()
+
+  return type == 'application/x-www-form-urlencoded' or
+      type == 'multipart/form-data'
+}
+
+# A copy of the secret under a fresh random pad: the pad, then the
+# secret XORed with it.
+def _mask(secret) {
+  var plain = _decode(secret)
+  var pad = crypto.random_bytes(_SECRET_BYTES)
+  var masked = bytes(0)
+
+  masked.extend(pad)
+
+  iter var i = 0; i < _SECRET_BYTES; i++ {
+    masked.append(pad[i] ^ plain[i])
+  }
+
+  var token = _encode(masked)
+
+  pad.dispose()
+  plain.dispose()
+  masked.dispose()
+
+  return token
+}
+
+# The secret a masked copy carries, or `nil` when `token` isn't one.
+def _unmask(token) {
+  if !is_string(token) or token.length() != _MASKED_LENGTH {
+    return nil
+  }
+
+  var raw = _decode(token)
+
+  if raw == nil or raw.length() != _SECRET_BYTES * 2 {
+    return nil
+  }
+
+  var plain = bytes(0)
+
+  iter var i = 0; i < _SECRET_BYTES; i++ {
+    plain.append(raw[i] ^ raw[i + _SECRET_BYTES])
+  }
+
+  var secret = _encode(plain)
+
+  raw.dispose()
+  plain.dispose()
+
+  return secret
+}
+
+# base64url without padding.
+def _encode(source) {
+  var text = base64.encode(source)
+
+  return text
+      .replace('+', '-', false)
+      .replace('/', '_', false)
+      .replace('=', '', false)
+}
+
+def _decode(text) {
+  var standard = text.replace('-', '+', false).replace('_', '/', false)
+  var remainder = standard.length() % 4
+
+  if remainder == 1 {
+    return nil
+  }
+
+  if remainder > 0 {
+    standard += '=' * (4 - remainder)
+  }
+
+  var decoded
+
+  catch {
+    decoded = base64.decode(standard)
+  } as error {
+    return nil
+  }
+
+  return decoded
+}

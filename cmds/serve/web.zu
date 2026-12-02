@@ -11,11 +11,10 @@
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
-import crypto
 import date
 import hash
 import html
-import http.util { secure_equals }
+import http.csrf
 import json
 import os
 import url
@@ -226,19 +225,6 @@ def _source(request, files: dict, base: string) {
   }
 }
 
-# The CSRF token of the visitor's session, made on first use.
-def _csrf(request) {
-  var session = request.session()
-  var token = session.get('csrf', nil)
-
-  if token == nil {
-    token = fsx.hex(crypto.random_bytes(24))
-    session.set('csrf', token)
-  }
-
-  return token
-}
-
 # The signed-in publisher, or `nil`.
 def _viewer(nyssa, request) {
   var id = request.session().get('publisher_id', nil)
@@ -310,7 +296,7 @@ def _page(
   var values = _site_values(nyssa)
 
   values.set('viewer', viewer == nil ? nil : viewer.username)
-  values.set('csrf', _csrf(request))
+  values.set('csrf', request.csrf_token())
   values.set('notice', request.session().take_flash('notice'))
 
   if variables != nil {
@@ -457,25 +443,18 @@ def _form(
 }
 
 /**
- * Refuses a form that does not carry the session's CSRF token.
+ * Refuses a form that does not carry the session's CSRF token, or that
+ * a browser says another site sent. The API is left to its bearer
+ * tokens.
  *
  * @param nyssa
  * @returns function: middleware.
  */
 def csrf_guard(nyssa) {
-  return @(request, response, next) {
-    var changes = !['GET', 'HEAD', 'OPTIONS'].contains(request.method)
-
-    if !changes or request.path.starts_with('/api/') {
-      next()
-
-      return
-    }
-
-    var expected = request.session().get('csrf', nil)
-    var given = request.form_field('_csrf', '')
-
-    if expected == nil or !secure_equals(expected, given) {
+  return csrf({
+    tokens: true,
+    exempt: ['/api/'],
+    on_reject: @(request, response, reason) {
       _message(
         nyssa,
         request,
@@ -484,12 +463,8 @@ def csrf_guard(nyssa) {
         'Go back, reload the page, and send it again.',
         403,
       )
-
-      return
-    }
-
-    next()
-  }
+    },
+  })
 }
 
 /**

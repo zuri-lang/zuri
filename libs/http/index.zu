@@ -145,6 +145,16 @@
  * a database with `http.session.sql`, or anywhere else a `SessionStore`
  * can reach.
  *
+ * ### Cross-site request forgery
+ *
+ * `http.csrf` refuses a request that changes something when a browser
+ * says it came from another site, and can also require a token from
+ * the session in every form:
+ *
+ * ```zuri
+ * server.use(http.csrf())
+ * ```
+ *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
@@ -166,6 +176,7 @@ import @.server { HttpServer }
 import @.client { HttpClient }
 import @.middleware
 import @.session
+import @.csrf
 import @.proxy { LoadBalancer, ReverseProxy }
 import @.sse
 import @.websocket { WebSocket }

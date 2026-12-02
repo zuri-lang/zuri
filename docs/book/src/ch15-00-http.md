@@ -1876,6 +1876,8 @@ server.use(middleware.force_https()) # before any work is done
 server.use(middleware.security_headers())
 server.use(middleware.cors({ origins: allowed }))
 server.use(middleware.rate_limit({ limit: 100 }))
+server.use(http.session()) # before anything that reads a session
+server.use(http.csrf()) # after the session its tokens are kept in
 server.use(middleware.jwt_auth(verifier)) # after the cheap refusals
 server.use(middleware.etag()) # innermost: it needs the finished body
 ```
@@ -1883,8 +1885,13 @@ server.use(middleware.etag()) # innermost: it needs the finished body
 Here's the reasoning behind each position. Identifiers come before anything
 that might log. Logging wraps everything else so that it records what
 actually happened. Cheap checks that might reject a request come before
-expensive ones. And anything that looks at the response body goes on the
-inside, where the body exists.
+expensive ones. A session has to exist before `http.csrf()` can keep tokens
+in it. And anything that looks at the response body goes on the inside,
+where the body exists.
+
+[Sessions](#sessions) and [Cross-Site Request
+Forgery](#cross-site-request-forgery) cover the two middleware from outside
+`http.middleware`.
 
 ## Sessions
 
@@ -2206,6 +2213,180 @@ finishes last wins. The file store writes by renaming a file, so a reader
 never sees half a session, and the SQL store writes in a single statement,
 but neither one takes a lock. Don't use a session as a counter that several
 requests increment at the same time.
+
+## Cross-Site Request Forgery
+
+A browser sends a site's cookies with every request to that site, including
+a request that a page on some other site started. A form on another site
+that posts to your server arrives with your visitor's session cookie, and
+without protection, that page can act as whoever is signed in. This is
+cross-site request forgery.
+
+`http.csrf()` is the middleware that stops it:
+
+```zuri
+import http
+
+var server = http.server(3000)
+
+server.use(http.session())
+server.use(http.csrf())
+```
+
+### How a Request Is Judged
+
+Requests that only read, `GET`, `HEAD`, `OPTIONS` and `TRACE`, always pass.
+For any other method, and for a WebSocket handshake, the middleware decides
+in this order:
+
+1. A path in `exempt` passes.
+2. A request carrying `Authorization: Bearer` passes. A browser never adds
+   a bearer token by itself, so a page on another site can't have sent one.
+   `Basic` credentials don't pass, because browsers do resend those.
+3. `Sec-Fetch-Site: same-origin` or `none` passes. The browser is saying
+   that the request came from one of your own pages, or from the visitor
+   typing an address.
+4. An `Origin` listed in `origins` passes.
+5. Any other `Sec-Fetch-Site` is refused.
+6. Without `Sec-Fetch-Site`, an `Origin` naming your server's host and port
+   passes. Any other `Origin` is refused, including `null`, which a browser
+   sends when it won't say where a request came from.
+7. A request with neither header passes. It didn't come from a browser, and
+   only a browser adds cookies by itself.
+
+Current browsers send `Sec-Fetch-Site` with their requests to an HTTPS site
+or to `localhost`, and `Origin` with every cross-origin request that changes
+something. This check keeps no state and needs no session, so it works for
+a JSON API as well as for forms.
+
+A sibling subdomain counts as the same *site*, so a `SameSite=Lax` session
+cookie is sent with its requests. `same-site` is refused for that reason: a
+forgotten subdomain, or one that serves pages other people write, could
+otherwise act for your visitors.
+
+### Tokens
+
+With `tokens: true`, a request that changes something must also carry a
+token that your server issued to the same session. It protects visitors
+whose browser sends neither header, and needs `http.session()` registered
+first:
+
+```zuri,ignore
+server.use(http.session({ secret: env.require('SESSION_SECRET') }))
+server.use(http.csrf({ tokens: true }))
+
+server.get('/profile', @(request, response) {
+  response.render('profile', { csrf: request.csrf_token() })
+})
+```
+
+The template puts the token in a hidden field called `_csrf`:
+
+```html
+<form method="post" action="/profile">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  ...
+</form>
+```
+
+Script sends the token in an `X-CSRF-Token` header instead. Render it into a
+`<meta name="csrf-token" content="{{ csrf }}">` tag, and read it from there
+when you make the request. A token is never read from the query string,
+because a URL ends up in logs and in the `Referer` header sent to other
+sites.
+
+`csrf_token()` returns a different string each time you call it, and all of
+them are accepted. Each one is the session's token under a fresh random
+mask. A page that's compressed on its way to the browser, whether by your
+server or by a proxy in front of it, can otherwise give a fixed token away
+one character at a time to a page that watches the compressed size. That
+attack is called BREACH.
+
+The token is tied to the session's identifier. When `regenerate()` gives
+the session a new identifier at sign-in, the next `csrf_token()` issues a
+new token, and the ones issued before are refused. An identifier that an
+attacker planted before sign-in therefore doesn't come with a token they
+already know.
+
+A page that never calls `csrf_token()` doesn't start a session, so pages
+without forms cost nothing.
+
+### Exemptions
+
+Some requests arrive from other sites by design, such as a payment
+provider's webhook. A webhook is usually sent by a server, without the
+headers a browser adds, so it passes the origin check anyway. With
+`tokens` on, it has no token to send, so exempt its path:
+
+```zuri
+server.use(http.csrf({ tokens: true, exempt: ['/webhooks/'] }))
+```
+
+`exempt` also takes a function, which receives the request and returns
+`true` for a request to skip. A request with a bearer token passes without
+being listed, so an API authenticated that way needs no exemption.
+
+### WebSockets
+
+A WebSocket handshake is a `GET`, but a page on another site can still open
+a socket to your server, and the browser sends your visitor's cookies with
+the handshake when their `SameSite` setting allows it. `csrf()` applies the
+origin check to every handshake. A handshake is never asked for a token, because the browser's
+WebSocket API can't send one.
+
+### When a Request Is Refused
+
+A refused request gets a `403` with a body that doesn't say which check
+failed. Pass `on_reject` to write your own response:
+
+```zuri
+server.use(
+  http.csrf({
+    tokens: true,
+    on_reject: @(request, response, reason) {
+      echo 'refused ${request.method} ${request.path}: ${reason}'
+      response.html('<p>That form has expired. Reload the page and send it again.</p>')
+    },
+  }),
+)
+```
+
+The status is already `403` when `on_reject` is called. `reason` is one of
+these:
+
+| Reason | Meaning |
+| --- | --- |
+| `'cross-origin'` | The browser said the request came from another origin |
+| `'missing token'` | `tokens` is on and the request carried no token |
+| `'invalid token'` | The token wasn't one this session issued, or the session has ended |
+
+### Behind a Proxy, and with CORS
+
+A browser that sends `Sec-Fetch-Site` is judged by that header alone, so a
+proxy in front of your server makes no difference to it. A request that only
+carries `Origin` is compared with the request's `Host` header. If your proxy
+rewrites `Host`, list your public origin in `origins`.
+
+An origin that `middleware.cors()` allows to send credentials, such as a
+front end on its own subdomain, has to be listed in `origins` too. `cors()`
+decides whether a script may read your response, and `csrf()` decides
+whether the request may act at all.
+
+```zuri
+server.use(
+  middleware.cors({ origins: ['https://app.example.com'], credentials: true }),
+)
+server.use(http.csrf({ origins: ['https://app.example.com'] }))
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `origins` | `[]` | Other origins allowed to send requests that change something, written as `scheme://host` or `scheme://host:port` |
+| `exempt` | `nil` | Path prefixes, or a function of the request, for requests to skip |
+| `tokens` | `false` | Whether to require a token from the session as well |
+| `field` | `'_csrf'` | The form field a token is read from |
+| `header` | `'X-CSRF-Token'` | The header a token is read from |
+| `on_reject` | `nil` | A function of `(request, response, reason)` that writes the response to a refused request |
 
 ## TLS
 
@@ -2696,6 +2877,7 @@ them explicitly, because other implementations would accept each of these:
 | `http.cookies` | `Cookie`, `CookieJar` and both cookie header formats |
 | `http.session` | `Session`, `SessionStore`, `FileStore`, `MemoryStore` |
 | `http.session.sql` | `SqlStore`, for sessions stored in a database |
+| `http.csrf` | `csrf()`, the middleware against cross-site request forgery, and `CsrfError` |
 | `http.request` | `HttpRequest`, and encoding and decoding query strings |
 | `http.response` | `HttpResponse` |
 | `http.router` | `Router`, `Route`, `RouteMatch` |
@@ -2723,5 +2905,5 @@ module.
 Every error this module raises descends from `HttpError`:
 `ProtocolError` for a malformed message, `ConnectionError` for a
 connection that failed, `TimeoutError`, `TooLargeError`,
-`TooManyRedirectsError`, `StatusError`, `UnsupportedProtocolError` and
-`SessionError`.
+`TooManyRedirectsError`, `StatusError`, `UnsupportedProtocolError`,
+`SessionError` and `CsrfError`.

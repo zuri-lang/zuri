@@ -14,6 +14,7 @@
 
 #!-- part of the http module
 
+import .csrf { CsrfError }
 import .errors { HttpError, ProtocolError }
 import .headers { Headers }
 import .session.store { SessionError }
@@ -319,6 +320,36 @@ class HttpRequest {
     }
 
     return current
+  }
+
+  /**
+   * A token for the form or the page this request is answered with,
+   * which `http.csrf({ tokens: true })` checks when the form or the
+   * page's script sends it back.
+   *
+   * ```zuri,ignore
+   * response.render('profile', { csrf: request.csrf_token() })
+   * ```
+   *
+   * Each call returns a different string, and every one of them is
+   * accepted for as long as the session keeps its identifier. The
+   * first call on a session without a token starts the session.
+   *
+   * @returns string
+   * @throws CsrfError if `http.csrf()` isn't registered with `tokens`
+   *    on, or `http.session()` isn't registered before it
+   */
+  csrf_token() {
+    var guard = self.context.get('csrf', nil)
+
+    if guard == nil {
+      raise CsrfError(
+        'this request has no csrf protection; register ' +
+            'http.csrf() as middleware on the server',
+      )
+    }
+
+    return guard.token(self)
   }
 
   /**

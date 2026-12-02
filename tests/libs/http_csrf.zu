@@ -1,0 +1,604 @@
+/**
+ * test_http_csrf.zu
+ *
+ * `http.csrf`: the origin check over every combination of the headers
+ * a browser sends, the exemptions, WebSocket handshakes, session
+ * tokens from each place a token can come from, the refusal, the
+ * options, and one round over a real socket.
+ */
+
+import http
+import http.cookies { parse_cookie_header }
+import http.csrf { CsrfError }
+import http.headers { Headers }
+import http.multipart { MultipartBuilder }
+import http.request { HttpRequest }
+import http.response { HttpResponse }
+import http.session { MemoryStore }
+
+import isolate
+import .http_csrf_app
+
+isolate.configure(4)
+
+var _passed = 0
+
+def ok(label) {
+  _passed++
+  echo '  [PASS] ' + label
+}
+
+def message_of(fn) {
+  catch {
+    fn()
+    return ''
+  } as e {
+    return e.message
+  }
+}
+
+def raises_csrf(fn) {
+  catch {
+    fn()
+    return false
+  } as e {
+    return instance_of(e, CsrfError)
+  }
+}
+
+# Runs one request through `chain`, a list of middleware, and reports
+# whether it reached the handler. `handler`, when given, runs as the
+# handler with the request.
+def send(chain, method, target, headers, handler) {
+  var request = HttpRequest(method, target, Headers())
+
+  if headers != nil {
+    for name, value in headers {
+      if value != nil {
+        request.headers.set(name, value)
+      }
+    }
+  }
+
+  request.cookies = parse_cookie_header(request.header('cookie', ''))
+
+  var response = HttpResponse()
+  var reached = false
+
+  _through(chain, 0, request, response, @() {
+    reached = true
+
+    if handler != nil {
+      handler(request, response)
+    }
+  })
+
+  return { request, response, reached }
+}
+
+def _through(chain, index, request, response, last) {
+  if index == chain.length() {
+    last()
+    return
+  }
+
+  chain[index](request, response, @() {
+    _through(chain, index + 1, request, response, last)
+  })
+}
+
+# The cookie a response set, ready to send back.
+def cookie_of(response) {
+  var sent = response.cookie_headers()
+
+  if sent.is_empty() {
+    return nil
+  }
+
+  var header = sent[0]
+  var semicolon = header.index_of(';')
+
+  return semicolon > -1 ? header[0, semicolon] : header
+}
+
+echo '═══════════════════════════════════════════════════════'
+echo '  http.csrf module: test suite'
+echo '═══════════════════════════════════════════════════════'
+
+# ---------------------------------------------------------------------------
+# The origin check
+# ---------------------------------------------------------------------------
+
+var plain = [http.csrf()]
+
+def passes(headers, method) {
+  return send(
+    plain,
+    method == nil ? 'POST' : method,
+    '/x',
+    headers,
+    nil,
+  ).reached
+}
+
+for method in ['GET', 'HEAD', 'OPTIONS', 'TRACE'] {
+  assert passes({ 'Sec-Fetch-Site': 'cross-site' }, method),
+      'a safe ${method} passes whatever the browser says'
+}
+
+for method in ['POST', 'PUT', 'PATCH', 'DELETE'] {
+  assert !passes({ 'Sec-Fetch-Site': 'cross-site' }, method),
+      'a cross-site ${method} is refused'
+}
+ok('only methods that change something are checked')
+
+assert passes({ 'Sec-Fetch-Site': 'same-origin' }),
+    'a same-origin request passes'
+assert passes({ 'Sec-Fetch-Site': 'none' }),
+    'a request the visitor made directly passes'
+assert passes({ 'Sec-Fetch-Site': ' Same-Origin ' }),
+    'the header is read without regard to case or spacing'
+assert !passes({ 'Sec-Fetch-Site': 'same-site' }),
+    'a sibling subdomain is refused'
+assert !passes({ 'Sec-Fetch-Site': 'cross-site' }), 'another site is refused'
+assert !passes({
+  'Sec-Fetch-Site': 'cross-site',
+  Origin: 'https://app.example',
+  Host: 'app.example',
+}),
+    'Sec-Fetch-Site decides when present, whatever Origin claims'
+ok('Sec-Fetch-Site decides when the browser sends it')
+
+assert passes({ Origin: 'https://app.example', Host: 'app.example' }),
+    'an Origin naming this host passes'
+assert passes({ Origin: 'https://app.example', Host: 'app.example:443' }),
+    'a default port written out on one side only still matches'
+assert passes({ Origin: 'http://app.example:8080', Host: 'App.Example:8080' }),
+    'host names compare without regard to case'
+assert passes({ Origin: 'http://[::1]:8080', Host: '[::1]:8080' }),
+    'an IPv6 host compares by its port, not the colons inside it'
+assert !passes({ Origin: 'https://app.example:8443', Host: 'app.example' }),
+    'a different port is a different origin'
+assert !passes({ Origin: 'https://evil.example', Host: 'app.example' }),
+    'another host is refused'
+assert !passes({ Origin: 'null', Host: 'app.example' }),
+    'an origin the browser will not name is refused'
+assert !passes({ Origin: 'https://app.example/path', Host: 'app.example' }),
+    'something that is not an origin is refused'
+assert passes({}), 'a request from something other than a browser passes'
+ok('Origin decides when Sec-Fetch-Site is absent')
+
+# ---------------------------------------------------------------------------
+# What passes regardless
+# ---------------------------------------------------------------------------
+
+var trusting = [
+  http.csrf({
+    origins: ['https://App.Example:443/', 'http://localhost:5173'],
+  }),
+]
+
+assert send(
+  trusting,
+  'POST',
+  '/x',
+  { 'Sec-Fetch-Site': 'same-site', Origin: 'https://app.example' },
+  nil,
+).reached,
+    'a listed origin passes, written however the list wrote it'
+assert send(
+  trusting,
+  'POST',
+  '/x',
+  { 'Sec-Fetch-Site': 'cross-site', Origin: 'http://localhost:5173' },
+  nil,
+).reached,
+    'a listed origin passes from another site too'
+assert !send(
+  trusting,
+  'POST',
+  '/x',
+  { 'Sec-Fetch-Site': 'cross-site', Origin: 'http://localhost:5174' },
+  nil,
+).reached,
+    'an origin that is not listed is still refused'
+ok('origins lists the origins trusted besides this one')
+
+var prefixed = [
+  http.csrf({
+    exempt: ['/hooks/'],
+  }),
+]
+var cross = { 'Sec-Fetch-Site': 'cross-site' }
+
+assert send(prefixed, 'POST', '/hooks/stripe', cross, nil).reached,
+    'a path under an exempt prefix passes'
+assert !send(prefixed, 'POST', '/hook', cross, nil).reached,
+    'a path outside it is checked'
+
+var by_function = [
+  http.csrf({ exempt: @(request) => request.header('x-signed', nil) != nil }),
+]
+
+assert send(
+  by_function,
+  'POST',
+  '/a',
+  { 'Sec-Fetch-Site': 'cross-site', 'X-Signed': '1' },
+  nil,
+).reached,
+    'a request the function exempts passes'
+assert !send(by_function, 'POST', '/a', cross, nil).reached,
+    'and one it does not is checked'
+ok('exempt skips the paths or requests it names')
+
+assert send(
+  plain,
+  'POST',
+  '/x',
+  { 'Sec-Fetch-Site': 'cross-site', Authorization: 'Bearer abc.def' },
+  nil,
+).reached,
+    'a bearer token, which no browser adds by itself, passes'
+assert !send(
+  plain,
+  'POST',
+  '/x',
+  { 'Sec-Fetch-Site': 'cross-site', Authorization: 'Basic YWRhOmxvdmVsYWNl' },
+  nil,
+).reached,
+    'Basic credentials, which browsers do resend, do not'
+ok('a bearer token passes and Basic credentials do not')
+
+var upgrade = {
+  Connection: 'Upgrade',
+  Upgrade: 'websocket',
+  Host: 'app.example',
+}
+
+var cross_upgrade = upgrade.clone()
+cross_upgrade['Origin'] = 'https://evil.example'
+
+var same_upgrade = upgrade.clone()
+same_upgrade['Origin'] = 'https://app.example'
+
+assert !send(plain, 'GET', '/ws', cross_upgrade, nil).reached,
+    'a WebSocket handshake from another origin is refused, though it is a GET'
+assert send(plain, 'GET', '/ws', same_upgrade, nil).reached,
+    'one from this origin passes'
+ok('WebSocket handshakes are held to the origin check')
+
+# ---------------------------------------------------------------------------
+# The refusal
+# ---------------------------------------------------------------------------
+
+var refused = send(plain, 'POST', '/x', cross, nil)
+
+assert refused.response.status == 403, 'a refusal is a 403'
+assert refused.response.body.to_string() == '403 Forbidden',
+    'with a plain body that says nothing about why'
+
+var refused_json = send(plain, 'POST', '/x', {
+  'Sec-Fetch-Site': 'cross-site',
+  Accept: 'application/json',
+}, nil)
+
+assert refused_json.response.as_dict() == { error: 'forbidden', status: 403 },
+    'and a JSON one for a client that asked for JSON'
+
+var reasons = []
+var custom = [
+  http.csrf({
+    on_reject: @(request, response, reason) {
+      reasons.append(reason)
+      response.text('that form has expired')
+    },
+  }),
+]
+
+var handled = send(custom, 'POST', '/x', cross, nil)
+
+assert handled.response.status == 403, 'on_reject starts from a 403'
+assert handled.response.body.to_string() == 'that form has expired',
+    'and writes the body'
+assert reasons == ['cross-origin'], 'and is told why'
+ok('a refused request gets a 403, written by on_reject when there is one')
+
+# ---------------------------------------------------------------------------
+# Tokens
+# ---------------------------------------------------------------------------
+
+var store = MemoryStore({ gc_probability: 0 })
+var token_reasons = []
+var guarded = [
+  http.session({ store }),
+  http.csrf({
+    tokens: true,
+    on_reject: @(request, response, reason) {
+      token_reasons.append(reason)
+    },
+  }),
+]
+
+def issue(cookie) {
+  var tokens = []
+  var visit = send(
+    guarded,
+    'GET',
+    '/form',
+    { Cookie: cookie },
+    @(request, response) {
+      tokens.append(request.csrf_token())
+      tokens.append(request.csrf_token())
+    },
+  )
+
+  var given = cookie_of(visit.response)
+
+  return { tokens, cookie: given == nil ? cookie : given }
+}
+
+var quiet = send(guarded, 'GET', '/', nil, nil)
+
+assert quiet.response.cookie_headers().is_empty(),
+    'a page that never asks for a token starts no session'
+
+var first = issue(nil)
+
+assert first.cookie != nil, 'asking for a token starts the session'
+assert first.tokens[0] != first.tokens[1],
+    'each copy of the token is masked differently'
+assert first.tokens[0].length() == 86, 'a copy is 86 characters'
+
+def post(cookie, headers, body, type) {
+  var all = { Cookie: cookie, 'Sec-Fetch-Site': 'same-origin' }
+
+  if headers != nil {
+    all.extend(headers)
+  }
+
+  if type != nil {
+    all['Content-Type'] = type
+  }
+
+  var request = HttpRequest('POST', '/form', Headers())
+
+  for name, value in all {
+    if value != nil {
+      request.headers.set(name, value)
+    }
+  }
+
+  request.cookies = parse_cookie_header(cookie == nil ? '' : cookie)
+
+  if body != nil {
+    request.body = is_bytes(body) ? body : body.to_bytes()
+  }
+
+  var response = HttpResponse()
+  var reached = false
+
+  _through(guarded, 0, request, response, @() {
+    reached = true
+  })
+
+  return reached
+}
+
+for token in first.tokens {
+  assert post(first.cookie, { 'X-CSRF-Token': token }, nil, nil),
+      'every copy is accepted from the header'
+}
+
+assert post(
+  first.cookie,
+  nil,
+  '_csrf=' + first.tokens[0] + '&title=x',
+  'application/x-www-form-urlencoded',
+),
+    'a token is accepted from a urlencoded form'
+
+var parts = MultipartBuilder()
+parts.add_field('_csrf', first.tokens[1])
+parts.add_field('title', 'x')
+
+assert post(first.cookie, nil, parts.build(), parts.content_type()),
+    'and from a multipart form'
+ok('a token is accepted from the header, a urlencoded form or a multipart form')
+
+token_reasons.clear()
+
+assert !post(first.cookie, nil, nil, nil), 'a post without a token is refused'
+assert !post(first.cookie, { 'X-CSRF-Token': '' }, nil, nil),
+    'and so is an empty one'
+
+var query_request = HttpRequest(
+  'POST',
+  '/form?_csrf=' + first.tokens[0],
+  Headers(),
+)
+query_request.headers.set('Cookie', first.cookie)
+query_request.headers.set('Sec-Fetch-Site', 'same-origin')
+query_request.cookies = parse_cookie_header(first.cookie)
+
+var query_reached = false
+_through(guarded, 0, query_request, HttpResponse(), @() {
+  query_reached = true
+})
+
+assert !query_reached, 'a token in the query string is not read'
+assert token_reasons == ['missing token', 'missing token', 'missing token'],
+    'and each of those is a missing token'
+ok('a token is read from nowhere else')
+
+token_reasons.clear()
+
+var tampered = first.tokens[0][0, 85] + (first.tokens[0][85] == 'A' ? 'B' : 'A')
+
+assert !post(first.cookie, { 'X-CSRF-Token': tampered }, nil, nil),
+    'a token with one character changed is refused'
+assert !post(first.cookie, { 'X-CSRF-Token': 'short' }, nil, nil),
+    'something that is not a token is refused'
+
+var other = issue(nil)
+
+assert !post(first.cookie, { 'X-CSRF-Token': other.tokens[0] }, nil, nil),
+    'a token from another session is refused'
+assert !post(nil, { 'X-CSRF-Token': first.tokens[0] }, nil, nil),
+    'a token without its session is refused'
+assert token_reasons ==
+    ['invalid token', 'invalid token', 'invalid token', 'invalid token'],
+    'and each of those is an invalid token'
+ok("a token that is not this session's is refused")
+
+# A sign-in regenerates the session. The token issued before it, which
+# a planted session would let an attacker know, stops working.
+var before = issue(nil)
+var signed_in = send(
+  guarded,
+  'POST',
+  '/login',
+  {
+    Cookie: before.cookie,
+    'X-CSRF-Token': before.tokens[0],
+    'Sec-Fetch-Site': 'same-origin',
+  },
+  @(request, response) {
+    request.session().regenerate()
+    request.session().set('account', 'ada')
+  },
+)
+
+assert signed_in.reached, 'the sign-in itself carries a good token'
+
+var after_cookie = cookie_of(signed_in.response)
+
+assert after_cookie != nil and after_cookie != before.cookie,
+    'and gets a new identifier'
+assert !post(after_cookie, { 'X-CSRF-Token': before.tokens[0] }, nil, nil),
+    'a token issued before the sign-in is refused after it'
+
+var after = issue(after_cookie)
+
+assert post(after_cookie, { 'X-CSRF-Token': after.tokens[0] }, nil, nil),
+    'a token issued after it is accepted'
+ok('regenerate() ends the tokens issued before it')
+
+assert send(guarded, 'POST', '/form', {
+  Connection: 'Upgrade',
+  Upgrade: 'websocket',
+  Origin: 'https://app.example',
+  Host: 'app.example',
+}, nil)
+    .reached,
+    'a WebSocket handshake from this origin needs no token'
+ok('a WebSocket handshake is held to the origin check alone')
+
+# ---------------------------------------------------------------------------
+# Options and misuse
+# ---------------------------------------------------------------------------
+
+assert message_of(@() => http.csrf({ token: true })) ==
+    "'token' is not a csrf option",
+    'an unknown option is named'
+assert raises_csrf(
+  @() => http.csrf({
+    origins: ['app.example'],
+  }),
+),
+    'an origin without a scheme is refused'
+assert raises_csrf(
+  @() => http.csrf({
+    origins: ['https://app.example/path'],
+  }),
+),
+    'an origin with a path is refused'
+assert raises_csrf(@() => http.csrf({ origins: 'https://app.example' })),
+    'origins that is not a list is refused'
+assert raises_csrf(
+  @() => http.csrf({
+    exempt: ['hooks'],
+  }),
+),
+    'an exempt prefix that is not a path is refused'
+assert raises_csrf(@() => http.csrf({ exempt: 'hooks' })),
+    'exempt that is neither a list nor a function is refused'
+assert raises_csrf(@() => http.csrf({ tokens: 'yes' })),
+    'tokens that is not a bool is refused'
+assert raises_csrf(@() => http.csrf({ header: '' })),
+    'an empty header name is refused'
+assert raises_csrf(@() => http.csrf({ on_reject: 'page' })),
+    'on_reject that is not a function is refused'
+ok('options that cannot be meant are refused when the middleware is made')
+
+assert raises_csrf(@() {
+  HttpRequest('GET', '/', Headers()).csrf_token()
+}),
+    'csrf_token() without the middleware raises'
+
+var no_tokens = send(plain, 'GET', '/', nil, nil)
+
+assert raises_csrf(@() => no_tokens.request.csrf_token()),
+    'csrf_token() with tokens off raises'
+
+var no_session = [
+  http.csrf({ tokens: true }),
+]
+
+assert message_of(@() {
+  send(no_session, 'GET', '/', nil, @(request, response) {
+    request.csrf_token()
+  })
+}).contains('register http.session() before http.csrf()'),
+    'tokens without a session say what is missing'
+ok('csrf_token() says what is missing when it cannot issue a token')
+
+# ---------------------------------------------------------------------------
+# End to end, over a real socket
+# ---------------------------------------------------------------------------
+
+var channel = isolate.channel(1)
+var task = isolate.spawn(http_csrf_app.csrf_server, channel)
+var base = 'http://' + channel.recv()
+
+var browser = http.HttpClient()
+browser.enable_cookies()
+
+var issued = browser.get(base + '/form').as_text()
+
+assert issued.length() == 86, 'the form page hands out a token'
+
+var saved = browser.post(base + '/form', nil, {
+  form: { _csrf: issued, title: 'hello' },
+})
+
+assert saved.status == 200 and saved.as_text() == 'saved hello',
+    'the form comes back with its token and is saved'
+
+var forged = browser.post(base + '/form', nil, {
+  form: { title: 'forged' },
+})
+
+assert forged.status == 403, 'the same form without its token is refused'
+
+var cross_site = browser.post(base + '/form', nil, {
+  form: { _csrf: issued, title: 'x' },
+  headers: { 'Sec-Fetch-Site': 'cross-site' },
+})
+
+assert cross_site.status == 403,
+    'and so is one from another site, even with a good token'
+ok('a form round-trips over a real socket with its token, and only with it')
+
+browser.close()
+
+catch {
+  http.get(base + '/quit')
+}
+
+task.join(5000)
+
+echo ''
+echo '═══════════════════════════════════════════════════════'
+echo '  All ${_passed} checks passed.'
+echo '═══════════════════════════════════════════════════════'

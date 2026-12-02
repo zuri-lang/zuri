@@ -577,6 +577,46 @@ describe('requests', @{
     }
   })
 
+  it('accepts a form sent with the token from its own page', @{
+    var client = http.HttpClient()
+    client.enable_cookies()
+    client.follow_redirects = false
+
+    var page = client.get(world.url + '/login').as_text()
+    var found = page.match('/name="_csrf" value="([^"]+)"/')
+
+    expect(is_dict(found)).to_be(true)
+
+    var sent = client.request('POST', world.url + '/login', {
+      form: {
+        _csrf: found[1],
+        username: 'nobody',
+        password: 'not the password',
+      },
+    })
+
+    expect(sent.status).not.to_equal(403)
+  })
+
+  it('refuses a form that a browser says another site sent', @{
+    var client = http.HttpClient()
+    client.enable_cookies()
+
+    var page = client.get(world.url + '/login').as_text()
+    var found = page.match('/name="_csrf" value="([^"]+)"/')
+
+    var sent = client.request('POST', world.url + '/login', {
+      form: {
+        _csrf: found[1],
+        username: 'nobody',
+        password: 'not the password',
+      },
+      headers: { 'Sec-Fetch-Site': 'cross-site' },
+    })
+
+    expect(sent.status).to_equal(403)
+  })
+
   it('names each page in its title, with what a visitor typed escaped', @{
     expect(http.get(world.url + '/').as_text())
         .to_contain('<title>Nyssa</title>')
