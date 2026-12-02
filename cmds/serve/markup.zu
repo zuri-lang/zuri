@@ -23,9 +23,10 @@ import .sanitize
 
 # The markup for a code block in _language_, coloured when it is Zuri,
 # or `nil` for the renderer to write it plain. Anything after a comma in
-# the fence, as in `zuri,ignore`, is not part of the language.
+# the fence, as in `zuri,ignore`, is not part of the language, and a
+# fence that names none is given an empty one.
 def _colour(code: string, language: string) {
-  var name = language.lower().split(',')[0]
+  var name = language.lower().split(',').first() or ''
 
   if name == 'zuri' or name == 'zu' {
     return highlight.zuri_code(code)

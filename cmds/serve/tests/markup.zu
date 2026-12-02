@@ -31,6 +31,10 @@ describe('render', @{
     expect(render('```sh\necho <hi>\n```\n')).to_contain('echo &lt;hi&gt;')
   })
 
+  it('writes a fence that names no language plain', @{
+    expect(render('```\necho <hi>\n```\n')).to_contain('echo &lt;hi&gt;')
+  })
+
   it('shows a task list as checkboxes nobody can tick', @{
     var page = render('- [x] done\n- [ ] not\n')
 
