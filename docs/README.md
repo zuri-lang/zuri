@@ -130,7 +130,6 @@ The output goes to `target/book` and `target/reference/html`. Then
 
 ```text
 target/site/index.html     the landing page, from docs/site
-target/site/fonts/         its fonts, the ones zuri doc's theme ships
 target/site/install.sh     the installers, from the repository root
 target/site/install.ps1
 target/site/book/          the book

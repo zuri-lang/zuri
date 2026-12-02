@@ -11,9 +11,10 @@
   <meta property="og:description"
     content="A dynamic language with its own formatter, test runner, language server, package manager, registry and bundler, all in one binary.">
   <meta property="og:type" content="website">
-  <meta name="theme-color" content="#f99320">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#131217" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="zuri-butterfly.svg" type="image/svg+xml">
-  <link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/atkinson-next-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
   <script src="site.js" defer></script>
 </head>
@@ -24,17 +25,15 @@
   <header class="topbar">
     <div class="wrap topbar-inner">
       <a class="wordmark" href="index.html">
-        <img src="zuri-butterfly.svg" alt="" width="34" height="26">
+        <img src="zuri-butterfly.svg" alt="" width="30" height="23">
         <span>Zuri</span>
       </a>
 
       <nav class="topnav" aria-label="Site">
-        <a href="book/index.html">Learn</a>
-        <a class="opt" href="reference/index.html">Reference</a>
+        <a href="book/index.html">Book</a>
+        <a href="reference/index.html">Library</a>
         <a class="opt" href="#toolchain">Toolchain</a>
-        <a class="opt" href="#ship">Ship</a>
         <a class="opt" href="https://github.com/zuri-lang/zuri">GitHub</a>
-        <a href="#download">Download</a>
         <a class="nav-install" href="#install">Install</a>
       </nav>
     </div>
@@ -42,86 +41,62 @@
 
   <main id="main">
     <section class="hero">
-      <div class="wrap">
-        <h1>One language, <span class="hl">one binary</span>, the entire development lifecycle.</h1>
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <h1>One language, one binary, the entire development lifecycle.</h1>
 
-        <div class="hero-grid">
-          <div class="hero-copy">
-            <p class="lede">
-              Build for the web without first piecing together a dozen
-              third-party tools.
-            </p>
+          <p class="lede">
+            Build for the web without first piecing together a dozen
+            third-party tools.
+          </p>
 
-            <p class="sublede">
-              Zuri comes with a standard library for the full stack, a JIT
-              compiler, and the tools you need to get from the first line
-              of code to a finished app: a formatter, a test runner, a
-              language server, a package manager, a package registry and a
-              bundler.
-            </p>
+          <p class="sublede">
+            Zuri comes with a standard library for the full stack, a JIT
+            compiler, and the tools you need to get from the first line
+            of code to a finished app: a formatter, a test runner, a
+            language server, a package manager, a package registry and a
+            bundler.
+          </p>
 
-            <div class="install" data-tabs>
-              <div class="tabs" role="tablist" aria-label="Install Zuri">
-                <button class="tab" role="tab" id="hero-unix-tab" aria-controls="hero-unix"
-                  aria-selected="true">macOS &amp; Linux</button>
-                <button class="tab" role="tab" id="hero-win-tab" aria-controls="hero-win" aria-selected="false"
-                  tabindex="-1">Windows</button>
-                <button class="tab" role="tab" id="hero-src-tab" aria-controls="hero-src" aria-selected="false"
-                  tabindex="-1">From source</button>
-              </div>
-
-              <div class="cmd" role="tabpanel" id="hero-unix" aria-labelledby="hero-unix-tab">
-                <code><span class="p">$ </span>curl -fsSL https://zurilang.org/install.sh | sh</code>
-                <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle"
-                    viewBox="0 0 24 24" aria-hidden="true">
-                    <rect x="9" y="9" width="12" height="12" rx="1" />
-                    <path d="M5 15V4h11" />
-                  </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M20 6 9 17l-5-5" />
-                  </svg></button>
-              </div>
-
-              <div class="cmd" role="tabpanel" id="hero-win" aria-labelledby="hero-win-tab" hidden>
-                <code><span class="p">&gt; </span>powershell -c &quot;irm https://zurilang.org/install.ps1 | iex&quot;</code>
-                <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle"
-                    viewBox="0 0 24 24" aria-hidden="true">
-                    <rect x="9" y="9" width="12" height="12" rx="1" />
-                    <path d="M5 15V4h11" />
-                  </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M20 6 9 17l-5-5" />
-                  </svg></button>
-              </div>
-
-              <div class="cmd" role="tabpanel" id="hero-src" aria-labelledby="hero-src-tab" hidden>
-                <code><span class="p">$ </span>git clone https://github.com/zuri-lang/zuri &amp;&amp; cd zuri &amp;&amp; cargo patch-crates &amp;&amp; cargo build --release</code>
-                <button class="copy" type="button" aria-label="Copy the build commands"><svg class="idle"
-                    viewBox="0 0 24 24" aria-hidden="true">
-                    <rect x="9" y="9" width="12" height="12" rx="1" />
-                    <path d="M5 15V4h11" />
-                  </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M20 6 9 17l-5-5" />
-                  </svg></button>
-              </div>
-
-              <p class="install-note">
-                Linux and macOS on x86-64 and ARM, and Windows on x86-64.
-                Run <code>zuri upgrade</code> to update Zuri itself.
-                <a href="book/ch01-01-installation.html">Installation guide</a>
-                or <a href="#download">download an archive</a>
-              </p>
+          <div class="install" data-tabs>
+            <div class="tabs" role="tablist" aria-label="Install Zuri">
+              <button class="tab" role="tab" id="hero-unix-tab" aria-controls="hero-unix" aria-selected="true">macOS and Linux</button>
+              <button class="tab" role="tab" id="hero-win-tab" aria-controls="hero-win" aria-selected="false" tabindex="-1">Windows</button>
+              <button class="tab" role="tab" id="hero-src-tab" aria-controls="hero-src" aria-selected="false" tabindex="-1">From source</button>
             </div>
 
-            <div class="actions">
-              <a class="btn primary" href="book/ch01-00-getting-started.html">Get started <span class="arrow"
-                  aria-hidden="true">&rarr;</span></a>
-              <a class="btn" href="#toolchain">Tour the toolchain</a>
+            <div class="cmd" role="tabpanel" id="hero-unix" aria-labelledby="hero-unix-tab">
+              <code><span class="p">$ </span>curl -fsSL https://zurilang.org/install.sh | sh</code>
+              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+            </div>
+
+            <div class="cmd" role="tabpanel" id="hero-win" aria-labelledby="hero-win-tab" hidden>
+              <code><span class="p">&gt; </span>powershell -c &quot;irm https://zurilang.org/install.ps1 | iex&quot;</code>
+              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+            </div>
+
+            <div class="cmd" role="tabpanel" id="hero-src" aria-labelledby="hero-src-tab" hidden>
+              <code><span class="p">$ </span>git clone https://github.com/zuri-lang/zuri &amp;&amp; cd zuri &amp;&amp; cargo patch-crates &amp;&amp; cargo build --release</code>
+              <button class="copy" type="button" aria-label="Copy the build commands"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
             </div>
           </div>
 
-          <div class="hero-demo">
-            <div class="plate player" data-player aria-label="A project going from zuri init to a shipped executable">
-              <div class="plate-head"><span>ada@laptop: ~/weather</span></div>
-              <div class="scenes" aria-live="off">
+          <p class="install-note">
+            <span data-latest>Linux and macOS on x86-64 and ARM, and Windows on x86-64.</span>
+            <a href="#download">Download an archive</a>
+            <a href="book/ch01-01-installation.html">Installation guide</a>
+          </p>
+
+          <div class="actions">
+            <a class="btn primary" href="book/ch01-00-getting-started.html">Get started</a>
+            <a class="btn" href="book/index.html">Read the book</a>
+          </div>
+        </div>
+
+        <div class="hero-demo">
+          <div class="window player" data-player aria-label="A project going from zuri init to a shipped executable">
+            <div class="window-bar"><span class="window-title">ada@laptop: ~/weather</span></div>
+            <div class="scenes" aria-live="off">
                 <div class="scene" data-scene="init">
                   <pre class="term"><code><span class="t-path">~ </span><span class="t-p">$ </span><span class="t-c" data-type>zuri init weather --yes</span>
 <span class="t-o" data-out>  <span class="t-head">zuri init</span>  weather 0.1.0
@@ -171,25 +146,21 @@ Installed 1 package.</span></code></pre>
 <span class="t-o" data-out>Hello, world!</span></code></pre>
                 </div>
               </div>
-              <div class="steps" role="group" aria-label="Steps">
-                <button class="step" type="button" data-step="init" aria-pressed="true">init</button>
-                <button class="step" type="button" data-step="install" aria-pressed="false">install</button>
-                <button class="step" type="button" data-step="run" aria-pressed="false">run</button>
-                <button class="step" type="button" data-step="test" aria-pressed="false">test</button>
-                <button class="step" type="button" data-step="fmt" aria-pressed="false">fmt</button>
-                <button class="step" type="button" data-step="bundle" aria-pressed="false">bundle</button>
-                <button class="step" type="button" data-step="ship" aria-pressed="false">ship</button>
-              </div>
+            <div class="steps" role="group" aria-label="Steps">
+              <button class="step" type="button" data-step="init" aria-pressed="true">init</button>
+              <button class="step" type="button" data-step="install" aria-pressed="false">install</button>
+              <button class="step" type="button" data-step="run" aria-pressed="false">run</button>
+              <button class="step" type="button" data-step="test" aria-pressed="false">test</button>
+              <button class="step" type="button" data-step="fmt" aria-pressed="false">fmt</button>
+              <button class="step" type="button" data-step="bundle" aria-pressed="false">bundle</button>
+              <button class="step" type="button" data-step="ship" aria-pressed="false">ship</button>
             </div>
           </div>
         </div>
       </div>
-    </section>
 
-    <section class="box" aria-label="What ships in the zuri binary">
-      <div class="wrap box-inner">
-        <p class="box-label">In the box</p>
-        <ul class="box-list">
+      <div class="wrap">
+        <ul class="inbox" aria-label="What ships in the zuri binary">
           <li>REPL</li>
           <li>Tiered JIT</li>
           <li>Standard library</li>
@@ -204,155 +175,10 @@ Installed 1 package.</span></code></pre>
       </div>
     </section>
 
-    <section class="section" id="philosophy">
-      <div class="wrap split">
-        <div>
-          <p class="label">Why Zuri?</p>
-          <h2>A language and its libraries, designed together.</h2>
-
-          <div class="prose">
-            <p>
-              In most languages, serving a web page or saving a record to
-              a database starts with research. You pick a package manager,
-              an HTTP framework, a database driver, a validation library
-              and a template engine. Each one comes from a different
-              author, follows its own conventions and has its own
-              documentation.
-            </p>
-
-            <p class="pull">
-              Learning how the pieces fit together often takes longer
-              than learning the language.
-            </p>
-
-            <p>
-              <strong>Zuri ships those pieces with the language.</strong>
-              The runtime, the server, the database layer and the tools
-              were designed together. They follow the same conventions
-              and they are documented in the same book.
-            </p>
-          </div>
-        </div>
-
-        <ul class="swap" aria-label="What Zuri ships in place of assembled tools">
-          <li class="swap-head"><span>Usually, you install</span><span>In Zuri</span></li>
-          <li><span class="from">a package manager and a lockfile</span><code>zuri install</code></li>
-          <li><span class="from">an HTTP framework</span><code>import http</code></li>
-          <li><span class="from">a database driver for each engine</span><code>import sql</code></li>
-          <li><span class="from">a validation library</span><code>import validate</code></li>
-          <li><span class="from">a template engine</span><code>import wire</code></li>
-          <li><span class="from">a test runner</span><code>zuri test</code></li>
-          <li><span class="from">a formatter</span><code>zuri fmt</code></li>
-          <li><span class="from">a language server</span><code>zuri lsp</code></li>
-          <li><span class="from">a bundler</span><code>zuri bundle</code></li>
-          <li><span class="from">a package registry</span><code>zuri serve</code></li>
-        </ul>
-      </div>
-    </section>
-
-    <section class="section" id="toolchain">
+    <section class="section" id="dialect">
       <div class="wrap">
         <div class="head">
-          <p class="label">The toolchain</p>
-          <h2>The toolchain comes with the language.</h2>
-          <p class="intro">
-            Each of these is a subcommand of the <code>zuri</code> binary.
-            They were built alongside the language and are covered in the
-            same book, so once Zuri is installed, you have all of them.
-          </p>
-        </div>
-
-        <ol class="cmds">
-          <li>
-            <a href="book/ch01-02-hello-world.html">
-              <code>zuri run</code>
-              <strong>Run anything</strong>
-              <span>Run a script, a package or a whole directory. Run <code>zuri</code> on its own for a REPL, or
-                add <code>-w</code> to run the program again whenever a file changes.</span>
-              <em>Hello, World!</em>
-            </a>
-          </li>
-          <li>
-            <a href="book/ch23-00-testing.html">
-              <code>zuri test</code>
-              <strong>Test runner</strong>
-              <span>Each test file runs in its own process, as many at a time as <code>--jobs</code> allows. Filters
-                and timeouts are built in, and the report points to the line that failed.</span>
-              <em>Testing</em>
-            </a>
-          </li>
-          <li>
-            <a href="book/ch01-02-hello-world.html#formatting">
-              <code>zuri fmt</code>
-              <strong>Formatter</strong>
-              <span>Formats every Zuri file the same way. Add <code>--dry-run</code> to use it as a check in a commit
-                hook or a CI job.</span>
-              <em>Formatting</em>
-            </a>
-          </li>
-          <li>
-            <a href="book/ch29-00-editors.html">
-              <code>zuri lsp</code>
-              <strong>Language server</strong>
-              <span>Completion, navigation, diagnostics, refactoring and test running in any editor that supports
-                LSP.</span>
-              <em>Editor Support</em>
-            </a>
-          </li>
-          <li>
-            <a href="book/ch27-02-installing.html">
-              <code>zuri install</code>
-              <strong>Package manager</strong>
-              <span>Resolves version ranges into a lockfile with one version of each package. Use
-                <code>zuri publish</code> to share your own, and <code>--dry-run</code> to preview any command that
-                changes a project.</span>
-              <em>Installing Packages</em>
-            </a>
-          </li>
-          <li>
-            <a href="book/ch27-06-nyssa.html">
-              <code>zuri serve</code>
-              <strong>Package registry</strong>
-              <span>Nyssa is a full package registry with its own website. Host one for your team, your company or
-                the public.</span>
-              <em>Running Nyssa</em>
-            </a>
-          </li>
-          <li>
-            <a href="book/ch27-05-bundles.html">
-              <code>zuri bundle</code>
-              <strong>Bundler</strong>
-              <span>Packages your program and the runtime as a directory, an archive, a single executable or a macOS
-                app. You can build for every platform from one machine.</span>
-              <em>Bundles</em>
-            </a>
-          </li>
-          <li>
-            <a href="book/ch27-05-bundles.html#upgrading-zuri">
-              <code>zuri upgrade</code>
-              <strong>Self-update</strong>
-              <span>Updates Zuri to a newer release, and checks the download against its published checksum before
-                replacing anything.</span>
-              <em>Upgrading</em>
-            </a>
-          </li>
-          <li>
-            <a href="book/ch27-04-commands.html">
-              <code>zuri &lt;yours&gt;</code>
-              <strong>Your own commands</strong>
-              <span>Projects and packages can add their own commands to <code>zuri</code>. They are written in Zuri
-                and appear in <code>zuri --help</code> next to the built-in ones.</span>
-              <em>Commands From Packages</em>
-            </a>
-          </li>
-        </ol>
-      </div>
-    </section>
-
-    <section class="section ink" id="dialect">
-      <div class="wrap">
-        <div class="head">
-          <p class="label">No setup</p>
+          <p class="eyebrow">No setup</p>
           <h2>A complete web service, with no dependencies.</h2>
           <p class="intro">
             Everything this program imports comes with Zuri, so there is
@@ -361,8 +187,8 @@ Installed 1 package.</span></code></pre>
         </div>
 
         <div class="pair">
-          <div class="plate">
-            <div class="plate-head"><span>signup.zu</span></div>
+          <div class="window">
+            <div class="window-bar"><span class="window-title">signup.zu</span></div>
             <pre><code class="zu">import http
 import validate
 import log
@@ -390,14 +216,14 @@ server.listen()</code></pre>
           </div>
 
           <div class="stack">
-            <div class="plate">
-              <div class="plate-head"><span>ada@laptop: ~/signup</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">ada@laptop: ~/signup</span></div>
               <pre class="term"><code><span class="t-path">~/signup </span><span class="t-p">$ </span><span class="t-c">zuri run signup.zu</span>
 <span class="t-log">2026-10-09T21:43:40+01:00 INFO [signup]: signed up ada@example.com</span></code></pre>
             </div>
 
-            <div class="plate">
-              <div class="plate-head"><span>another terminal</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">another terminal</span></div>
               <pre class="term"><code><span class="t-p">$</span> <span class="t-c">curl -X POST localhost:3000/signup -d '{"name":"Ada","email":"ada@example.com"}'</span>
 <span class="t-o">{"ok":true}</span>
 
@@ -426,10 +252,87 @@ server.listen()</code></pre>
       </div>
     </section>
 
-    <section class="section field teal" id="batteries">
+    <section class="section tint" id="philosophy">
+      <div class="wrap split">
+        <div>
+          <p class="eyebrow">Why Zuri?</p>
+          <h2>A language and its libraries, designed together.</h2>
+
+          <div class="prose">
+            <p>
+              In most languages, serving a web page or saving a record to
+              a database starts with research. You pick a package manager,
+              an HTTP framework, a database driver, a validation library
+              and a template engine. Each one comes from a different
+              author, follows its own conventions and has its own
+              documentation.
+            </p>
+
+            <p class="pull">
+              Learning how the pieces fit together often takes longer
+              than learning the language.
+            </p>
+
+            <p>
+              <strong>Zuri ships those pieces with the language.</strong>
+              The runtime, the server, the database layer and the tools
+              were designed together. They follow the same conventions
+              and they are documented in the same book.
+            </p>
+          </div>
+        </div>
+
+        <table class="swap">
+          <caption class="hidden">What Zuri ships in place of assembled tools</caption>
+          <thead>
+            <tr><th scope="col">Usually, you install</th><th scope="col">In Zuri</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>a package manager and a lockfile</td><td><code>zuri install</code></td></tr>
+            <tr><td>an HTTP framework</td><td><code>import http</code></td></tr>
+            <tr><td>a database driver for each engine</td><td><code>import sql</code></td></tr>
+            <tr><td>a validation library</td><td><code>import validate</code></td></tr>
+            <tr><td>a template engine</td><td><code>import wire</code></td></tr>
+            <tr><td>a test runner</td><td><code>zuri test</code></td></tr>
+            <tr><td>a formatter</td><td><code>zuri fmt</code></td></tr>
+            <tr><td>a language server</td><td><code>zuri lsp</code></td></tr>
+            <tr><td>a bundler</td><td><code>zuri bundle</code></td></tr>
+            <tr><td>a package registry</td><td><code>zuri serve</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section" id="toolchain">
       <div class="wrap">
         <div class="head">
-          <p class="label">Batteries included</p>
+          <p class="eyebrow">The toolchain</p>
+          <h2>The toolchain comes with the language.</h2>
+          <p class="intro">
+            Each of these is a subcommand of the <code>zuri</code> binary.
+            They were built alongside the language and are covered in the
+            same book, so once Zuri is installed, you have all of them.
+          </p>
+        </div>
+
+        <ul class="commands">
+          <li><a href="book/ch01-02-hello-world.html"><code>zuri run</code><strong>Run anything</strong><span>Run a script, a package or a whole directory. Run <code>zuri</code> on its own for a REPL, or add <code>-w</code> to run the program again whenever a file changes.</span></a></li>
+          <li><a href="book/ch23-00-testing.html"><code>zuri test</code><strong>Test runner</strong><span>Each test file runs in its own process, as many at a time as <code>--jobs</code> allows. Filters and timeouts are built in, and the report points to the line that failed.</span></a></li>
+          <li><a href="book/ch01-02-hello-world.html#formatting"><code>zuri fmt</code><strong>Formatter</strong><span>Formats every Zuri file the same way. Add <code>--dry-run</code> to use it as a check in a commit hook or a CI job.</span></a></li>
+          <li><a href="book/ch29-00-editors.html"><code>zuri lsp</code><strong>Language server</strong><span>Completion, navigation, diagnostics, refactoring and test running in any editor that supports LSP.</span></a></li>
+          <li><a href="book/ch27-02-installing.html"><code>zuri install</code><strong>Package manager</strong><span>Resolves version ranges into a lockfile with one version of each package. Use <code>zuri publish</code> to share your own, and <code>--dry-run</code> to preview any command that changes a project.</span></a></li>
+          <li><a href="book/ch27-06-nyssa.html"><code>zuri serve</code><strong>Package registry</strong><span>Nyssa is a full package registry with its own website. Host one for your team, your company or the public.</span></a></li>
+          <li><a href="book/ch27-05-bundles.html"><code>zuri bundle</code><strong>Bundler</strong><span>Packages your program and the runtime as a directory, an archive, a single executable or a macOS app. You can build for every platform from one machine.</span></a></li>
+          <li><a href="book/ch27-05-bundles.html#upgrading-zuri"><code>zuri upgrade</code><strong>Self-update</strong><span>Updates Zuri to a newer release, and checks the download against its published checksum before replacing anything.</span></a></li>
+          <li><a href="book/ch27-04-commands.html"><code>zuri &lt;yours&gt;</code><strong>Your own commands</strong><span>Projects and packages can add their own commands to <code>zuri</code>. They are written in Zuri and appear in <code>zuri --help</code> next to the built-in ones.</span></a></li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section tint" id="batteries">
+      <div class="wrap">
+        <div class="head">
+          <p class="eyebrow">Batteries included</p>
           <h2>You may not need a framework.</h2>
           <p class="intro">
             Each of these programs runs as shown on a fresh install, with
@@ -456,8 +359,8 @@ server.listen()</code></pre>
           </div>
 
           <div class="pair" role="tabpanel" id="b-sql" aria-labelledby="b-sql-tab">
-            <div class="plate">
-              <div class="plate-head"><span>shop.zu</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">shop.zu</span></div>
               <pre><code class="zu">import sql
 
 var db = sql.open(&#x27;sqlite://shop.db&#x27;)
@@ -471,8 +374,8 @@ for order in db.query(&#x27;select * from orders where total &gt; ?&#x27;, [25])
 }</code></pre>
             </div>
 
-            <div class="plate output">
-              <div class="plate-head"><span>output</span></div>
+            <div class="window output">
+              <div class="window-bar"><span class="window-title">output</span></div>
               <pre class="term"><code>Kettle: 34.5</code></pre>
             </div>
           </div>
@@ -482,8 +385,8 @@ for order in db.query(&#x27;select * from orders where total &gt; ?&#x27;, [25])
             string. <a class="more" href="book/ch17-00-sql.html">Read more</a></p>
 
           <div class="pair" role="tabpanel" id="b-wire" aria-labelledby="b-wire-tab" hidden>
-            <div class="plate">
-              <div class="plate-head"><span>page.zu</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">page.zu</span></div>
               <pre><code class="zu">import wire
 
 var page = &#x27;
@@ -498,8 +401,8 @@ echo wire.render_string(page, {
 })</code></pre>
             </div>
 
-            <div class="plate output">
-              <div class="plate-head"><span>output</span></div>
+            <div class="window output">
+              <div class="window-bar"><span class="window-title">output</span></div>
               <pre class="term"><code>&lt;h1&gt;TODAY&lt;/h1&gt;
 &lt;ul&gt;
   &lt;li&gt;Ship the release&lt;/li&gt;&lt;li&gt;&amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;&lt;/li&gt;
@@ -512,8 +415,8 @@ echo wire.render_string(page, {
               href="book/ch14-00-wire.html">Read more</a></p>
 
           <div class="pair" role="tabpanel" id="b-isolate" aria-labelledby="b-isolate-tab" hidden>
-            <div class="plate">
-              <div class="plate-head"><span>digests.zu</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">digests.zu</span></div>
               <pre><code class="zu">import isolate
 import hash
 
@@ -527,8 +430,8 @@ var digests = isolate.map(digest, [&#x27;alpha&#x27;, &#x27;beta&#x27;, &#x27;ga
 echo digests.map(@(d) =&gt; d[,12])</code></pre>
             </div>
 
-            <div class="plate output">
-              <div class="plate-head"><span>output</span></div>
+            <div class="window output">
+              <div class="window-bar"><span class="window-title">output</span></div>
               <pre class="term"><code>[8ed3f6ad685b, f44e64e75f39, be9d587defa1]</code></pre>
             </div>
           </div>
@@ -538,8 +441,8 @@ echo digests.map(@(d) =&gt; d[,12])</code></pre>
               class="more" href="book/ch11-00-isolates.html">Read more</a></p>
 
           <div class="pair" role="tabpanel" id="b-auth" aria-labelledby="b-auth-tab" hidden>
-            <div class="plate">
-              <div class="plate-head"><span>login.zu</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">login.zu</span></div>
               <pre><code class="zu">import bcrypt
 import jwt
 
@@ -554,8 +457,8 @@ if bcrypt.compare(&#x27;correct horse battery staple&#x27;, stored) {
 }</code></pre>
             </div>
 
-            <div class="plate output">
-              <div class="plate-head"><span>output</span></div>
+            <div class="window output">
+              <div class="window-bar"><span class="window-title">output</span></div>
               <pre class="term"><code>signed in as ada</code></pre>
             </div>
           </div>
@@ -565,8 +468,8 @@ if bcrypt.compare(&#x27;correct horse battery staple&#x27;, stored) {
               href="reference/index.html">Read more</a></p>
 
           <div class="pair" role="tabpanel" id="b-images" aria-labelledby="b-images-tab" hidden>
-            <div class="plate">
-              <div class="plate-head"><span>poster.zu</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">poster.zu</span></div>
               <pre><code class="zu">import imagine { Image }
 
 Image(480, 270, &#x27;#1e3a5f&#x27;)
@@ -579,8 +482,8 @@ Image(480, 270, &#x27;#1e3a5f&#x27;)
 echo Image.open(&#x27;poster.png&#x27;).size()</code></pre>
             </div>
 
-            <div class="plate output">
-              <div class="plate-head"><span>output</span></div>
+            <div class="window output">
+              <div class="window-bar"><span class="window-title">output</span></div>
               <pre class="term"><code>{width: 480, height: 270}</code></pre>
               <figure class="output-figure"><img src="poster.png"
                   alt="A poster in the four wing colors: an orange sun over purple and red mountains on a teal sea, under a navy sky."
@@ -593,8 +496,8 @@ echo Image.open(&#x27;poster.png&#x27;).size()</code></pre>
               class="more" href="book/ch16-00-imagine.html">Read more</a></p>
 
           <div class="pair" role="tabpanel" id="b-ffi" aria-labelledby="b-ffi-tab" hidden>
-            <div class="plate">
-              <div class="plate-head"><span>native.zu</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">native.zu</span></div>
               <pre><code class="zu">import ffi
 
 var c = ffi.open(ffi.LIBC).declare(&#x27;
@@ -607,8 +510,8 @@ echo c.strlen(&#x27;Hello from C&#x27;)
 echo c.div(17, 5)</code></pre>
             </div>
 
-            <div class="plate output">
-              <div class="plate-head"><span>output</span></div>
+            <div class="window output">
+              <div class="window-bar"><span class="window-title">output</span></div>
               <pre class="term"><code>12
 {quot: 3, rem: 2}</code></pre>
             </div>
@@ -619,8 +522,8 @@ echo c.div(17, 5)</code></pre>
               href="book/ch26-00-ffi.html">Read more</a></p>
 
           <div class="pair" role="tabpanel" id="b-testing" aria-labelledby="b-testing-tab" hidden>
-            <div class="plate">
-              <div class="plate-head"><span>tests/cart.test.zu</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">tests/cart.test.zu</span></div>
               <pre><code class="zu">import test { * }
 
 def subtotal(items) {
@@ -640,8 +543,8 @@ describe(&#x27;subtotal&#x27;, @{
 })</code></pre>
             </div>
 
-            <div class="plate output">
-              <div class="plate-head"><span>output</span></div>
+            <div class="window output">
+              <div class="window-bar"><span class="window-title">output</span></div>
               <pre class="term"><code><span class="t-p">$</span> <span class="t-c">zuri test</span>
 
   <span class="t-head">zuri test</span>  1 file in tests
@@ -661,103 +564,201 @@ describe(&#x27;subtotal&#x27;, @{
       </div>
     </section>
 
-    <section class="section" id="library">
-      <div class="wrap">
-        <div class="head">
-          <p class="label">The standard library</p>
-          <h2>Everything is one import away.</h2>
-          <p class="intro">
-            Every module is available with a plain <code>import</code>,
-            and every public name is documented in the
-            <a href="reference/index.html">standard library reference</a>,
-            which is generated from the doc comments in the source.
-          </p>
+    <section class="section" id="language">
+      <div class="wrap split">
+        <div>
+          <p class="eyebrow">Language design</p>
+          <h2>Dynamic, with guard rails.</h2>
+
+          <div class="prose">
+            <p>
+              Zuri's syntax will feel familiar if you've written
+              JavaScript, Python or Ruby. What it adds is a set of checks
+              that dynamic languages usually leave to code review.
+            </p>
+
+            <p>
+              Classes are sealed, parameters can declare types that are
+              checked when the function is called, and private methods
+              and module members really are private. <strong>These are
+                the mistakes that are easy to miss when you read code,
+                so Zuri catches them for you.</strong>
+            </p>
+
+            <p>
+              Error messages tell you what went wrong and point to the
+              line where it happened, whether you see them in your editor,
+              at compile time or while the program is running.
+            </p>
+          </div>
+
+          <div class="window">
+            <div class="window-bar"><span class="window-title">account.zu</span></div>
+            <pre><code class="zu">class Account {
+  @new(owner: string) {
+    self.owner = owner
+    self._balance = 0
+  }
+
+  deposit(amount: number) {
+    self._balance += amount
+    return self._balance
+  }
+}
+
+var account = Account(&#x27;ada&#x27;)</code></pre>
+          </div>
         </div>
 
-        <dl class="modules">
-          <div>
-            <dt>The web</dt>
-            <dd><code>http</code> <span>server, client, HTTP/2, WebSocket</span> <code>wire</code>
-              <span>templates</span> <code>html</code> <span>HTML5 parser, CSS selectors</span> <code>url</code>
-              <code>mime</code>
-            </dd>
-          </div>
-          <div>
-            <dt>Mail</dt>
-            <dd><code>mail</code> <span>SMTP, IMAP and POP3, clients and servers</span></dd>
-          </div>
-          <div>
-            <dt>Networking</dt>
-            <dd><code>net</code> <span>TCP, UDP, TLS, DTLS, polling</span> <code>rpc</code> <span>JSON-RPC 2.0</span>
-            </dd>
-          </div>
-          <div>
-            <dt>Databases</dt>
-            <dd><code>sql</code> <span>SQLite, PostgreSQL, MySQL, MariaDB, pools, transactions</span></dd>
-          </div>
-          <div>
-            <dt>Data formats</dt>
-            <dd><code>json</code> <code>yaml</code> <code>toml</code> <code>csv</code> <code>struct</code>
-              <code>base64</code> <code>convert</code>
-            </dd>
-          </div>
-          <div>
-            <dt>Correctness</dt>
-            <dd><code>validate</code> <code>types</code> <code>enum</code></dd>
-          </div>
-          <div>
-            <dt>Security</dt>
-            <dd><code>crypto</code> <code>hash</code> <code>bcrypt</code> <code>jwt</code> <code>uuid</code></dd>
-          </div>
-          <div>
-            <dt>The machine</dt>
-            <dd><code>os</code> <code>env</code> <code>io</code> <code>args</code> <code>log</code> <code>stat</code>
-              <code>date</code> <span>with the IANA time zones</span>
-            </dd>
-          </div>
-          <div>
-            <dt>Concurrency</dt>
-            <dd><code>isolate</code> <span>OS threads, separate heaps, channels</span></dd>
-          </div>
-          <div>
-            <dt>Numbers and collections</dt>
-            <dd><code>math</code> <code>array</code> <span>typed arrays</span> <code>set</code></dd>
-          </div>
-          <div>
-            <dt>Archives</dt>
-            <dd><code>compress</code> <span>gzip, zlib, deflate, bzip2, brotli, zstd, lz4, tar, zip</span></dd>
-          </div>
-          <div>
-            <dt>Images and color</dt>
-            <dd><code>imagine</code> <span>decode, draw, filter, encode</span> <code>colors</code> <span>color spaces,
-                terminal color</span></dd>
-          </div>
-          <div>
-            <dt>Interop</dt>
-            <dd><code>ffi</code> <span>C and Rust libraries, callbacks</span></dd>
-          </div>
-          <div>
-            <dt>Testing</dt>
-            <dd><code>test</code> <span>suites, expectations, mocks and spies</span></dd>
-          </div>
-          <div>
-            <dt>Metaprogramming</dt>
-            <dd><code>zuri</code> <span>lexer, parser, compiler, reflection</span></dd>
-          </div>
-        </dl>
+        <div class="errors">
+          <figure>
+            <figcaption>Typed parameters are checked at the call <code>account.deposit('50')</code></figcaption>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">ada@laptop: ~</span></div>
+              <pre class="term"><code><span class="t-p">$</span> <span class="t-c">zuri run account.zu</span>
+<span class="t-err">Unhandled TypeError:</span> deposit() expects parameter &#x27;amount&#x27; (argument 1) to be a number, got string
+  --&gt; /home/ada/account.zu:7
 
-        <p class="closing">
-          The modules were designed together, so going from a database
-          query to a hash to an HTTP response doesn't mean learning a
-          new style each time.
-        </p>
+  5 |   }
+  6 | 
+&gt; 7 |   deposit(amount: number) {
+  8 |     self._balance += amount
+  9 |     return self._balance
+
+<span class="t-dim">Stack trace (most recent call last):</span>
+<span class="t-dim">  at deposit() /home/ada/account.zu:7</span>
+<span class="t-dim">  at @.script() /home/ada/account.zu:15</span></code></pre>
+            </div>
+          </figure>
+
+          <figure>
+            <figcaption>Classes are sealed <code>account.nickname = 'countess'</code></figcaption>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">ada@laptop: ~</span></div>
+              <pre class="term"><code><span class="t-p">$</span> <span class="t-c">zuri run account.zu</span>
+<span class="t-err">Unhandled PropertyError:</span> undefined field &#x27;nickname&#x27; on instance of &#x27;Account&#x27;
+  --&gt; /home/ada/account.zu:15
+
+  13 | var account = Account(&#x27;ada&#x27;)
+  14 | 
+&gt; 15 | account.nickname = &#x27;countess&#x27;
+
+<span class="t-dim">Stack trace (most recent call last):</span>
+<span class="t-dim">  at @.script() /home/ada/account.zu:15</span></code></pre>
+            </div>
+          </figure>
+
+          <figure>
+            <figcaption>Private stays private, before a line runs <code>echo account._balance</code></figcaption>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">ada@laptop: ~</span></div>
+              <pre class="term"><code><span class="t-p">$</span> <span class="t-c">zuri run account.zu</span>
+<span class="t-err">SyntaxError:</span> &#x27;_balance&#x27; is private and can only be accessed via &#x27;self&#x27; or &#x27;parent&#x27;
+  --&gt; /home/ada/account.zu:15:14
+   |
+15 | echo account._balance
+   |              ^</code></pre>
+            </div>
+          </figure>
+        </div>
       </div>
     </section>
 
-    <section class="section field purple" id="ship">
+    <section class="section tint" id="editors">
+      <div class="wrap split editor-split">
+        <div class="window editor" aria-label="An editor showing a diagnostic and a completion list from zuri lsp">
+          <div class="window-bar"><span class="window-title">account.zu</span></div>
+          <pre><code><span class="ln"><span class="zk">class</span> <span class="zt">Account</span> {</span><span class="ln">  <span class="zd">@new</span>(owner: <span class="zt">string</span>) {</span><span class="ln">    <span class="zk">self</span>.owner = owner</span><span class="ln">    <span class="zk">self</span>._balance = <span class="zn">0</span></span><span class="ln">  }</span><span class="ln"> </span><span class="ln">  <span class="zf">deposit</span>(amount: <span class="zt">number</span>) {</span><span class="ln">    <span class="zk">self</span>._balance += amount</span><span class="ln">    <span class="zk">return</span> <span class="zk">self</span>._balance</span><span class="ln">  }</span><span class="ln">}</span><span class="ln"> </span><span class="ln"><span class="zk">var</span> account = <span class="zf">Account</span>(<span class="zs">'ada'</span>)</span><span class="ln">account.<span class="zf">deposit</span>(<span class="squiggle"><span class="zs">'50'</span></span>)<span class="popup hover"><b>TypeError</b> deposit() expects parameter 'amount' (argument 1) to be a number, got string</span></span><span class="ln"> </span><span class="ln"> </span><span class="ln">account.<span class="cursor"></span><span class="popup complete"><span class="sel"><i class="m">m</i>deposit<small>(amount: number)</small></span><span><i class="f">f</i>owner</span><span><i class="m">m</i>to_string<small>()</small></span></span></span></code></pre>
+        </div>
+
+        <div>
+          <p class="eyebrow">Editor support</p>
+          <h2>Works in the editor you already use.</h2>
+          <p class="intro">
+            <code>zuri lsp</code> is a complete language server. It's
+            written in Zuri and uses the compiler's own parser, so the
+            errors in your editor match the ones you'd get when running
+            the code.
+          </p>
+
+          <dl class="features">
+            <div><dt>Completion</dt><dd>Members, names in scope and module exports. Missing imports are added for you.</dd></div>
+            <div><dt>Diagnostics as you type</dt><dd>The same messages the runtime gives, with quick fixes where possible.</dd></div>
+            <div><dt>Navigation</dt><dd>Definitions, references, implementations, call and type hierarchies.</dd></div>
+            <div><dt>Refactoring</dt><dd>Rename across the workspace, extract and inline variables and functions.</dd></div>
+            <div><dt>Hover and signatures</dt><dd>Documentation formatted the same way as in the reference.</dd></div>
+            <div><dt>Tests and formatting</dt><dd>Run a single test from your editor, and format a file or a selection.</dd></div>
+          </dl>
+
+          <p class="editors">
+            <a href="https://open-vsx.org/extension/zuri-lang/zuri-vscode">VS Codium, Cursor, Windsurf</a>
+            <a href="https://marketplace.visualstudio.com/items?itemName=zuri-lang.zuri-vscode">VS Code</a>
+            <a href="book/ch29-00-editors.html#neovim">Neovim</a>
+            <a href="book/ch29-00-editors.html#helix">Helix</a>
+            <a href="book/ch29-00-editors.html#sublime-text">Sublime Text</a>
+            <a href="book/ch29-00-editors.html#emacs">Emacs</a>
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="performance">
+      <div class="wrap">
+        <div class="head">
+          <p class="eyebrow">Performance</p>
+          <h2>Fast, with no tuning required.</h2>
+          <p class="intro">
+            Zuri has a tiered JIT compiler built on Cranelift, the code
+            generator behind <code>wasmtime</code>. Hot code is compiled
+            in the background and specialized for the types it actually
+            uses. You don't need annotations or flags for any of it.
+          </p>
+        </div>
+
+        <ol class="tiers">
+          <li>
+            <h3>The interpreter</h3>
+            <p>Your program starts right away as bytecode. Every function starts here, and the runtime keeps
+              track of which ones run most often.</p>
+          </li>
+          <li>
+            <h3>Kebbi</h3>
+            <p>The fast baseline compiler turns a hot function into machine code that keeps values in registers. It
+              works out what it can about types before compiling.</p>
+          </li>
+          <li>
+            <h3>Bayelsa</h3>
+            <p>The optimizing compiler represents the function as a graph of typed values. It inlines small
+              functions, moves checks out of loops and speculates based on how the code has behaved so far.</p>
+          </li>
+        </ol>
+
+        <div class="trio">
+          <div>
+            <h3>Compiling doesn't block</h3>
+            <p>Both compilers run on background threads. Your program keeps running the code it has until the faster
+              version is ready.</p>
+          </div>
+          <div>
+            <h3>Use every core</h3>
+            <p>Isolates run on OS threads, each with its own heap, so parallel code needs no locks and can't share
+              state by accident.</p>
+          </div>
+          <div>
+            <h3>Native when it matters</h3>
+            <p>When a fast native implementation already exists, call the C or Rust library directly through
+              <code>ffi</code>.</p>
+          </div>
+        </div>
+
+        <p class="after"><a class="more" href="book/ch22-00-performance.html">Performance and the JIT</a></p>
+      </div>
+    </section>
+
+    <section class="section tint" id="ship">
       <div class="wrap split">
         <div>
-          <p class="label">Bundles</p>
+          <p class="eyebrow">Bundles</p>
           <h2>Run your program where Zuri isn't installed.</h2>
           <p class="intro">
             <code>zuri bundle</code> packages your program, the packages
@@ -787,12 +788,12 @@ describe(&#x27;subtotal&#x27;, @{
             bundles are signed ad hoc, which is enough to run them on
             Apple silicon. The book explains how to sign with a Developer
             ID and notarize.
-            <a class="more" href="book/ch27-05-bundles.html">Bundles and upgrades</a>
           </p>
+          <p><a class="more" href="book/ch27-05-bundles.html">Bundles and upgrades</a></p>
         </div>
 
-        <div class="plate">
-          <div class="plate-head"><span>ada@laptop: ~/weather</span></div>
+        <div class="window">
+          <div class="window-bar"><span class="window-title">ada@laptop: ~/weather</span></div>
           <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c">zuri bundle --format exe</span>
 <span class="t-o">Built /home/ada/weather/dist/weather-0.1.0-x86_64-unknown-linux-gnu</span>
 
@@ -810,7 +811,7 @@ describe(&#x27;subtotal&#x27;, @{
     <section class="section" id="packages">
       <div class="wrap">
         <div class="head">
-          <p class="label">Packages and Nyssa</p>
+          <p class="eyebrow">Packages and Nyssa</p>
           <h2>Share code, and host your own registry.</h2>
           <p class="intro">
             The package manager comes with Zuri, and so does the
@@ -820,8 +821,8 @@ describe(&#x27;subtotal&#x27;, @{
 
         <div class="columns">
           <div>
-            <div class="plate">
-              <div class="plate-head"><span>ada@laptop: ~</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">ada@laptop: ~</span></div>
               <pre class="term"><code><span class="t-path">~/thermo </span><span class="t-p">$ </span><span class="t-c">zuri publish</span>
 <span class="t-o">Publishing thermo 0.1.0 to https://pub.zurilang.org
 Published thermo 0.1.0 (1.4 KiB, sha256:a682a47cda7a3a6bc9e4c2ee0ee5477b591d3030fa42d1cd305ff43d3b536e8d)</span>
@@ -844,8 +845,8 @@ Installed 1 package.</span></code></pre>
           </div>
 
           <div>
-            <div class="plate">
-              <div class="plate-head"><span>ada@server: ~</span></div>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">ada@server: ~</span></div>
               <pre class="term"><code><span class="t-path">~ </span><span class="t-p">$ </span><span class="t-c">zuri serve</span>
 <span class="t-o">Nyssa is serving http://127.0.0.1:3000
 listening on 127.0.0.1:3000, storage in /home/ada/.zuri/nyssa</span></code></pre>
@@ -860,209 +861,55 @@ listening on 127.0.0.1:3000, storage in /home/ada/.zuri/nyssa</span></code></pre
                 sign-up, a read-only mode, live backups and checks on uploaded archives.</li>
             </ul>
 
-            <a class="more" href="book/ch27-00-packages.html">Packages and Nyssa</a>
+            <p><a class="more" href="book/ch27-00-packages.html">Packages and Nyssa</a></p>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="section tint" id="language">
-      <div class="wrap split">
-        <div>
-          <p class="label">Language design</p>
-          <h2>Dynamic, with guard rails.</h2>
-
-          <div class="prose">
-            <p>
-              Zuri's syntax will feel familiar if you've written
-              JavaScript, Python or Ruby. What it adds is a set of checks
-              that dynamic languages usually leave to code review.
-            </p>
-
-            <p>
-              Classes are sealed, parameters can declare types that are
-              checked when the function is called, and private methods
-              and module members really are private. <strong>These are
-                the mistakes that are easy to miss when you read code,
-                so Zuri catches them for you.</strong>
-            </p>
-
-            <p>
-              Error messages tell you what went wrong and point to the
-              line where it happened, whether you see them in your editor,
-              at compile time or while the program is running.
-            </p>
-          </div>
-
-          <div class="plate">
-            <div class="plate-head"><span>account.zu</span></div>
-            <pre><code class="zu">class Account {
-  @new(owner: string) {
-    self.owner = owner
-    self._balance = 0
-  }
-
-  deposit(amount: number) {
-    self._balance += amount
-    return self._balance
-  }
-}
-
-var account = Account(&#x27;ada&#x27;)</code></pre>
-          </div>
-        </div>
-
-        <div class="errors">
-          <div class="plate">
-            <div class="plate-head"><span>Typed parameters are checked at the call</span><code>account.deposit('50')</code></div>
-            <pre class="term"><code><span class="t-p">$</span> <span class="t-c">zuri run account.zu</span>
-<span class="t-err">Unhandled TypeError:</span> deposit() expects parameter &#x27;amount&#x27; (argument 1) to be a number, got string
-  --&gt; /home/ada/account.zu:7
-
-  5 |   }
-  6 |
-&gt; 7 |   deposit(amount: number) {
-  8 |     self._balance += amount
-  9 |     return self._balance
-
-<span class="t-dim">Stack trace (most recent call last):</span>
-<span class="t-dim">  at deposit() /home/ada/account.zu:7</span>
-<span class="t-dim">  at @.script() /home/ada/account.zu:15</span></code></pre>
-          </div>
-
-          <div class="plate">
-            <div class="plate-head"><span>Classes are sealed</span><code>account.nickname = 'countess'</code></div>
-            <pre class="term"><code><span class="t-p">$</span> <span class="t-c">zuri run account.zu</span>
-<span class="t-err">Unhandled PropertyError:</span> undefined field &#x27;nickname&#x27; on instance of &#x27;Account&#x27;
-  --&gt; /home/ada/account.zu:15
-
-  13 | var account = Account(&#x27;ada&#x27;)
-  14 |
-&gt; 15 | account.nickname = &#x27;countess&#x27;
-
-<span class="t-dim">Stack trace (most recent call last):</span>
-<span class="t-dim">  at @.script() /home/ada/account.zu:15</span></code></pre>
-          </div>
-
-          <div class="plate">
-            <div class="plate-head"><span>Private stays private, before a line runs</span><code>echo account._balance</code></div>
-            <pre class="term"><code><span class="t-p">$</span> <span class="t-c">zuri run account.zu</span>
-<span class="t-err">SyntaxError:</span> &#x27;_balance&#x27; is private and can only be accessed via &#x27;self&#x27; or &#x27;parent&#x27;
-  --&gt; /home/ada/account.zu:15:14
-   |
-15 | echo account._balance
-   |              ^</code></pre>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="section ink" id="editors">
-      <div class="wrap split editor-split">
-        <div class="plate editor" aria-label="An editor showing a diagnostic and a completion list from zuri lsp">
-          <div class="plate-head"><span>account.zu</span></div>
-          <pre><code><span class="ln"><span class="zk">class</span> <span class="zt">Account</span> {</span><span class="ln">  <span class="zd">@new</span>(owner: <span class="zt">string</span>) {</span><span class="ln">    <span class="zk">self</span>.owner = owner</span><span class="ln">    <span class="zk">self</span>._balance = <span class="zn">0</span></span><span class="ln">  }</span><span class="ln"> </span><span class="ln">  <span class="zf">deposit</span>(amount: <span class="zt">number</span>) {</span><span class="ln">    <span class="zk">self</span>._balance += amount</span><span class="ln">    <span class="zk">return</span> <span class="zk">self</span>._balance</span><span class="ln">  }</span><span class="ln">}</span><span class="ln"> </span><span class="ln"><span class="zk">var</span> account = <span class="zf">Account</span>(<span class="zs">'ada'</span>)</span><span class="ln">account.<span class="zf">deposit</span>(<span class="squiggle"><span class="zs">'50'</span></span>)<span class="popup hover"><b>TypeError</b> deposit() expects parameter 'amount' (argument 1) to be a number, got string</span></span><span class="ln"> </span><span class="ln"> </span><span class="ln">account.<span class="cursor"></span><span class="popup complete"><span class="sel"><i class="m">m</i>deposit<small>(amount: number)</small></span><span><i class="f">f</i>owner</span><span><i class="m">m</i>to_string<small>()</small></span></span></span></code></pre>
-        </div>
-
-        <div>
-          <p class="label">Editor support</p>
-          <h2>Works in the editor you already use.</h2>
-          <p class="intro">
-            <code>zuri lsp</code> is a complete language server. It's
-            written in Zuri and uses the compiler's own parser, so the
-            errors in your editor match the ones you'd get when running
-            the code.
-          </p>
-
-          <dl class="features">
-            <div><dt>Completion</dt><dd>Members, names in scope and module exports. Missing imports are added for
-                you.</dd></div>
-            <div><dt>Diagnostics as you type</dt><dd>The same messages the runtime gives, with quick fixes where
-                possible.</dd></div>
-            <div><dt>Navigation</dt><dd>Definitions, references, implementations, call and type hierarchies.</dd>
-            </div>
-            <div><dt>Refactoring</dt><dd>Rename across the workspace, extract and inline variables and functions.</dd>
-            </div>
-            <div><dt>Hover and signatures</dt><dd>Documentation formatted the same way as in the reference.</dd></div>
-            <div><dt>Tests and formatting</dt><dd>Run a single test from your editor, and format a file or a
-                selection.</dd></div>
-          </dl>
-
-          <div class="editors">
-            <a href="https://open-vsx.org/extension/zuri-lang/zuri-vscode">VS Codium, Cursor, Windsurf</a>
-            <a href="https://marketplace.visualstudio.com/items?itemName=zuri-lang.zuri-vscode">VS Code</a>
-            <a href="book/ch29-00-editors.html#neovim">Neovim</a>
-            <a href="book/ch29-00-editors.html#helix">Helix</a>
-            <a href="book/ch29-00-editors.html#sublime-text">Sublime Text</a>
-            <a href="book/ch29-00-editors.html#emacs">Emacs</a>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" id="performance">
+    <section class="section tint" id="library">
       <div class="wrap">
         <div class="head">
-          <p class="label">Performance</p>
-          <h2>Fast, with no tuning required.</h2>
+          <p class="eyebrow">The standard library</p>
+          <h2>Everything is one import away.</h2>
           <p class="intro">
-            Zuri has a tiered JIT compiler built on Cranelift, the code
-            generator behind <code>wasmtime</code>. Hot code is compiled
-            in the background and specialized for the types it actually
-            uses. You don't need annotations or flags for any of it.
+            Every module is available with a plain <code>import</code>,
+            and every public name is documented in the
+            <a href="reference/index.html">standard library reference</a>,
+            which is generated from the doc comments in the source.
           </p>
         </div>
 
-        <ol class="tiers">
-          <li class="tier">
-            <span class="tier-bar"><span>1</span></span>
-            <h3>The interpreter</h3>
-            <p>Your program starts right away as bytecode. Every function starts here, and the runtime keeps
-              track of which ones run most often.</p>
-          </li>
-          <li class="tier">
-            <span class="tier-bar"><span>2</span></span>
-            <h3>Kebbi</h3>
-            <p>The fast baseline compiler turns a hot function into machine code that keeps values in registers. It
-              works out what it can about types before compiling.</p>
-          </li>
-          <li class="tier">
-            <span class="tier-bar"><span>3</span></span>
-            <h3>Bayelsa</h3>
-            <p>The optimizing compiler represents the function as a graph of typed values. It inlines small
-              functions, moves checks out of loops and speculates based on how the code has behaved so far.</p>
-          </li>
-        </ol>
+        <dl class="modules">
+          <div><dt>The web</dt><dd><code>http</code> server, client, HTTP/2, WebSocket. <code>wire</code> templates. <code>html</code> HTML5 parser, CSS selectors. <code>url</code>, <code>mime</code></dd></div>
+          <div><dt>Mail</dt><dd><code>mail</code> SMTP, IMAP and POP3, clients and servers</dd></div>
+          <div><dt>Networking</dt><dd><code>net</code> TCP, UDP, TLS, DTLS, polling. <code>rpc</code> JSON-RPC 2.0</dd></div>
+          <div><dt>Databases</dt><dd><code>sql</code> SQLite, PostgreSQL, MySQL, MariaDB, pools, transactions</dd></div>
+          <div><dt>Data formats</dt><dd><code>json</code>, <code>yaml</code>, <code>toml</code>, <code>csv</code>, <code>struct</code>, <code>base64</code>, <code>convert</code></dd></div>
+          <div><dt>Correctness</dt><dd><code>validate</code>, <code>types</code>, <code>enum</code></dd></div>
+          <div><dt>Security</dt><dd><code>crypto</code>, <code>hash</code>, <code>bcrypt</code>, <code>jwt</code>, <code>uuid</code></dd></div>
+          <div><dt>The machine</dt><dd><code>os</code>, <code>env</code>, <code>io</code>, <code>args</code>, <code>log</code>, <code>stat</code>, and <code>date</code> with the IANA time zones</dd></div>
+          <div><dt>Concurrency</dt><dd><code>isolate</code> OS threads, separate heaps, channels</dd></div>
+          <div><dt>Numbers and collections</dt><dd><code>math</code>, <code>array</code> typed arrays, <code>set</code></dd></div>
+          <div><dt>Archives</dt><dd><code>compress</code> gzip, zlib, deflate, bzip2, brotli, zstd, lz4, tar, zip</dd></div>
+          <div><dt>Images and color</dt><dd><code>imagine</code> decode, draw, filter, encode. <code>colors</code> color spaces, terminal color</dd></div>
+          <div><dt>Interop</dt><dd><code>ffi</code> C and Rust libraries, callbacks</dd></div>
+          <div><dt>Testing</dt><dd><code>test</code> suites, expectations, mocks and spies</dd></div>
+          <div><dt>Metaprogramming</dt><dd><code>zuri</code> lexer, parser, compiler, reflection</dd></div>
+        </dl>
 
-        <div class="perf-notes">
-          <div>
-            <h3>Compiling doesn't block</h3>
-            <p>Both compilers run on background threads. Your program keeps running the code it has until the faster
-              version is ready.</p>
-          </div>
-          <div>
-            <h3>Use every core</h3>
-            <p>Isolates run on OS threads, each with its own heap, so parallel code needs no locks and can't share
-              state by accident.</p>
-          </div>
-          <div>
-            <h3>Native when it matters</h3>
-            <p>When a fast native implementation already exists, call the C or Rust library directly through
-              <code>ffi</code>.
-            </p>
-          </div>
-        </div>
-
-        <p class="after">
-          <a class="more" href="book/ch22-00-performance.html">Performance and the JIT</a>
+        <p class="closing">
+          The modules were designed together, so going from a database
+          query to a hash to an HTTP response doesn't mean learning a
+          new style each time.
         </p>
       </div>
     </section>
 
-    <section class="section field red" id="docs">
+    <section class="section" id="docs">
       <div class="wrap">
         <div class="head">
-          <p class="label">Documentation</p>
+          <p class="eyebrow">Documentation</p>
           <h2>Documented in one place.</h2>
         </div>
 
@@ -1090,139 +937,50 @@ var account = Account(&#x27;ada&#x27;)</code></pre>
       </div>
     </section>
 
-    <section class="section" id="roadmap">
+    <section class="section tint" id="install">
       <div class="wrap">
         <div class="head">
-          <p class="label">Roadmap</p>
-          <h2>What's done, and what's next.</h2>
-        </div>
-
-        <div class="road">
-          <div>
-            <h3>Done</h3>
-            <ul class="done">
-              <li>The language, including a <code>zuri</code> module that can parse, compile and inspect Zuri
-                code</li>
-              <li>A tiered Just-In-Time compiler</li>
-              <li>A standard library that covers the full web stack</li>
-              <li>SQLite, PostgreSQL, MySQL and MariaDB through one API</li>
-              <li>An ORM for saving and loading models</li>
-              <li>OAuth 2.0 and OpenID Connect, for signing in with other services</li>
-              <li>A test runner and a formatter</li>
-              <li>A language server for any editor that supports LSP</li>
-              <li>Package management built into the runtime</li>
-              <li>Nyssa, a self-hosted package registry in every installation</li>
-              <li>Bundles that run on machines without Zuri</li>
-              <li>C and Rust interop</li>
-              <li>A language guide and a standard library reference</li>
-            </ul>
-          </div>
-
-          <div>
-            <h3>Planned, roughly in order of priority</h3>
-            <ol class="next">
-              <li><strong>HTTP/3.</strong> The <code>http</code> module currently supports HTTP/1.1 and HTTP/2.</li>
-              <li><strong>A public package registry</strong> at pub.zurilang.org.</li>
-              <li><strong>A debugger</strong> with breakpoints and stepping, for editors that support DAP.</li>
-              <li><strong>A profiler</strong> for finding where a program spends its time and memory.</li>
-              <li><strong>Telemetry</strong>: exporting traces and metrics over OpenTelemetry.</li>
-              <li><strong>Job scheduling</strong> for running tasks at set times or intervals.</li>
-              <li><strong>A GitHub Action</strong> for installing Zuri in CI workflows.</li>
-            </ol>
-          </div>
-        </div>
-
-        <div class="ai">
-          <div>
-            <h3>Use of AI</h3>
-            <p>
-              Parts of this repository were written with the help of AI
-              tools. AI.md describes where and how much, what worked and
-              what didn't, and the rule that contributors are expected
-              to follow as a result.
-            </p>
-          </div>
-          <a class="btn" href="https://github.com/zuri-lang/zuri/blob/main/AI.md">Read AI.md</a>
-        </div>
-      </div>
-    </section>
-
-    <section class="section field gold finale" id="install">
-      <div class="wrap split">
-        <div>
+          <p class="eyebrow">Install</p>
           <h2>Get started in one command.</h2>
           <p class="intro">
             The installer sets up the runtime, the standard library and the
             full toolchain. From there, the book walks you from your first
             line of code to a complete web application.
           </p>
-
-          <div class="actions">
-            <a class="btn primary" href="book/ch01-00-getting-started.html">Get started <span class="arrow"
-                aria-hidden="true">&rarr;</span></a>
-            <a class="btn" href="https://github.com/zuri-lang/zuri">Star on GitHub</a>
-          </div>
         </div>
 
-        <div class="install" data-tabs>
-          <div class="tabs" role="tablist" aria-label="Install Zuri">
-            <button class="tab" role="tab" id="end-unix-tab" aria-controls="end-unix" aria-selected="true">macOS
-              &amp; Linux</button>
-            <button class="tab" role="tab" id="end-win-tab" aria-controls="end-win" aria-selected="false"
-              tabindex="-1">Windows</button>
-            <button class="tab" role="tab" id="end-src-tab" aria-controls="end-src" aria-selected="false"
-              tabindex="-1">From source</button>
-          </div>
+        <div class="install-end">
+          <div class="install" data-tabs>
+            <div class="tabs" role="tablist" aria-label="Install Zuri">
+              <button class="tab" role="tab" id="end-unix-tab" aria-controls="end-unix" aria-selected="true">macOS and Linux</button>
+              <button class="tab" role="tab" id="end-win-tab" aria-controls="end-win" aria-selected="false" tabindex="-1">Windows</button>
+              <button class="tab" role="tab" id="end-src-tab" aria-controls="end-src" aria-selected="false" tabindex="-1">From source</button>
+            </div>
 
-          <div class="cmd" role="tabpanel" id="end-unix" aria-labelledby="end-unix-tab">
-            <code><span class="p">$ </span>curl -fsSL https://zurilang.org/install.sh | sh</code>
-            <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle"
-                viewBox="0 0 24 24" aria-hidden="true">
-                <rect x="9" y="9" width="12" height="12" rx="1" />
-                <path d="M5 15V4h11" />
-              </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M20 6 9 17l-5-5" />
-              </svg></button>
-          </div>
+            <div class="cmd" role="tabpanel" id="end-unix" aria-labelledby="end-unix-tab">
+              <code><span class="p">$ </span>curl -fsSL https://zurilang.org/install.sh | sh</code>
+              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+            </div>
 
-          <div class="cmd" role="tabpanel" id="end-win" aria-labelledby="end-win-tab" hidden>
-            <code><span class="p">&gt; </span>powershell -c &quot;irm https://zurilang.org/install.ps1 | iex&quot;</code>
-            <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle"
-                viewBox="0 0 24 24" aria-hidden="true">
-                <rect x="9" y="9" width="12" height="12" rx="1" />
-                <path d="M5 15V4h11" />
-              </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M20 6 9 17l-5-5" />
-              </svg></button>
-          </div>
+            <div class="cmd" role="tabpanel" id="end-win" aria-labelledby="end-win-tab" hidden>
+              <code><span class="p">&gt; </span>powershell -c &quot;irm https://zurilang.org/install.ps1 | iex&quot;</code>
+              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+            </div>
 
-          <div class="cmd" role="tabpanel" id="end-src" aria-labelledby="end-src-tab" hidden>
-            <code><span class="p">$ </span>git clone https://github.com/zuri-lang/zuri &amp;&amp; cd zuri &amp;&amp; cargo patch-crates &amp;&amp; cargo build --release</code>
-            <button class="copy" type="button" aria-label="Copy the build commands"><svg class="idle"
-                viewBox="0 0 24 24" aria-hidden="true">
-                <rect x="9" y="9" width="12" height="12" rx="1" />
-                <path d="M5 15V4h11" />
-              </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M20 6 9 17l-5-5" />
-              </svg></button>
+            <div class="cmd" role="tabpanel" id="end-src" aria-labelledby="end-src-tab" hidden>
+              <code><span class="p">$ </span>git clone https://github.com/zuri-lang/zuri &amp;&amp; cd zuri &amp;&amp; cargo patch-crates &amp;&amp; cargo build --release</code>
+              <button class="copy" type="button" aria-label="Copy the build commands"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+            </div>
           </div>
-
           <p class="install-note">
-            Linux and macOS on x86-64 and ARM, and Windows on x86-64.
-            Run <code>zuri upgrade</code> to update Zuri itself.
+            <span>Run <code>zuri upgrade</code> to update Zuri itself.</span>
             <a href="book/ch01-01-installation.html">Installation guide</a>
-            or <a href="#download">download an archive</a>
           </p>
         </div>
-      </div>
-    </section>
 
-    <section class="section" id="download">
-      <div class="wrap">
-        <div class="head">
-          <p class="label">Download</p>
-          <h2>Or download a build yourself.</h2>
-          <p class="intro">
+        <div class="download" id="download">
+          <h3>Or download a build yourself</h3>
+          <p class="download-intro">
             Every release has an archive for each platform, with a SHA-256
             checksum next to it. Check the archive against its checksum,
             unpack it, and add the <code>zuri</code> it contains to your
@@ -1232,7 +990,6 @@ var account = Account(&#x27;ada&#x27;)</code></pre>
           <p class="release" data-release>
             Each link leads to the newest release on GitHub.
           </p>
-        </div>
 
         <div class="yours" data-yours hidden>
           <a class="btn primary" data-yours-link href="https://github.com/zuri-lang/zuri/releases/latest"><span>Download
@@ -1305,57 +1062,112 @@ var account = Account(&#x27;ada&#x27;)</code></pre>
           </table>
         </div>
 
-        <p class="after">
-          <a class="more" href="https://github.com/zuri-lang/zuri/releases">Every release, with its notes</a>
-        </p>
+          <p class="after"><a class="more" href="https://github.com/zuri-lang/zuri/releases">Every release, with its notes</a></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="roadmap">
+      <div class="wrap">
+        <div class="head">
+          <p class="eyebrow">Roadmap</p>
+          <h2>What's done, and what's next.</h2>
+        </div>
+
+        <div class="road">
+          <div>
+            <h3>Done</h3>
+            <ul class="done">
+              <li>The language, including a <code>zuri</code> module that can parse, compile and inspect Zuri
+                code</li>
+              <li>A tiered Just-In-Time compiler</li>
+              <li>A standard library that covers the full web stack</li>
+              <li>SQLite, PostgreSQL, MySQL and MariaDB through one API</li>
+              <li>An ORM for saving and loading models</li>
+              <li>OAuth 2.0 and OpenID Connect, for signing in with other services</li>
+              <li>A test runner and a formatter</li>
+              <li>A language server for any editor that supports LSP</li>
+              <li>Package management built into the runtime</li>
+              <li>Nyssa, a self-hosted package registry in every installation</li>
+              <li>Bundles that run on machines without Zuri</li>
+              <li>C and Rust interop</li>
+              <li>A language guide and a standard library reference</li>
+            </ul>
+          </div>
+
+          <div>
+            <h3>Planned, roughly in order of priority</h3>
+            <ol class="next">
+              <li><strong>HTTP/3.</strong> The <code>http</code> module currently supports HTTP/1.1 and HTTP/2.</li>
+              <li><strong>A public package registry</strong> at pub.zurilang.org.</li>
+              <li><strong>A debugger</strong> with breakpoints and stepping, for editors that support DAP.</li>
+              <li><strong>A profiler</strong> for finding where a program spends its time and memory.</li>
+              <li><strong>Telemetry</strong>: exporting traces and metrics over OpenTelemetry.</li>
+              <li><strong>Job scheduling</strong> for running tasks at set times or intervals.</li>
+              <li><strong>A GitHub Action</strong> for installing Zuri in CI workflows.</li>
+            </ol>
+          </div>
+        </div>
+
+        <aside class="ai">
+          <div>
+            <h3>Use of AI</h3>
+            <p>
+              Parts of this repository were written with the help of AI
+              tools. AI.md describes where and how much, what worked and
+              what didn't, and the rule that contributors are expected
+              to follow as a result.
+            </p>
+          </div>
+          <a class="btn" href="https://github.com/zuri-lang/zuri/blob/main/AI.md">Read AI.md</a>
+        </aside>
       </div>
     </section>
   </main>
 
-  <footer>
+  <footer class="footer">
     <div class="wrap foot">
       <div>
         <a class="wordmark" href="index.html">
-          <img src="zuri-butterfly.svg" alt="" width="30" height="23">
+          <img src="zuri-butterfly.svg" alt="" width="26" height="20">
           <span>Zuri</span>
         </a>
         <p>One language, one binary, the entire development lifecycle.</p>
       </div>
 
-      <div>
-        <h4>Learn</h4>
+      <nav aria-label="Learn">
+        <h2>Learn</h2>
         <ul>
           <li><a href="book/ch01-00-getting-started.html">Getting started</a></li>
           <li><a href="book/index.html">The book</a></li>
           <li><a href="reference/index.html">Standard library</a></li>
           <li><a href="book/appendix-08-coming-from.html">Coming from another language</a></li>
         </ul>
-      </div>
+      </nav>
 
-      <div>
-        <h4>Toolchain</h4>
+      <nav aria-label="Toolchain">
+        <h2>Toolchain</h2>
         <ul>
           <li><a href="book/ch23-00-testing.html">Testing</a></li>
           <li><a href="book/ch29-00-editors.html">Editor support</a></li>
           <li><a href="book/ch27-00-packages.html">Packages and Nyssa</a></li>
           <li><a href="book/ch27-05-bundles.html">Bundles</a></li>
         </ul>
-      </div>
+      </nav>
 
-      <div>
-        <h4>Project</h4>
+      <nav aria-label="Project">
+        <h2>Project</h2>
         <ul>
-          <li><a href="https://github.com/zuri-lang/zuri">Source</a></li>
           <li><a href="#download">Download</a></li>
+          <li><a href="https://github.com/zuri-lang/zuri">Source</a></li>
           <li><a href="https://github.com/zuri-lang/zuri/releases">Releases</a></li>
           <li><a href="https://github.com/zuri-lang/zuri/blob/main/AI.md">AI.md</a></li>
-          <li><a href="https://github.com/zuri-lang/zuri/blob/main/LICENSE">BSD 2-Clause</a></li>
         </ul>
-      </div>
+      </nav>
     </div>
 
     <div class="wrap">
-      <p class="legal">Zuri is released under the BSD 2-Clause license.</p>
+      <p class="legal">Zuri is released under the <a href="https://github.com/zuri-lang/zuri/blob/main/LICENSE">BSD 2-Clause license</a>.</p>
     </div>
   </footer>
 </body>

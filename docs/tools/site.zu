@@ -33,7 +33,6 @@
  *
  * ```
  * target/site/index.html     the landing page, from docs/site
- * target/site/fonts/         its fonts, the ones zuri doc's theme ships
  * target/site/install.sh     the installers, from the repository root
  * target/site/install.ps1
  * target/site/book/          the book
@@ -69,10 +68,6 @@ var DOCS = [
 ]
 
 var INSTALLERS = ['install.sh', 'install.ps1']
-
-# The landing page is set in the same faces as the book and the
-# reference, from the same files.
-var FONTS = os.join_paths(ROOT, 'cmds', 'doc', 'theme', 'fonts')
 
 var HELP = 'Builds and serves the Zuri documentation.
 
@@ -192,7 +187,6 @@ def assemble() {
   }
 
   copy_tree(landing, site)
-  copy_tree(FONTS, os.join_paths(site, 'fonts'))
 
   for installer in INSTALLERS {
     file(os.join_paths(ROOT, installer)).copy(os.join_paths(site, installer))

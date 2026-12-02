@@ -2,7 +2,7 @@ The fonts in this directory are subsets of three typefaces, each licensed
 under the SIL Open Font License, Version 1.1, reproduced below.
 
 Literata: Copyright 2017 The Literata Project Authors (https://github.com/googlefonts/literata)
-Archivo: Copyright 2020 The Archivo Project Authors (https://github.com/Omnibus-Type/Archivo)
+Atkinson Hyperlegible Next: Copyright 2020-2024 The Atkinson Hyperlegible Next Project Authors (https://github.com/googlefonts/atkinson-hyperlegible-next)
 JetBrains Mono: Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
 
 -----------------------------------------------------------

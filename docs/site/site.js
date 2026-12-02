@@ -130,19 +130,6 @@
     block.innerHTML = highlight(block.textContent);
   });
 
-  // The top bar gains its rule once the page scrolls under it.
-
-  var topbar = document.querySelector('.topbar');
-
-  function markScrolled() {
-    topbar.classList.toggle('scrolled', window.scrollY > 8);
-  }
-
-  if (topbar) {
-    markScrolled();
-    window.addEventListener('scroll', markScrolled, { passive: true });
-  }
-
   // Tabs
 
   function select(tab) {
@@ -229,9 +216,30 @@
     });
   }
 
+  // Each window of Zuri code gets a button that copies it.
+  var COPY_ICON = document.querySelector('.copy') ? document.querySelector('.copy').innerHTML : '';
+
+  document.querySelectorAll('.window').forEach(function (frame) {
+    var bar = frame.querySelector('.window-bar');
+
+    if (!bar || !frame.querySelector('code.zu')) {
+      return;
+    }
+
+    var button = document.createElement('button');
+
+    button.className = 'copy';
+    button.type = 'button';
+    button.setAttribute('aria-label', 'Copy the code');
+    button.innerHTML = COPY_ICON;
+    bar.appendChild(button);
+  });
+
   document.querySelectorAll('.copy').forEach(function (button) {
+    var label = button.getAttribute('aria-label');
+
     button.addEventListener('click', function () {
-      var code = button.parentElement.querySelector('code').cloneNode(true);
+      var code = button.closest('.cmd, .window').querySelector('code').cloneNode(true);
 
       code.querySelectorAll('.p').forEach(function (prompt) {
         prompt.remove();
@@ -243,7 +251,7 @@
 
         setTimeout(function () {
           button.classList.remove('copied');
-          button.setAttribute('aria-label', 'Copy the install command');
+          button.setAttribute('aria-label', label);
         }, 1600);
       });
     });
@@ -342,6 +350,12 @@
       var release = found[0];
       var mine = found[1];
       var version = release.tag.replace(/^v/, '');
+      var platforms = document.querySelector('[data-latest]');
+
+      if (platforms) {
+        platforms.textContent = 'Zuri ' + version + ' for Linux and macOS on x86-64 and ARM, and Windows on x86-64.';
+      }
+
       var assets = {};
 
       release.assets.forEach(function (asset) {
