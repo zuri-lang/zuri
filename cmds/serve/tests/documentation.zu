@@ -8,6 +8,7 @@ import test { * }
 
 import ._harness { World, commit, write }
 import ..db { Database }
+import ..service { published_std_address }
 
 var world = World('documentation')
 var KIT = nil
@@ -70,15 +71,21 @@ def page(path: string) {
   return http.get(world.url + path).as_text()
 }
 
+def unfollowed(path: string) {
+  return http.get(world.url + path, { follow_redirects: false })
+}
+
 before_all(@{
   world.start()
 
   # The standard library's reference is written as the repository
   # starts. The packages published below link to it once it is there.
-  # A debug build on a loaded machine takes minutes to write it.
+  # A debug build on a loaded machine takes minutes to write it. Until
+  # then `/std` points at the published reference, which is never
+  # fetched from here.
   var deadline = time() + 600
 
-  while !page('/std').contains('<h1>The standard library</h1>') {
+  while unfollowed('/std').status != 200 {
     if time() > deadline {
       raise Error(
         "the standard library's reference was not written:\n${world.halt()}",
@@ -329,6 +336,41 @@ describe('the standard library', @{
   it('says so when it has no such module', @{
     expect(page('/std/nothing'))
         .to_contain('The standard library has no module called')
+  })
+
+  it('points at the published reference until its own is written', @{
+    var db = database()
+
+    db.connection.exec(
+      "update std_pages set runtime = 'unwritten:' || runtime",
+      [],
+    )
+
+    var front = unfollowed('/std')
+    var module = unfollowed('/std/os-env')
+
+    db.connection.exec(
+      "update std_pages set runtime = substr(runtime, 11) where runtime like 'unwritten:%'",
+      [],
+    )
+    db.close()
+
+    expect(front.status).to_equal(302)
+    expect(front.headers.get('Location', nil))
+        .to_equal('https://zurilang.org/reference/')
+    expect(module.status).to_equal(302)
+    expect(module.headers.get('Location', nil))
+        .to_equal('https://zurilang.org/reference/os-env.html')
+    expect(unfollowed('/std').status).to_equal(200)
+  })
+
+  it("matches a module's page to the published reference's", @{
+    expect(published_std_address('os-env'))
+        .to_equal('https://zurilang.org/reference/os-env.html')
+    expect(published_std_address(nil))
+        .to_equal('https://zurilang.org/reference/')
+    expect(published_std_address('../nyssa.db'))
+        .to_equal('https://zurilang.org/reference/')
   })
 
   it('is linked to by a reference written before it was there', @{

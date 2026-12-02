@@ -1397,6 +1397,26 @@ def std_address(page: string, anchor: ?string) {
       : '/std/${page}#user-content-${anchor}'
 }
 
+/** The standard library reference published with each release of Zuri. */
+var PUBLISHED_REFERENCE = 'https://zurilang.org/reference/'
+
+/**
+ * The page of the published standard library reference that matches
+ * _page_ in the repository's own, or the published reference's front
+ * page when _page_ is `nil` or isn't a page's slug. The repository sends
+ * visitors there while it is still writing its own.
+ *
+ * @param ?string page: the page's slug.
+ * @returns string
+ */
+def published_std_address(page: ?string) {
+  if page == nil or page.match('/^[A-Za-z0-9_-]+$/') == false {
+    return PUBLISHED_REFERENCE
+  }
+
+  return '${PUBLISHED_REFERENCE}${page}.html'
+}
+
 /**
  * Writes the reference of the standard library the repository runs on,
  * unless it is there already. It is written once for each runtime, as

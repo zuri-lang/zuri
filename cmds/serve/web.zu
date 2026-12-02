@@ -673,15 +673,10 @@ def routes(server, nyssa) {
   var show_std = @(request, response, slug) {
     var runtime = service.runtime_key()
 
+    # It is written in the background the first time the repository runs
+    # on this runtime. Until it is there, the published one stands in.
     if !nyssa.db.std_ready(runtime) {
-      _message(
-        nyssa,
-        request,
-        response,
-        'Not ready yet',
-        "The standard library's reference is being written. Try again in a moment.",
-        503,
-      )
+      response.redirect(service.published_std_address(slug))
 
       return
     }
