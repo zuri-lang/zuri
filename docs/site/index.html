@@ -160,18 +160,22 @@ Installed 1 package.</span></code></pre>
       </div>
 
       <div class="wrap">
-        <ul class="inbox" aria-label="What ships in the zuri binary">
-          <li>REPL</li>
-          <li>Tiered JIT</li>
-          <li>Standard library</li>
-          <li>Test runner</li>
-          <li>Formatter</li>
-          <li>Language server</li>
-          <li>Package manager</li>
-          <li>Package registry</li>
-          <li>Bundler</li>
-          <li>Self-update</li>
-        </ul>
+        <div class="inbox">
+          <p class="inbox-label">In the box</p>
+          <ul aria-label="What comes with Zuri">
+            <li>A tiered JIT compiler</li>
+            <li>HTTP/2, WebSockets and server-sent events</li>
+            <li>An ORM with migrations</li>
+            <li>OAuth 2.0 and OpenID Connect</li>
+            <li>Mail servers and clients</li>
+            <li>Isolates on every core</li>
+            <li>C and Rust interop</li>
+            <li>Single-file executables</li>
+            <li>A package registry you host</li>
+            <li>Documentation sites</li>
+            <li>A language server</li>
+          </ul>
+        </div>
       </div>
     </section>
 
@@ -290,7 +294,10 @@ server.listen()</code></pre>
           <tbody>
             <tr><td>a package manager and a lockfile</td><td><code>zuri install</code></td></tr>
             <tr><td>an HTTP framework</td><td><code>import http</code></td></tr>
+            <tr><td>an OAuth and OpenID Connect library</td><td><code>import http.oauth2</code></td></tr>
             <tr><td>a database driver for each engine</td><td><code>import sql</code></td></tr>
+            <tr><td>an ORM</td><td><code>import sql.model</code></td></tr>
+            <tr><td>a migration tool</td><td><code>zuri migrate</code></td></tr>
             <tr><td>a validation library</td><td><code>import validate</code></td></tr>
             <tr><td>a template engine</td><td><code>import wire</code></td></tr>
             <tr><td>a test runner</td><td><code>zuri test</code></td></tr>
@@ -298,6 +305,7 @@ server.listen()</code></pre>
             <tr><td>a language server</td><td><code>zuri lsp</code></td></tr>
             <tr><td>a bundler</td><td><code>zuri bundle</code></td></tr>
             <tr><td>a package registry</td><td><code>zuri serve</code></td></tr>
+            <tr><td>a documentation generator</td><td><code>zuri doc</code></td></tr>
           </tbody>
         </table>
       </div>
@@ -323,6 +331,8 @@ server.listen()</code></pre>
           <li><a href="book/ch27-02-installing.html"><code>zuri install</code><strong>Package manager</strong><span>Resolves version ranges into a lockfile with one version of each package. Use <code>zuri publish</code> to share your own, and <code>--dry-run</code> to preview any command that changes a project.</span></a></li>
           <li><a href="book/ch27-06-nyssa.html"><code>zuri serve</code><strong>Package registry</strong><span>Nyssa is a full package registry with its own website. Host one for your team, your company or the public.</span></a></li>
           <li><a href="book/ch27-05-bundles.html"><code>zuri bundle</code><strong>Bundler</strong><span>Packages your program and the runtime as a directory, an archive, a single executable or a macOS app. You can build for every platform from one machine.</span></a></li>
+          <li><a href="book/ch30-00-documentation.html"><code>zuri doc</code><strong>Documentation sites</strong><span>Turns a folder of Markdown into a searchable site, and a project's doc comments into an API reference. The book and the library reference on this site are built with it.</span></a></li>
+          <li><a href="book/ch17-02-migrations.html"><code>zuri migrate</code><strong>Migrations</strong><span>Applies, rolls back and lists database migrations, from the same files a program applies with <code>sql.migrate</code>.</span></a></li>
           <li><a href="book/ch27-05-bundles.html#upgrading-zuri"><code>zuri upgrade</code><strong>Self-update</strong><span>Updates Zuri to a newer release, and checks the download against its published checksum before replacing anything.</span></a></li>
           <li><a href="book/ch27-04-commands.html"><code>zuri &lt;yours&gt;</code><strong>Your own commands</strong><span>Projects and packages can add their own commands to <code>zuri</code>. They are written in Zuri and appear in <code>zuri --help</code> next to the built-in ones.</span></a></li>
         </ul>
@@ -344,6 +354,8 @@ server.listen()</code></pre>
         <div data-tabs>
           <div class="battery-tabs" role="tablist" aria-label="Standard library examples">
             <button class="tab" role="tab" id="b-sql-tab" aria-controls="b-sql" aria-selected="true">Databases</button>
+            <button class="tab" role="tab" id="b-models-tab" aria-controls="b-models" aria-selected="false"
+              tabindex="-1">Models</button>
             <button class="tab" role="tab" id="b-wire-tab" aria-controls="b-wire" aria-selected="false"
               tabindex="-1">Templates</button>
             <button class="tab" role="tab" id="b-isolate-tab" aria-controls="b-isolate" aria-selected="false"
@@ -383,6 +395,50 @@ for order in db.query(&#x27;select * from orders where total &gt; ?&#x27;, [25])
           <p class="panel-note" data-for="b-sql">SQLite, PostgreSQL, MySQL and MariaDB through one API, with connection
             pools, transactions, streaming and prepared statements. To switch databases, you change the connection
             string. <a class="more" href="book/ch17-00-sql.html">Read more</a></p>
+
+          <div class="pair" role="tabpanel" id="b-models" aria-labelledby="b-models-tab" hidden>
+            <div class="window">
+              <div class="window-bar"><span class="window-title">library.zu</span></div>
+              <pre><code class="zu">import sql
+import sql { Blueprint }
+import sql.model { Definition, Model }
+import validate
+
+class Book &lt; Model {
+  var id
+  var title
+  var year
+
+  static define(model: Definition) {
+    model.validate(&#x27;title&#x27;, validate.required().string())
+  }
+}
+
+var db = sql.open(&#x27;:memory:&#x27;)
+
+db.schema.create_table(&#x27;books&#x27;, @(table: Blueprint) {
+  table.id()
+  table.string(&#x27;title&#x27;, 200)
+  table.integer(&#x27;year&#x27;)
+})
+
+db.model(Book).create({ title: &#x27;Things Fall Apart&#x27;, year: 1958 })
+db.model(Book).create({ title: &#x27;Half of a Yellow Sun&#x27;, year: 2006 })
+
+echo db.model(Book).where(&#x27;year &gt; ?&#x27;, [2000]).pluck(&#x27;title&#x27;)
+echo Book({ title: &#x27;&#x27; }).is_valid(db)</code></pre>
+            </div>
+
+            <div class="window output">
+              <div class="window-bar"><span class="window-title">output</span></div>
+              <pre class="term"><code>[Half of a Yellow Sun]
+false</code></pre>
+            </div>
+          </div>
+
+          <p class="panel-note" data-for="b-models" hidden>Models give each table a class. Records validate and save
+            themselves, and load the records they belong to, while migrations keep every copy of the schema in step. <a
+              class="more" href="book/ch17-03-models.html">Read more</a></p>
 
           <div class="pair" role="tabpanel" id="b-wire" aria-labelledby="b-wire-tab" hidden>
             <div class="window">
@@ -881,10 +937,10 @@ listening on 127.0.0.1:3000, storage in /home/ada/.zuri/nyssa</span></code></pre
         </div>
 
         <dl class="modules">
-          <div><dt>The web</dt><dd><code>http</code> server, client, HTTP/2, WebSocket. <code>wire</code> templates. <code>html</code> HTML5 parser, CSS selectors. <code>url</code>, <code>mime</code></dd></div>
-          <div><dt>Mail</dt><dd><code>mail</code> SMTP, IMAP and POP3, clients and servers</dd></div>
+          <div><dt>The web</dt><dd><code>http</code> server and client, HTTP/2, WebSockets, server-sent events, sessions, CSRF protection, OAuth 2.0 and OpenID Connect. <code>wire</code> templates. <code>html</code> HTML5 parser, CSS selectors. <code>url</code>, <code>mime</code></dd></div>
+          <div><dt>Mail</dt><dd><code>mail</code> SMTP, IMAP and POP3, clients and servers, DKIM signing</dd></div>
           <div><dt>Networking</dt><dd><code>net</code> TCP, UDP, TLS, DTLS, polling. <code>rpc</code> JSON-RPC 2.0</dd></div>
-          <div><dt>Databases</dt><dd><code>sql</code> SQLite, PostgreSQL, MySQL, MariaDB, pools, transactions</dd></div>
+          <div><dt>Databases</dt><dd><code>sql</code> SQLite, PostgreSQL, MySQL, MariaDB, models, migrations, pools, transactions</dd></div>
           <div><dt>Data formats</dt><dd><code>json</code>, <code>yaml</code>, <code>toml</code>, <code>csv</code>, <code>struct</code>, <code>base64</code>, <code>convert</code></dd></div>
           <div><dt>Correctness</dt><dd><code>validate</code>, <code>types</code>, <code>enum</code></dd></div>
           <div><dt>Security</dt><dd><code>crypto</code>, <code>hash</code>, <code>bcrypt</code>, <code>jwt</code>, <code>uuid</code></dd></div>

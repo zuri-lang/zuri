@@ -877,18 +877,33 @@ pre {
 .inbox {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.4rem 0;
+  align-items: baseline;
+  gap: 0.5rem 1.5rem;
   margin: clamp(3rem, 6vw, 4.5rem) 0 0;
   padding: 1.25rem 0;
   border-top: 1px solid var(--rule);
+  font-size: 0.95rem;
+}
+
+.inbox-label {
+  margin: 0;
+  font-weight: 700;
+}
+
+.inbox ul {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 0.4rem 0;
+  margin: 0;
+  padding: 0;
   list-style: none;
   color: var(--muted);
-  font-size: 0.95rem;
 }
 
 .inbox li:not(:last-child)::after {
   content: '\00b7';
-  margin: 0 0.75rem;
+  margin: 0 0.7rem;
   color: var(--faint);
 }
 
