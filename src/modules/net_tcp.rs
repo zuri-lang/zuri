@@ -214,6 +214,14 @@ impl ZuriTcp {
   /// TLS. Used for STARTTLS-style upgrades, where the connection starts out
   /// plaintext and only becomes encrypted partway through, on the same
   /// underlying socket, rather than by reconnecting.
+  /// A handle around a stream that was connected somewhere else, such
+  /// as the notifier socket of a spawned process.
+  pub(crate) fn from_stream(stream: TcpStream) -> ZuriTcp {
+    let mut tcp = ZuriTcp::new();
+    tcp.set_stream(stream);
+    tcp
+  }
+
   pub(crate) fn take_stream(&mut self) -> Result<TcpStream, String> {
     crate::modules::net_poll::note_handle_change();
 

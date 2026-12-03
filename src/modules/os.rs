@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::builtins::enforce::{ArgType, enforce_method_arg_count, enforce_method_arg_type};
 use crate::builtins::file as builtin_file;
 use crate::modules::isolate_util::pool;
+use crate::modules::os_util::files as os_files;
 use crate::modules::os_util::{
   process as os_process, signal as os_signal, sysinfo, watch as os_watch,
 };
@@ -94,6 +95,58 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
   ));
   members.push(("process_kill", native(vm, "kill", 2, false, process_kill)));
   members.push(("process_pid", native(vm, "pid", 1, false, process_pid)));
+  members.push((
+    "process_try_read_stdout",
+    native(vm, "try_read_stdout", 2, false, process_try_read_stdout),
+  ));
+  members.push((
+    "process_try_read_stderr",
+    native(vm, "try_read_stderr", 2, false, process_try_read_stderr),
+  ));
+  members.push((
+    "process_notifier",
+    native(vm, "notifier", 1, false, process_notifier),
+  ));
+  members.push((
+    "process_resize",
+    native(vm, "resize", 3, false, process_resize),
+  ));
+  members.push((
+    "process_has_pty",
+    native(vm, "has_pty", 1, false, process_has_pty),
+  ));
+
+  // files, beyond what `file()` offers
+  members.push(("stat", native(vm, "stat", 1, true, os_files::stat_fn)));
+  members.push((
+    "set_times",
+    native(vm, "set_times", 3, true, os_files::set_times_fn),
+  ));
+  members.push((
+    "disk_usage",
+    native(vm, "disk_usage", 1, false, os_files::disk_usage_fn),
+  ));
+  members.push(("link", native(vm, "link", 2, false, os_files::link_fn)));
+  members.push((
+    "sync_file",
+    native(vm, "sync_file", 1, false, os_files::sync_file_fn),
+  ));
+  members.push((
+    "user_name",
+    native(vm, "user_name", 1, false, os_files::user_name_fn),
+  ));
+  members.push((
+    "group_name",
+    native(vm, "group_name", 1, false, os_files::group_name_fn),
+  ));
+  members.push((
+    "user_id",
+    native(vm, "user_id", 1, false, os_files::user_id_fn),
+  ));
+  members.push((
+    "group_id",
+    native(vm, "group_id", 1, false, os_files::group_id_fn),
+  ));
 
   // watching
   members.push(("watcher_new", native(vm, "Watcher", 0, false, watcher_new)));
@@ -907,10 +960,133 @@ fn spawn_process(ctx: &mut ZuriContext) -> Result<Value, String> {
     if let Some(v) = dict_lookup(ctx, options, "stderr") {
       opts.stderr_mode = os_process::StdioMode::parse(v.as_str())?;
     }
+    if let Some(v) = dict_lookup(ctx, options, "notify") {
+      opts.notify = !v.is_falsey();
+    }
+    if let Some(v) = dict_lookup(ctx, options, "pty") {
+      opts.pty = parse_pty_options(ctx, v)?;
+    }
   }
 
   let process = os_process::Process::spawn(&program, &args, &opts)?;
   Ok(ctx.heap().alloc_ptr(PROCESS_PTR, process))
+}
+
+/// `pty: true` for an 80 by 24 terminal, or a dict of `cols`, `rows` and
+/// `modes`, the last mapping POSIX mode names to numbers.
+fn parse_pty_options(
+  ctx: &mut ZuriContext,
+  value: Value,
+) -> Result<Option<os_process::PtyOptions>, String> {
+  if value.is_bool() {
+    return Ok(value.as_bool().then(|| os_process::PtyOptions {
+      cols: 80,
+      rows: 24,
+      modes: Vec::new(),
+    }));
+  }
+  if !value.is_dict() {
+    return Err("spawn() expects options.pty to be true or a dict".to_string());
+  }
+
+  let dimension = |v: Option<Value>, default: u16| -> Result<u16, String> {
+    match v {
+      None => Ok(default),
+      Some(v) if v.is_number() && v.as_number() >= 1.0 && v.as_number() <= 65535.0 => {
+        Ok(v.as_number() as u16)
+      },
+      Some(_) => Err("spawn(): pty cols and rows must be numbers from 1 to 65535".to_string()),
+    }
+  };
+  let cols = dimension(dict_lookup(ctx, value, "cols"), 80)?;
+  let rows = dimension(dict_lookup(ctx, value, "rows"), 24)?;
+
+  let mut modes = Vec::new();
+  if let Some(given) = dict_lookup(ctx, value, "modes") {
+    if !given.is_dict() {
+      return Err("spawn(): pty modes must be a dict of names and numbers".to_string());
+    }
+    for (name, setting) in given.as_dict() {
+      if name.is_string() && setting.is_number() {
+        modes.push((name.as_str().to_string(), setting.as_number() as u32));
+      }
+    }
+  }
+
+  Ok(Some(os_process::PtyOptions { cols, rows, modes }))
+}
+
+fn process_try_read(ctx: &mut ZuriContext, stderr: bool) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 1);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(PROCESS_PTR));
+  let length = if ctx.args[1].is_nil() {
+    None
+  } else {
+    Some(ctx.args[1].as_number() as usize)
+  };
+
+  let bytes = {
+    let ptr = ctx.args[0].as_ptr_cell().borrow();
+    let process = ptr.downcast_ref::<os_process::Process>().unwrap();
+    if stderr {
+      process.try_read_stderr(length)?
+    } else {
+      process.try_read_stdout(length)?
+    }
+  };
+  match bytes {
+    Some(bytes) => Ok(ctx.heap().alloc_bytes(bytes)),
+    None => Ok(Value::nil()),
+  }
+}
+
+fn process_try_read_stdout(ctx: &mut ZuriContext) -> Result<Value, String> {
+  process_try_read(ctx, false)
+}
+
+fn process_try_read_stderr(ctx: &mut ZuriContext) -> Result<Value, String> {
+  process_try_read(ctx, true)
+}
+
+fn process_notifier(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 0);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(PROCESS_PTR));
+
+  let stream = {
+    let mut ptr = ctx.args[0].as_ptr_cell().borrow_mut();
+    let process = ptr.downcast_mut::<os_process::Process>().unwrap();
+    process.take_notifier()
+  };
+  match stream {
+    Some(stream) => Ok(ctx.heap().alloc_ptr(
+      crate::modules::net_tcp::TCP_STREAM,
+      crate::modules::net_tcp::ZuriTcp::from_stream(stream),
+    )),
+    None => Ok(Value::nil()),
+  }
+}
+
+fn process_resize(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 2);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(PROCESS_PTR));
+  enforce_method_arg_type!(ctx, 1, ArgType::Number);
+  enforce_method_arg_type!(ctx, 2, ArgType::Number);
+
+  let cols = ctx.args[1].as_number().clamp(1.0, 65535.0) as u16;
+  let rows = ctx.args[2].as_number().clamp(1.0, 65535.0) as u16;
+  let ptr = ctx.args[0].as_ptr_cell().borrow();
+  let process = ptr.downcast_ref::<os_process::Process>().unwrap();
+  process.resize(cols, rows)?;
+  Ok(Value::nil())
+}
+
+fn process_has_pty(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 0);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(PROCESS_PTR));
+
+  let ptr = ctx.args[0].as_ptr_cell().borrow();
+  let process = ptr.downcast_ref::<os_process::Process>().unwrap();
+  Ok(Value::bool(process.has_pty()))
 }
 
 fn process_write_stdin(ctx: &mut ZuriContext) -> Result<Value, String> {

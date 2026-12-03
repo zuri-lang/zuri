@@ -277,6 +277,147 @@ def readlink(path: string) {
   return _os.readlink(path)
 }
 
+/**
+ * Returns what is known about a path, with times as seconds since the
+ * Unix epoch, fractions of a second included.
+ *
+ * `type` is `'file'`, `'dir'`, `'link'`, `'fifo'`, `'socket'`,
+ * `'block'`, `'char'` or `'other'`. With `follow_links` set to `false`,
+ * a symbolic link is described itself, rather than what it points to,
+ * and its `type` is `'link'`.
+ *
+ * ```zuri
+ * import os
+ *
+ * var info = os.stat(os.temp_dir(), true)
+ *
+ * echo info.type
+ * ```
+ *
+ * ```console
+ * dir
+ * ```
+ *
+ * The dictionary has `type`, `size`, `mode`, `uid`, `gid`, `nlink`,
+ * `dev`, `ino`, `mtime`, `atime`, `ctime` and `birthtime`. On Windows,
+ * `uid`, `gid`, `dev` and `ino` are `0`, `mode` is made up from the
+ * file's type and read-only attribute, and `ctime` is the creation
+ * time. `birthtime` is `nil` where the filesystem doesn't record it.
+ *
+ * @param string path
+ * @param ?bool follow_links: `true` by default.
+ * @returns dict
+ * @raises Error if the path doesn't exist or can't be read.
+ */
+def stat(path: string, follow_links: ?bool) {
+  return _os.stat(path, follow_links == nil ? true : follow_links)
+}
+
+/**
+ * Sets the time a file was last read and the time it was last
+ * changed, in seconds since the Unix epoch, to the precision the
+ * filesystem keeps.
+ *
+ * @param string path
+ * @param number atime: the access time
+ * @param number mtime: the modification time
+ * @param ?bool follow_links: `true` by default. With `false`, the
+ *    times of a symbolic link itself are set.
+ * @raises Error if the path doesn't exist or the times can't be set.
+ */
+def set_times(path: string, atime: number, mtime: number, follow_links: ?bool) {
+  _os.set_times(path, atime, mtime, follow_links == nil ? true : follow_links)
+}
+
+/**
+ * Returns the size of the filesystem that holds `path` and how much of
+ * it is free, in bytes.
+ *
+ * `available` is what this process can use, and `free` includes space
+ * reserved for the administrator. The dictionary also has the fields
+ * of POSIX `statvfs`: `block_size`, `fragment_size`, `blocks`,
+ * `blocks_free`, `blocks_available`, `files`, `files_free`,
+ * `files_available`, `fsid`, `flags` and `name_max`. On Windows the
+ * file counts, `fsid` and `flags` are `0`.
+ *
+ * @param string path
+ * @returns dict
+ * @raises Error if the path doesn't exist.
+ */
+def disk_usage(path: string) {
+  return _os.disk_usage(path)
+}
+
+/**
+ * Creates a hard link: a second name for the same file.
+ *
+ * @param string existing
+ * @param string new_name
+ * @raises Error if `new_name` already exists, the two are on
+ *    different filesystems, or the filesystem has no hard links.
+ */
+def link(existing: string, new_name: string) {
+  _os.link(existing, new_name)
+}
+
+/**
+ * Waits until a file's contents and metadata have been written to the
+ * disk, rather than only handed to the operating system.
+ *
+ * Flush any buffered writes of your own first. This only moves what
+ * the operating system already holds.
+ *
+ * @param string path
+ * @raises Error if the file can't be opened or synced.
+ */
+def sync_file(path: string) {
+  _os.sync_file(path)
+}
+
+/**
+ * Returns the name of the user with a given id, or `nil` if there's
+ * none. Always `nil` on Windows, which has no numeric user ids.
+ *
+ * @param number uid
+ * @returns ?string
+ */
+def user_name(uid: number) {
+  return _os.user_name(uid)
+}
+
+/**
+ * Returns the name of the group with a given id, or `nil` if there's
+ * none. Always `nil` on Windows.
+ *
+ * @param number gid
+ * @returns ?string
+ */
+def group_name(gid: number) {
+  return _os.group_name(gid)
+}
+
+/**
+ * Returns the id of the user with a given name, or `nil` if there's
+ * none. Always `nil` on Windows.
+ *
+ * @param string name
+ * @returns ?number
+ */
+def user_id(name: string) {
+  return _os.user_id(name)
+}
+
+/**
+ * Returns the id of the group with a given name, or `nil` if there's
+ * none. Always `nil` on Windows.
+ *
+ * @param string name
+ * @returns ?number
+ */
+def group_id(name: string) {
+  return _os.group_id(name)
+}
+
 # Default executable extensions to check on Windows when `PATHEXT`
 # isn't set in the environment, matching cmd.exe's own built-in
 # default.

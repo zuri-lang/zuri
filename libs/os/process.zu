@@ -249,7 +249,10 @@ def kill(pid: int, signal: ?int) {
  * Call `os.exit()` when you want a particular exit status.
  *
  * The supported signal names are `'INT'` (Ctrl+C), `'TERM'`, `'HUP'`
- * (Unix only) and `'BREAK'` (Windows only). Names are case-insensitive,
+ * (Unix only), `'WINCH'` (Unix only) and `'BREAK'` (Windows only).
+ * `'WINCH'` means the terminal has changed size, and since a program
+ * carries on after it whatever the callback returns, the return value
+ * doesn't matter for it. Names are case-insensitive,
  * and are written without the `SIG` prefix. Registering a callback for
  * a name that already has one replaces it, because each signal has only
  * one handler.
@@ -415,6 +418,84 @@ class Process {
   native_ptr() {
     return self._ptr
   }
+
+  /**
+   * Returns whatever the child has written to stdout so far, without
+   * waiting for more.
+   *
+   * An empty result means nothing has arrived since the last read.
+   * `nil` means the stream has ended and everything in it has been
+   * read. A program that serves other work while a child runs reads
+   * with this, usually when the `notifier()` says there's output.
+   *
+   * @param ?number length: the most bytes to return
+   * @returns ?bytes
+   * @raises Error if stdout wasn't opened with `stdout: 'pipe'` or a
+   *    `pty`.
+   */
+  try_read_stdout(length: ?number) {
+    return _os.process_try_read_stdout(self._ptr, length)
+  }
+
+  /**
+   * The same as `try_read_stdout()`, for stderr. A process on a `pty`
+   * has no separate stderr.
+   *
+   * @param ?number length
+   * @returns ?bytes
+   * @raises Error if stderr wasn't opened with `stderr: 'pipe'`.
+   */
+  try_read_stderr(length: ?number) {
+    return _os.process_try_read_stderr(self._ptr, length)
+  }
+
+  /**
+   * Returns a socket that becomes readable whenever the child writes
+   * output or one of its streams ends, for a process started with
+   * `notify: true`.
+   *
+   * Put it on a `net.Poller` beside the program's other sockets. When
+   * the poller reports it, read and discard what it holds, then call
+   * `try_read_stdout()` and `try_read_stderr()`. The bytes on the
+   * socket carry no meaning of their own.
+   *
+   * The socket is handed out once, and later calls return `nil`.
+   *
+   * @returns ?net.TcpStream
+   */
+  notifier() {
+    var native = _os.process_notifier(self._ptr)
+
+    if native == nil {
+      return nil
+    }
+
+    import net.tcp
+
+    return tcp.TcpStream(native)
+  }
+
+  /**
+   * Tells a child on a `pty` that its terminal is now `cols` columns
+   * by `rows` rows. The child receives `SIGWINCH`, as it would when a
+   * terminal window is resized.
+   *
+   * @param number cols
+   * @param number rows
+   * @raises Error if the process doesn't run on a pseudo-terminal.
+   */
+  resize(cols: number, rows: number) {
+    _os.process_resize(self._ptr, cols, rows)
+  }
+
+  /**
+   * Whether the process runs on a pseudo-terminal.
+   *
+   * @returns bool
+   */
+  has_pty() {
+    return _os.process_has_pty(self._ptr)
+  }
 }
 
 /**
@@ -445,6 +526,14 @@ class Process {
  *   `stdout` and `stderr` default to `'pipe'`. Don't confuse `'null'`
  *   with `nil`. `'null'` refers to `/dev/null` on Unix, which behaves
  *   the same way.
+ * - `pty`, `true` or a `dict`: runs the child on a pseudo-terminal
+ *   instead of pipes, so it behaves as it would in a terminal window:
+ *   line editing, colours and `Ctrl+C` all work. The dictionary can
+ *   give the size as `cols` and `rows`, 80 by 24 by default, and
+ *   terminal `modes` by their POSIX names, such as `{ ECHO: 0 }`.
+ *   Everything the child writes arrives through `read_stdout()`, and
+ *   `write_stdin()` types into the terminal. Unix only.
+ * - `notify`, a `?bool`: gives the process a `notifier()` socket.
  *
  * For example:
  *

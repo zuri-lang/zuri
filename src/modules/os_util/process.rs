@@ -12,7 +12,7 @@
 //! script's own read timing can never back-pressure the child.
 
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::watch::FollowTarget;
@@ -55,6 +55,20 @@ pub struct SpawnOptions {
   pub stdin_mode: StdioMode,
   pub stdout_mode: StdioMode,
   pub stderr_mode: StdioMode,
+  /// Runs the child on a pseudo-terminal instead of pipes.
+  pub pty: Option<PtyOptions>,
+  /// Gives the process a notifier socket that becomes readable whenever
+  /// output arrives or a stream ends.
+  pub notify: bool,
+}
+
+/// The size of a pseudo-terminal and the terminal modes to start it
+/// with, by their POSIX names (`ECHO`, `ICANON`, `VINTR`, ...).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct PtyOptions {
+  pub cols: u16,
+  pub rows: u16,
+  pub modes: Vec<(String, u32)>,
 }
 
 impl Default for SpawnOptions {
@@ -66,6 +80,8 @@ impl Default for SpawnOptions {
       stdin_mode: StdioMode::Inherit,
       stdout_mode: StdioMode::Pipe,
       stderr_mode: StdioMode::Pipe,
+      pty: None,
+      notify: false,
     }
   }
 }
@@ -86,7 +102,43 @@ struct Drain {
   handle: JoinHandle<()>,
 }
 
-fn spawn_drain(mut reader: impl Read + Send + 'static) -> Drain {
+/// The writing end of a process's notifier. Each wake sends one byte;
+/// the reader only needs to see the socket become readable, so a byte
+/// that can't be sent because earlier ones are still unread is not lost
+/// information.
+pub struct Waker {
+  writer: Mutex<std::net::TcpStream>,
+}
+
+impl Waker {
+  fn wake(&self) {
+    if let Ok(writer) = self.writer.lock() {
+      let _ = (&*writer).write(&[1]);
+    }
+  }
+}
+
+/// A connected pair of loopback sockets: the writing end, set
+/// non-blocking, and the reading end. Sockets rather than a pipe, so the
+/// reading end can go on a `net.Poller` on every platform.
+fn notifier_pair() -> std::io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+  let address = listener.local_addr()?;
+  let writer = std::net::TcpStream::connect(address)?;
+  let expected = writer.local_addr()?;
+
+  loop {
+    let (reader, peer) = listener.accept()?;
+    // Anything else on this machine could have connected first.
+    if peer == expected {
+      writer.set_nonblocking(true)?;
+      writer.set_nodelay(true)?;
+      return Ok((writer, reader));
+    }
+  }
+}
+
+fn spawn_drain_with(mut reader: impl Read + Send + 'static, waker: Option<Arc<Waker>>) -> Drain {
   let state = Arc::new((
     Mutex::new(DrainState {
       data: Vec::new(),
@@ -106,6 +158,10 @@ fn spawn_drain(mut reader: impl Read + Send + 'static) -> Drain {
           let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
           guard.data.extend_from_slice(&chunk[..n]);
           cvar.notify_all();
+          drop(guard);
+          if let Some(waker) = &waker {
+            waker.wake();
+          }
         },
       }
     }
@@ -113,12 +169,28 @@ fn spawn_drain(mut reader: impl Read + Send + 'static) -> Drain {
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     guard.finished = true;
     cvar.notify_all();
+    drop(guard);
+    if let Some(waker) = &waker {
+      waker.wake();
+    }
   });
 
   Drain { state, handle }
 }
 
 impl Drain {
+  /// Takes up to `length` bytes of what is buffered without waiting.
+  /// `None` means the stream has ended and nothing is left.
+  fn try_read(&self, length: Option<usize>) -> Option<Vec<u8>> {
+    let (lock, _) = &*self.state;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.data.is_empty() && guard.finished {
+      return None;
+    }
+    let take = length.unwrap_or(guard.data.len()).min(guard.data.len());
+    Some(guard.data.drain(..take).collect())
+  }
+
   /// Blocks until at least one byte is available or the stream has
   /// hit EOF, then drains up to `length` bytes (everything currently
   /// buffered, if `length` is `None`). Returns an empty `Vec` only
@@ -146,9 +218,15 @@ impl Drain {
 
 pub struct Process {
   child: Child,
-  stdin: Option<ChildStdin>,
+  stdin: Option<Box<dyn Write + Send>>,
   stdout: Option<Drain>,
   stderr: Option<Drain>,
+  /// The controlling side of the child's pseudo-terminal, kept for
+  /// `resize()`.
+  pty: Option<std::fs::File>,
+  /// The reading end of the notifier, until `take_notifier()` hands it
+  /// out.
+  notifier: Option<std::net::TcpStream>,
   /// Set once `wait()` or `try_wait()` has seen the child exit.
   exited: bool,
 }
@@ -328,6 +406,23 @@ impl Process {
       cmd.env(k, v);
     }
 
+    let (waker, notifier) = if opts.notify {
+      let (writer, reader) =
+        notifier_pair().map_err(|e| format!("could not create a process notifier: {}", e))?;
+      (
+        Some(Arc::new(Waker {
+          writer: Mutex::new(writer),
+        })),
+        Some(reader),
+      )
+    } else {
+      (None, None)
+    };
+
+    if let Some(pty) = &opts.pty {
+      return spawn_on_pty(cmd, program, pty, waker, notifier);
+    }
+
     cmd.stdin(opts.stdin_mode.to_stdio());
     cmd.stdout(opts.stdout_mode.to_stdio());
     cmd.stderr(opts.stderr_mode.to_stdio());
@@ -336,17 +431,61 @@ impl Process {
       .spawn()
       .map_err(|e| format!("could not spawn '{}': {}", program, e))?;
 
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take().map(spawn_drain);
-    let stderr = child.stderr.take().map(spawn_drain);
+    let stdin = child
+      .stdin
+      .take()
+      .map(|w| Box::new(w) as Box<dyn Write + Send>);
+    let stdout = child
+      .stdout
+      .take()
+      .map(|r| spawn_drain_with(r, waker.clone()));
+    let stderr = child
+      .stderr
+      .take()
+      .map(|r| spawn_drain_with(r, waker.clone()));
 
     Ok(Process {
       child,
       stdin,
       stdout,
       stderr,
+      pty: None,
+      notifier,
       exited: false,
     })
+  }
+
+  /// Hands out the reading end of the notifier, once.
+  pub fn take_notifier(&mut self) -> Option<std::net::TcpStream> {
+    self.notifier.take()
+  }
+
+  pub fn has_pty(&self) -> bool {
+    self.pty.is_some()
+  }
+
+  /// Tells the child its terminal has a new size.
+  pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+    let Some(master) = &self.pty else {
+      return Err("this process does not run on a pseudo-terminal".to_string());
+    };
+    resize_pty(master, cols, rows)
+  }
+
+  pub fn try_read_stdout(&self, length: Option<usize>) -> Result<Option<Vec<u8>>, String> {
+    self
+      .stdout
+      .as_ref()
+      .map(|d| d.try_read(length))
+      .ok_or_else(|| "this process's stdout was not piped".to_string())
+  }
+
+  pub fn try_read_stderr(&self, length: Option<usize>) -> Result<Option<Vec<u8>>, String> {
+    self
+      .stderr
+      .as_ref()
+      .map(|d| d.try_read(length))
+      .ok_or_else(|| "this process's stderr was not piped".to_string())
   }
 
   pub fn write_stdin(&mut self, data: &[u8]) -> Result<(), String> {
@@ -514,4 +653,232 @@ impl Process {
     #[cfg(not(any(unix, windows)))]
     Err("following a process is not supported on this platform".to_string())
   }
+}
+
+// Pseudo-terminals
+
+#[cfg(target_os = "linux")]
+#[link(name = "util")]
+unsafe extern "C" {}
+
+#[cfg(unix)]
+fn spawn_on_pty(
+  mut cmd: Command,
+  program: &str,
+  options: &PtyOptions,
+  waker: Option<Arc<Waker>>,
+  notifier: Option<std::net::TcpStream>,
+) -> Result<Process, String> {
+  use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+  use std::os::unix::process::CommandExt;
+
+  let mut master: libc::c_int = -1;
+  let mut slave: libc::c_int = -1;
+  let mut size = libc::winsize {
+    ws_row: options.rows,
+    ws_col: options.cols,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+  };
+
+  let rc = unsafe {
+    libc::openpty(
+      &mut master,
+      &mut slave,
+      std::ptr::null_mut(),
+      std::ptr::null_mut(),
+      &mut size,
+    )
+  };
+  if rc != 0 {
+    return Err(format!(
+      "could not open a pseudo-terminal: {}",
+      std::io::Error::last_os_error()
+    ));
+  }
+
+  let master = unsafe { OwnedFd::from_raw_fd(master) };
+  let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+
+  // Other children spawned later must not inherit the controlling side.
+  unsafe {
+    libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+  }
+
+  apply_terminal_modes(slave.as_raw_fd(), &options.modes)?;
+
+  let duplicate = |fd: &OwnedFd| {
+    fd.try_clone()
+      .map_err(|e| format!("could not set up the pseudo-terminal: {}", e))
+  };
+  cmd.stdin(Stdio::from(duplicate(&slave)?));
+  cmd.stdout(Stdio::from(duplicate(&slave)?));
+  cmd.stderr(Stdio::from(duplicate(&slave)?));
+
+  // The child starts a session of its own and takes the terminal as its
+  // controlling terminal, which is what makes Ctrl+C on it reach the
+  // child's process group.
+  unsafe {
+    cmd.pre_exec(|| {
+      if libc::setsid() == -1 {
+        return Err(std::io::Error::last_os_error());
+      }
+      if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+        return Err(std::io::Error::last_os_error());
+      }
+      Ok(())
+    });
+  }
+
+  let child = cmd
+    .spawn()
+    .map_err(|e| format!("could not spawn '{}': {}", program, e))?;
+  drop(cmd);
+  drop(slave);
+
+  let reader = std::fs::File::from(duplicate(&master)?);
+  let writer = std::fs::File::from(duplicate(&master)?);
+  let master = std::fs::File::from(master);
+
+  Ok(Process {
+    child,
+    stdin: Some(Box::new(writer)),
+    stdout: Some(spawn_drain_with(reader, waker)),
+    stderr: None,
+    pty: Some(master),
+    notifier,
+    exited: false,
+  })
+}
+
+#[cfg(not(unix))]
+fn spawn_on_pty(
+  _cmd: Command,
+  _program: &str,
+  _options: &PtyOptions,
+  _waker: Option<Arc<Waker>>,
+  _notifier: Option<std::net::TcpStream>,
+) -> Result<Process, String> {
+  Err("a pseudo-terminal is not available on this platform".to_string())
+}
+
+#[cfg(unix)]
+fn resize_pty(master: &std::fs::File, cols: u16, rows: u16) -> Result<(), String> {
+  use std::os::fd::AsRawFd;
+
+  let size = libc::winsize {
+    ws_row: rows,
+    ws_col: cols,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+  };
+  let rc = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) };
+  if rc == -1 {
+    return Err(format!(
+      "could not resize the terminal: {}",
+      std::io::Error::last_os_error()
+    ));
+  }
+  Ok(())
+}
+
+#[cfg(not(unix))]
+fn resize_pty(_master: &std::fs::File, _cols: u16, _rows: u16) -> Result<(), String> {
+  Err("a pseudo-terminal is not available on this platform".to_string())
+}
+
+/// Sets the terminal modes an SSH client asks for, by their POSIX names.
+/// A name this platform has no equivalent for is skipped, as RFC 4254
+/// allows.
+#[cfg(unix)]
+fn apply_terminal_modes(fd: libc::c_int, modes: &[(String, u32)]) -> Result<(), String> {
+  if modes.is_empty() {
+    return Ok(());
+  }
+
+  let mut attrs: libc::termios = unsafe { std::mem::zeroed() };
+  if unsafe { libc::tcgetattr(fd, &mut attrs) } != 0 {
+    return Err(format!(
+      "could not read the terminal settings: {}",
+      std::io::Error::last_os_error()
+    ));
+  }
+
+  for (name, value) in modes {
+    let on = *value != 0;
+    let set = |flags: &mut libc::tcflag_t, bit: libc::tcflag_t| {
+      if on {
+        *flags |= bit;
+      } else {
+        *flags &= !bit;
+      }
+    };
+    let control = |attrs: &mut libc::termios, index: usize| {
+      attrs.c_cc[index] = *value as libc::cc_t;
+    };
+
+    match name.as_str() {
+      "VINTR" => control(&mut attrs, libc::VINTR),
+      "VQUIT" => control(&mut attrs, libc::VQUIT),
+      "VERASE" => control(&mut attrs, libc::VERASE),
+      "VKILL" => control(&mut attrs, libc::VKILL),
+      "VEOF" => control(&mut attrs, libc::VEOF),
+      "VEOL" => control(&mut attrs, libc::VEOL),
+      "VEOL2" => control(&mut attrs, libc::VEOL2),
+      "VSTART" => control(&mut attrs, libc::VSTART),
+      "VSTOP" => control(&mut attrs, libc::VSTOP),
+      "VSUSP" => control(&mut attrs, libc::VSUSP),
+      "VREPRINT" => control(&mut attrs, libc::VREPRINT),
+      "VWERASE" => control(&mut attrs, libc::VWERASE),
+      "VLNEXT" => control(&mut attrs, libc::VLNEXT),
+      "VDISCARD" => control(&mut attrs, libc::VDISCARD),
+      "IGNPAR" => set(&mut attrs.c_iflag, libc::IGNPAR),
+      "PARMRK" => set(&mut attrs.c_iflag, libc::PARMRK),
+      "INPCK" => set(&mut attrs.c_iflag, libc::INPCK),
+      "ISTRIP" => set(&mut attrs.c_iflag, libc::ISTRIP),
+      "INLCR" => set(&mut attrs.c_iflag, libc::INLCR),
+      "IGNCR" => set(&mut attrs.c_iflag, libc::IGNCR),
+      "ICRNL" => set(&mut attrs.c_iflag, libc::ICRNL),
+      "IXON" => set(&mut attrs.c_iflag, libc::IXON),
+      "IXANY" => set(&mut attrs.c_iflag, libc::IXANY),
+      "IXOFF" => set(&mut attrs.c_iflag, libc::IXOFF),
+      "IMAXBEL" => set(&mut attrs.c_iflag, libc::IMAXBEL),
+      #[cfg(any(target_os = "linux", target_os = "macos"))]
+      "IUTF8" => set(&mut attrs.c_iflag, libc::IUTF8),
+      "ISIG" => set(&mut attrs.c_lflag, libc::ISIG),
+      "ICANON" => set(&mut attrs.c_lflag, libc::ICANON),
+      "ECHO" => set(&mut attrs.c_lflag, libc::ECHO),
+      "ECHOE" => set(&mut attrs.c_lflag, libc::ECHOE),
+      "ECHOK" => set(&mut attrs.c_lflag, libc::ECHOK),
+      "ECHONL" => set(&mut attrs.c_lflag, libc::ECHONL),
+      "NOFLSH" => set(&mut attrs.c_lflag, libc::NOFLSH),
+      "TOSTOP" => set(&mut attrs.c_lflag, libc::TOSTOP),
+      "IEXTEN" => set(&mut attrs.c_lflag, libc::IEXTEN),
+      "ECHOCTL" => set(&mut attrs.c_lflag, libc::ECHOCTL),
+      "ECHOKE" => set(&mut attrs.c_lflag, libc::ECHOKE),
+      "PENDIN" => set(&mut attrs.c_lflag, libc::PENDIN),
+      "OPOST" => set(&mut attrs.c_oflag, libc::OPOST),
+      "ONLCR" => set(&mut attrs.c_oflag, libc::ONLCR),
+      "OCRNL" => set(&mut attrs.c_oflag, libc::OCRNL),
+      "ONOCR" => set(&mut attrs.c_oflag, libc::ONOCR),
+      "ONLRET" => set(&mut attrs.c_oflag, libc::ONLRET),
+      "CS7" if on => {
+        attrs.c_cflag = (attrs.c_cflag & !libc::CSIZE) | libc::CS7;
+      },
+      "CS8" if on => {
+        attrs.c_cflag = (attrs.c_cflag & !libc::CSIZE) | libc::CS8;
+      },
+      "PARENB" => set(&mut attrs.c_cflag, libc::PARENB),
+      "PARODD" => set(&mut attrs.c_cflag, libc::PARODD),
+      _ => {},
+    }
+  }
+
+  if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &attrs) } != 0 {
+    return Err(format!(
+      "could not apply the terminal settings: {}",
+      std::io::Error::last_os_error()
+    ));
+  }
+  Ok(())
 }

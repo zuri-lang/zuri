@@ -4035,7 +4035,7 @@ impl VM {
 
     let outcome = self.call_value(callback, &[])?;
 
-    if outcome.is_falsey() {
+    if outcome.is_falsey() && !os_util::signal::ignored_by_default(idx) {
       os_util::signal::perform_default_action(idx);
     }
 

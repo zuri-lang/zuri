@@ -1,0 +1,15 @@
+type: file
+size: 12
+mtime: 1700000100.75
+atime: 1700000000.25
+links after link(): 2
+symlink followed: file
+symlink itself: link
+link time set without touching the target: 1700000100.75
+synced
+disk: true true true
+owner known: true
+owner round trip: true
+group known: true
+unknown user: nil
+missing raises: true

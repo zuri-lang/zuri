@@ -1,0 +1,68 @@
+/**
+ * The filesystem calls a file server needs beyond `file()`: stat with
+ * sub-second times and without following links, setting times the same
+ * way, free space, hard links, syncing, and account names.
+ */
+
+import os
+
+var dir = os.create_temp_dir('zuri-os-files')
+var path = os.join_paths(dir, 'data.txt')
+var linked = os.join_paths(dir, 'second-name.txt')
+var symbolic = os.join_paths(dir, 'pointer.txt')
+
+file(path, 'w').write('twelve bytes')
+
+var info = os.stat(path, true)
+
+echo 'type: ${info.type}'
+echo 'size: ${info.size}'
+
+os.set_times(path, 1700000000.25, 1700000100.75, true)
+
+var stamped = os.stat(path, true)
+
+echo 'mtime: ${stamped.mtime}'
+echo 'atime: ${stamped.atime}'
+
+os.link(path, linked)
+echo 'links after link(): ${os.stat(path, true).nlink}'
+
+file(path).symlink(symbolic)
+echo 'symlink followed: ${os.stat(symbolic, true).type}'
+echo 'symlink itself: ${os.stat(symbolic, false).type}'
+
+os.set_times(symbolic, 1600000000, 1600000000, false)
+echo 'link time set without touching the target: ${os.stat(path, true).mtime}'
+
+os.sync_file(path)
+echo 'synced'
+
+var usage = os.disk_usage(dir)
+
+echo 'disk: ${usage.total > 0} ${usage.available <= usage.total} ${usage.name_max > 0}'
+
+if os.platform != 'windows' {
+  var owner = os.user_name(info.uid)
+
+  echo 'owner known: ${owner != nil}'
+  echo 'owner round trip: ${os.user_id(owner) == info.uid}'
+  echo 'group known: ${os.group_name(info.gid) != nil}'
+} else {
+  echo 'owner known: true'
+  echo 'owner round trip: true'
+  echo 'group known: true'
+}
+
+echo 'unknown user: ${os.user_id('no-such-user-zuri-test')}'
+
+var missing = false
+
+catch {
+  os.stat(os.join_paths(dir, 'absent'), true)
+} as error {
+  missing = true
+}
+
+echo 'missing raises: ${missing}'
+os.remove_dir(dir, true)

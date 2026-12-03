@@ -36,7 +36,7 @@ use windows_sys::Win32::{
 };
 
 #[cfg(unix)]
-use libc::{SIG_DFL, SIG_ERR, SIGHUP, SIGINT, SIGTERM, c_int, raise, signal};
+use libc::{SIG_DFL, SIG_ERR, SIGHUP, SIGINT, SIGTERM, SIGWINCH, c_int, raise, signal};
 
 #[cfg(windows)]
 static WINDOWS_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -45,15 +45,23 @@ static WINDOWS_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// name's flag/pin-slot index everywhere else in this file (and in
 /// `vm::vm::VM::ensure_signal_pins`, which reserves exactly
 /// `NAMES.len()` pinned GC roots).
-pub const NAMES: &[&str] = &["INT", "TERM", "HUP", "BREAK"];
+pub const NAMES: &[&str] = &["INT", "TERM", "HUP", "BREAK", "WINCH"];
 
 pub fn index_of(name: &str) -> Option<usize> {
   NAMES.iter().position(|&n| n == name)
 }
 
+/// Whether the signal at `idx` does nothing when left alone, so a
+/// callback that declines it leaves nothing further to do. `WINCH`, a
+/// terminal changing size, is the one such signal trapped here.
+pub fn ignored_by_default(idx: usize) -> bool {
+  NAMES.get(idx) == Some(&"WINCH")
+}
+
 /// One flag per entry in `NAMES`; set by the real signal handler,
 /// cleared by `take_pending`.
-static PENDING: [AtomicBool; 4] = [
+static PENDING: [AtomicBool; 5] = [
+  AtomicBool::new(false),
   AtomicBool::new(false),
   AtomicBool::new(false),
   AtomicBool::new(false),
@@ -63,7 +71,8 @@ static PENDING: [AtomicBool; 4] = [
 /// Whether the real OS handler for each entry in `NAMES` has been
 /// installed yet; installed lazily, once per name, the first time a
 /// script calls `on_signal()` for it.
-static INSTALLED: [AtomicBool; 4] = [
+static INSTALLED: [AtomicBool; 5] = [
+  AtomicBool::new(false),
   AtomicBool::new(false),
   AtomicBool::new(false),
   AtomicBool::new(false),
@@ -262,6 +271,7 @@ fn unix_signal_index(sig: c_int) -> Option<usize> {
     SIGINT => Some(0),
     SIGTERM => Some(1),
     SIGHUP => Some(2),
+    SIGWINCH => Some(4),
     _ => None,
   }
 }
@@ -272,6 +282,7 @@ fn unix_signal_number(name: &str) -> Option<c_int> {
     "INT" => Some(SIGINT),
     "TERM" => Some(SIGTERM),
     "HUP" => Some(SIGHUP),
+    "WINCH" => Some(SIGWINCH),
     _ => None,
   }
 }
