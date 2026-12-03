@@ -23,3 +23,4 @@ bcrypt_pbkdf: 5bbf0cc293587f1c3635555c27796598d47e579071bf427e9d8fbe842aba34d9
 rsa parts: [rsa, true, true]
 encrypted pkcs8: [true, true]
 wrong passphrase: true
+explicit curve: [ecdsa, P-256, true]

@@ -219,3 +219,22 @@ catch {
 }
 
 show('wrong passphrase', wrong)
+
+# Some OpenSSL builds write the curve's parameters out in full rather
+# than naming it. This key was written that way, by LibreSSL.
+var explicit_curve = '-----BEGIN PRIVATE KEY-----
+MIIBeQIBADCCAQMGByqGSM49AgEwgfcCAQEwLAYHKoZIzj0BAQIhAP////8AAAAB
+AAAAAAAAAAAAAAAA////////////////MFsEIP////8AAAABAAAAAAAAAAAAAAAA
+///////////////8BCBaxjXYqjqT57PrvVV2mIa8ZR0GsMxTsPY7zjw+J9JgSwMV
+AMSdNgiG5wSTamZ44ROdJreBn36QBEEEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg
+9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7LtkBoN79R9QIhAP////8A
+AAAA//////////+85vqtpxeehPO5ysL8YyVRAgEBBG0wawIBAQQgyEhcM9E7zP7P
+5Gt9DpYssxfN6/5BJw6THyb67gC1m42hRANCAATCZ1VBCLvvV6f+QK3qJMW4BCJk
+V7ZXT3uVI0kueH9ll45/BiIBH4CztAO91li8+6hX7SF3QlRAeJnD6FLHzSHR
+-----END PRIVATE KEY-----
+'
+var explicit_parts = crypto.pem.read(explicit_curve, nil)
+var explicit_signature = crypto.ecdsa.sign(explicit_curve, 'm'.to_bytes(), nil)
+
+echo 'explicit curve: ${[explicit_parts.type, explicit_parts.curve, crypto.ecdsa.verify(explicit_parts.public_key, 'm'.to_bytes(), explicit_signature, nil)]}'
+

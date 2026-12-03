@@ -387,6 +387,70 @@ fn ec_generate(curve: Curve) -> EcParts {
   }
 }
 
+/// The NIST curve that explicit EC parameters spell out, as some
+/// OpenSSL builds write them instead of naming the curve. A curve is
+/// only recognised when both its generator and its order appear in the
+/// parameters, so a look-alike curve with other values is refused.
+fn curve_of_explicit(params: &[u8]) -> Option<Curve> {
+  use p256::elliptic_curve::Curve as _;
+  use p256::elliptic_curve::bigint::Encoding;
+  use p256::elliptic_curve::sec1::ToEncodedPoint;
+
+  fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|window| window == needle)
+  }
+
+  fn significant(bytes: &[u8]) -> Vec<u8> {
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    bytes[start..].to_vec()
+  }
+
+  let candidates = [
+    (
+      Curve::P256,
+      p256::AffinePoint::GENERATOR
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec(),
+      significant(&p256::NistP256::ORDER.to_be_bytes()),
+    ),
+    (
+      Curve::P384,
+      p384::AffinePoint::GENERATOR
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec(),
+      significant(&p384::NistP384::ORDER.to_be_bytes()),
+    ),
+    (
+      Curve::P521,
+      p521::AffinePoint::GENERATOR
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec(),
+      significant(&p521::NistP521::ORDER.to_be_bytes()),
+    ),
+  ];
+
+  candidates
+    .into_iter()
+    .find(|(_, generator, order)| contains(params, generator) && contains(params, order))
+    .map(|(curve, _, _)| curve)
+}
+
+/// The private key of a SEC1 `ECPrivateKey` on a known curve, with any
+/// leading zeros the writer left off put back.
+fn ec_from_sec1_scalar(curve: Curve, scalar: &[u8]) -> Result<EcParts, String> {
+  let width = match curve {
+    Curve::P256 => 32,
+    Curve::P384 => 48,
+    Curve::P521 => 66,
+  };
+  let mut padded = vec![0u8; width.max(scalar.len()) - scalar.len()];
+  padded.extend_from_slice(scalar);
+  ec_from_scalar(&padded)
+}
+
 fn ec_from_scalar(scalar: &[u8]) -> Result<EcParts, String> {
   let curve = Curve::of_scalar(scalar.len())?;
   let invalid = |e: p256::elliptic_curve::Error| crypto_err("invalid private key", e);
@@ -876,10 +940,22 @@ fn parse_pkcs8(der_bytes: &[u8]) -> Result<KeyParts, String> {
       rsa_private_parts(&key)
     },
     OID_EC => {
-      let curve_oid = info
-        .algorithm
-        .parameters_oid()
-        .map_err(|e| crypto_err("the EC key names no curve", e))?;
+      let curve_oid = match info.algorithm.parameters_oid() {
+        Ok(oid) => oid,
+        Err(_) => {
+          use der::Encode;
+          let params = info
+            .algorithm
+            .parameters
+            .and_then(|any| any.to_der().ok())
+            .ok_or("the EC key has no curve parameters")?;
+          let curve =
+            curve_of_explicit(&params).ok_or("the EC key is on a curve that is not supported")?;
+          let inner = sec1::EcPrivateKey::from_der(info.private_key)
+            .map_err(|e| crypto_err("invalid EC private key", e))?;
+          return Ok(KeyParts::Ec(ec_from_sec1_scalar(curve, inner.private_key)?));
+        },
+      };
       let curve = Curve::of_oid(&curve_oid)
         .ok_or_else(|| format!("the EC key is on an unsupported curve ({})", curve_oid))?;
       let invalid = |e: pkcs8::Error| crypto_err("invalid EC private key", e);
@@ -997,21 +1073,20 @@ fn parse_pem(pem: &str, passphrase: Option<&[u8]>) -> Result<KeyParts, String> {
     "EC PRIVATE KEY" => {
       let key =
         sec1::EcPrivateKey::from_der(&body).map_err(|e| crypto_err("invalid EC private key", e))?;
-      let curve_oid = key
-        .parameters
-        .and_then(|p| p.named_curve())
-        .ok_or("the EC key names no curve")?;
-      let curve = Curve::of_oid(&curve_oid)
-        .ok_or_else(|| format!("the EC key is on an unsupported curve ({})", curve_oid))?;
-      let width = match curve {
-        Curve::P256 => 32,
-        Curve::P384 => 48,
-        Curve::P521 => 66,
+      let curve = match key.parameters.and_then(|p| p.named_curve()) {
+        Some(oid) => Curve::of_oid(&oid)
+          .ok_or_else(|| format!("the EC key is on an unsupported curve ({})", oid))?,
+        None => {
+          use der::Encode;
+          let params = key
+            .parameters
+            .and_then(|p| p.to_der().ok())
+            .ok_or("the EC key names no curve")?;
+          curve_of_explicit(&params).ok_or("the EC key is on a curve that is not supported")?
+        },
       };
       // SEC1 allows a scalar written without its leading zeros.
-      let mut scalar = vec![0u8; width.max(key.private_key.len()) - key.private_key.len()];
-      scalar.extend_from_slice(key.private_key);
-      Ok(KeyParts::Ec(ec_from_scalar(&scalar)?))
+      Ok(KeyParts::Ec(ec_from_sec1_scalar(curve, key.private_key)?))
     },
     "PUBLIC KEY" => parse_spki(&body),
     other => Err(format!("a PEM block labelled \"{}\" is not a key", other)),
