@@ -26,6 +26,7 @@ import @.unix { * }
 import @.ip { * }
 import @.addr { * }
 import @.poll { * }
+import @.lines { LineStream }
 import @.tls
 import @.dtls
 import @.resolver

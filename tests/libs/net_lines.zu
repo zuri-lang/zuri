@@ -1,0 +1,54 @@
+/**
+ * A connection read and written in lines, over a socket pair, with the
+ * errors a protocol on top can choose for itself.
+ */
+
+import net
+import net.unix
+import net.lines { LineStream }
+
+class Strict < LineStream {
+  closed_error(message: string) {
+    return ValueError('closed: ${message}')
+  }
+
+  protocol_error(message: string) {
+    return ValueError('broken: ${message}')
+  }
+}
+
+var pair = unix.pair()
+var near = LineStream(pair[0], false)
+var far = LineStream(pair[1], false)
+
+far.write('first line\r\nsecond\nraw\xffbytes\r\n12345')
+echo near.read_line(nil)
+echo near.read_line(nil)
+echo near.read_line_bytes(nil)
+echo near.read_bytes(3)
+echo near.has_buffered()
+
+near.write_line('reply')
+echo far.read_line(nil)
+
+far.write('x' * 100 + '\n')
+
+catch {
+  near.read_line(10)
+} as error {
+  echo error.message
+}
+
+var strict = Strict(pair[0], false)
+
+far.write('unfinished')
+far.close()
+
+catch {
+  strict.read_line(nil)
+} as error {
+  echo '${typeof(error)} ${error.message}'
+}
+
+near.close()
+echo near.is_closed()
