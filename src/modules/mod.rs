@@ -13,6 +13,7 @@ mod base64;
 mod compress;
 pub(crate) mod compress_util;
 mod crypto;
+pub(crate) mod crypto_util;
 mod date;
 mod ffi;
 pub(crate) mod ffi_util;

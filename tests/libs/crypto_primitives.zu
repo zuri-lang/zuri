@@ -1,0 +1,221 @@
+/**
+ * The building blocks in `crypto` that protocols assemble themselves:
+ * AES-CTR, the bare ChaCha20 keystream, Poly1305, HMAC, ECDSA and ECDH
+ * on all three NIST curves, ML-KEM-768, bcrypt_pbkdf and PEM parts.
+ * Published test vectors are used wherever one exists.
+ */
+
+import convert
+import crypto
+
+def hex(text) {
+  return convert.hex_to_bytes(text)
+}
+
+def show(label, value) {
+  echo '${label}: ${value}'
+}
+
+# NIST SP 800-38A, F.5.1 (CTR-AES128.Encrypt), first block.
+var ctr = crypto.aes_ctr.cipher(
+  hex('2b7e151628aed2a6abf7158809cf4f3c'),
+  hex('f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff'),
+)
+show(
+  'aes-ctr vector',
+  convert.bytes_to_hex(ctr.apply(hex('6bc1bee22e409f96e93d7e117393172a'))),
+)
+
+# The counter carries on between calls.
+var key = crypto.random_bytes(32)
+var iv = crypto.random_bytes(16)
+var text = 'counter mode keeps its place between calls'.to_bytes()
+var pieces = crypto.aes_ctr.cipher(key, iv)
+var joined = pieces.apply(text[0, 7]) + pieces.apply(text[7, text.length()])
+show('aes-ctr continues', joined == crypto.aes_ctr.cipher(key, iv).apply(text))
+
+# The ChaCha20 keystream for an all-zero key and nonce.
+show(
+  'chacha20 zero keystream',
+  convert.bytes_to_hex(
+    crypto.chacha20.stream(bytes(32), bytes(8), bytes(16), 0),
+  ),
+)
+
+# RFC 8439 section 2.4.2, first block of the ciphertext.
+var sunscreen = crypto.chacha20.stream(
+  hex('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'),
+  hex('000000000000004a00000000'),
+  'Ladies and Gentlemen of the'.to_bytes(),
+  1,
+)
+show('chacha20 rfc 8439', convert.bytes_to_hex(sunscreen[0, 16]))
+
+# RFC 8439 section 2.5.2.
+show(
+  'poly1305 rfc 8439',
+  convert.bytes_to_hex(
+    crypto.poly1305(
+      hex('85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b'),
+      'Cryptographic Forum Research Group',
+    ),
+  ),
+)
+
+# RFC 4231 test case 2.
+show(
+  'hmac-sha256 rfc 4231',
+  convert.bytes_to_hex(
+    crypto.hmac('sha256', 'Jefe', 'what do ya want for nothing?'),
+  ),
+)
+show(
+  'hmac-sha512 rfc 4231',
+  convert.bytes_to_hex(
+    crypto.hmac('sha512', 'Jefe', 'what do ya want for nothing?'),
+  )[0, 32],
+)
+show('secure_equals', [
+  crypto.secure_equals('abc', 'abc'),
+  crypto.secure_equals('abc', 'abd'),
+  crypto.secure_equals('ab', 'abc'),
+])
+
+# RFC 6979 A.2.5 and A.2.6: deterministic signatures of "sample".
+var p256 = hex(
+  'c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721',
+)
+show(
+  'ecdsa p-256 rfc 6979',
+  convert.bytes_to_hex(
+    crypto.ecdsa.sign(p256, 'sample'.to_bytes(), 'raw'),
+  )[0, 32],
+)
+var p384 = hex(
+  '6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5',
+)
+show(
+  'ecdsa p-384 rfc 6979',
+  convert.bytes_to_hex(
+    crypto.ecdsa.sign(p384, 'sample'.to_bytes(), 'raw'),
+  )[0, 32],
+)
+
+for curve in ['P-256', 'P-384', 'P-521'] {
+  var pair = crypto.ecdsa.generate(curve)
+  var message = 'signed'.to_bytes()
+  var der = crypto.ecdsa.sign(pair.private_pem, message)
+  var raw = crypto.ecdsa.sign(pair.private_key, message, 'raw')
+  var parts = crypto.pem.read(pair.private_pem, nil)
+
+  show('ecdsa ${curve}', [
+    crypto.ecdsa.verify(pair.public_pem, message, der),
+    crypto.ecdsa.verify(pair.public_key, message, raw, 'raw'),
+    crypto.ecdsa.verify(pair.public_key, 'other'.to_bytes(), raw, 'raw'),
+    raw.length(),
+    parts.curve == curve,
+    parts.private_key == pair.private_key,
+  ])
+
+  var one = crypto.ecdh.generate(curve)
+  var two = crypto.ecdh.generate(curve)
+
+  show(
+    'ecdh ${curve}',
+    crypto.ecdh.exchange(one.private_key, two.public_key) ==
+        crypto.ecdh.exchange(two.private_key, one.public_key),
+  )
+}
+
+var mixed = false
+
+catch {
+  crypto.ecdh.exchange(
+    crypto.ecdh.generate('P-256').private_key,
+    crypto.ecdh.generate('P-384').public_key,
+  )
+} as error {
+  mixed = error.message.contains('different curves')
+}
+
+show('ecdh refuses mixed curves', mixed)
+
+var ed = crypto.ed25519.generate()
+var signed = crypto.ed25519.sign(
+  ed.private_key + ed.public_key,
+  'raw keys'.to_bytes(),
+)
+show(
+  'ed25519 raw',
+  crypto.ed25519.verify(ed.public_key, 'raw keys'.to_bytes(), signed),
+)
+
+var x1 = crypto.x25519.generate()
+var x2 = crypto.x25519.generate()
+show(
+  'x25519 raw',
+  crypto.x25519.exchange(x1.private_key, x2.public_key) ==
+      crypto.x25519.exchange(x2.private_pem, x1.public_pem),
+)
+
+var small_order = false
+
+catch {
+  crypto.x25519.exchange(x1.private_key, bytes(32))
+} as error {
+  small_order = true
+}
+
+show('x25519 refuses a small-order key', small_order)
+
+var kem = crypto.mlkem768.generate()
+var sent = crypto.mlkem768.encapsulate(kem.public_key)
+show('mlkem768', [
+  kem.private_key.length(),
+  kem.public_key.length(),
+  sent.ciphertext.length(),
+  crypto.mlkem768.decapsulate(kem.private_key, sent.ciphertext) ==
+      sent.shared_key,
+])
+
+show(
+  'bcrypt_pbkdf',
+  convert.bytes_to_hex(
+    crypto.bcrypt_pbkdf('password', 'salt'.to_bytes(), 4, 32),
+  ),
+)
+
+var rsa = crypto.rsa.generate(2048)
+var rsa_parts = crypto.pem.read(rsa.private_pem, nil)
+var rebuilt = crypto.pem.write(rsa_parts, true, nil)
+show('rsa parts', [
+  rsa_parts.type,
+  rsa_parts.private,
+  crypto.rsa.verify(
+    rsa.public_pem,
+    'm'.to_bytes(),
+    crypto.rsa.sign(rebuilt, 'm'.to_bytes(), 'sha1', 'pkcs1'),
+    'sha1',
+    'pkcs1',
+  ),
+])
+
+var locked = crypto.pem.write(
+  crypto.pem.read(ed.private_pem, nil),
+  true,
+  'open sesame',
+)
+show('encrypted pkcs8', [
+  locked.starts_with('-----BEGIN ENCRYPTED PRIVATE KEY-----'),
+  crypto.pem.read(locked, 'open sesame').private_key == ed.private_key,
+])
+
+var wrong = false
+
+catch {
+  crypto.pem.read(locked, 'wrong')
+} as error {
+  wrong = error.message.contains('passphrase')
+}
+
+show('wrong passphrase', wrong)

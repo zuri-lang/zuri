@@ -42,7 +42,7 @@ digest = "0.10"
 md-5 = "0.10"
 md4 = "0.10"
 md2 = "0.10"
-sha1 = "0.10"
+sha1 = { version = "0.10", features = ["oid"] }
 # "oid" carries the object identifiers the PKCS#1 v1.5 signature
 # scheme prefixes a digest with; without it rsa's pkcs1v15 keys cannot
 # be built over these hashes at all.
@@ -64,8 +64,9 @@ aes-gcm = "0.10"
 cbc = "0.1"
 chacha20poly1305 = "0.10"
 rsa = "0.9"
-p256 = { version = "0.13", features = ["ecdsa", "pem"] }
-p384 = { version = "0.13", features = ["ecdsa", "pem"] }
+p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pem"] }
+p384 = { version = "0.13", features = ["ecdsa", "ecdh", "pem"] }
+p521 = { version = "0.13", features = ["ecdsa", "ecdh", "pem"] }
 ecdsa = { version = "0.16", features = ["pem"] }
 signature = "2"
 ed25519-dalek = { version = "2", features = [
@@ -76,6 +77,25 @@ ed25519-dalek = { version = "2", features = [
 ] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
+# The pieces SSH builds its own constructions from: a counter-mode AES
+# that keeps its position between packets, the original ChaCha20 with a
+# 64-bit nonce and a standalone Poly1305 for chacha20-poly1305@openssh.com,
+# and HMAC over the digests already above.
+ctr = "0.9"
+chacha20 = "0.9"
+poly1305 = "0.8"
+hmac = "0.12"
+subtle = "2"
+# Reading and writing private keys in the formats other tools write
+# them in, including passphrase-protected PKCS#8 (PBES2).
+pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }
+pkcs1 = { version = "0.7", features = ["pem", "std"] }
+sec1 = { version = "0.7", features = ["pem", "std"] }
+der = { version = "0.7", features = ["oid", "pem", "std"] }
+# The post-quantum half of mlkem768x25519-sha256 (FIPS 203).
+ml-kem = "0.2"
+# The key derivation OpenSSH uses for passphrase-protected private keys.
+bcrypt-pbkdf = "0.10"
 argon2 = "0.5"
 # Backs libs/bcrypt.zu specifically (a separate top-level module from
 # crypto.zu), registered in this same _crypto native module right
