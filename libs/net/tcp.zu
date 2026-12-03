@@ -63,9 +63,8 @@ def _addr_string(address) {
  * A host name often maps to several addresses, at least an IPv6 and an
  * IPv4 address, which is why this returns a list. `connect()` does its
  * own resolution when it's given a name, so this is mainly useful when
- * you need the actual address first: to connect with a timeout, which
- * requires an IP address, to prefer one address family, or just to find
- * out what a name points to.
+ * you need the actual address first: to prefer one address family, or
+ * just to find out what a name points to.
  *
  * ```zuri
  * import net
@@ -171,19 +170,16 @@ class TcpStream {
    * succeeds is used, so this call can succeed even if some of the
    * addresses were unreachable.
    *
-   * Pass `timeout` to limit how long the connection attempt can take.
-   * When a timeout is given, `address` must be an IP address and port,
-   * not a host name, because no DNS resolution is done, and so there's
-   * no fallback to other addresses.
+   * Pass `timeout` to limit how long each attempt can take. It applies
+   * to each address in turn, so a name with two unreachable addresses
+   * can take twice as long to fail.
    *
    * @note A timeout of `0` is the same as no timeout.
    * @param {string|SocketAddr} address: the host and port to connect to
-   * @param ?int timeout: the number of milliseconds to wait before
-   *    giving up. Leave it out for no time limit.
-   * @throws Error if resolution fails, if every resolved address
-   *    refuses the connection, or, when `timeout` is given, if
-   *    `address` isn't an IP address and port or the timeout passes
-   *    first.
+   * @param ?int timeout: the number of milliseconds to wait for each
+   *    address before giving up on it. Leave it out for no time limit.
+   * @throws Error if resolution fails, or if every resolved address
+   *    refuses the connection or lets the timeout pass.
    */
   connect(address, timeout) {
     _net_tcp.tcp_connect(self._ptr, _addr_string(address), timeout)

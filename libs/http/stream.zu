@@ -1181,47 +1181,26 @@ def connect(host: string, port: int, options: ?dict) {
   var read_timeout = options.get('read_timeout', 30000)
   var write_timeout = options.get('write_timeout', 30000)
 
-  # A connect timeout can only be applied to a concrete address, so
-  # resolve the name here rather than letting connect() do it. A name
-  # commonly maps to several addresses - an IPv6 one first, on most
-  # systems - and only trying the first would strand anyone whose
-  # network carries no IPv6 route.
-  var candidates
+  # connect() tries each address the name resolves to, so a host whose
+  # first address is an unreachable IPv6 one is still reached.
+  var tcp = net.TcpStream()
+
   catch {
-    candidates = net.resolve('${host}:${port}')
-  } as resolve_error
+    tcp.connect('${host}:${port}', connect_timeout)
+  } as error
 
-  if resolve_error {
-    raise ConnectionError('could not resolve ${host}: ${resolve_error.message}')
-  }
-
-  var tcp, last_error
-
-  for candidate in candidates {
-    tcp = net.TcpStream()
-
+  if error {
     catch {
-      tcp.connect(candidate, connect_timeout)
-      last_error = nil
-    } as error
-
-    if error {
-      last_error = error
-      catch {
-        tcp.close()
-      }
-      tcp = nil
-    } else {
-      break
+      tcp.close()
     }
-  }
 
-  if tcp == nil {
-    var detail = last_error ? last_error.message : 'no address available'
-    if last_error and is_timeout_error(last_error.message) {
+    if is_timeout_error(error.message) {
       raise TimeoutError('connecting to ${host}:${port} timed out')
     }
-    raise ConnectionError('could not connect to ${host}:${port}: ${detail}')
+
+    raise ConnectionError(
+      'could not connect to ${host}:${port}: ${error.message}',
+    )
   }
 
   var peer, local

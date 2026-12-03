@@ -481,6 +481,26 @@ fn tcp_resolve(ctx: &mut ZuriContext) -> Result<Value, String> {
   Ok(ctx.heap().alloc_list(values))
 }
 
+/// Tries each address `address` resolves to in turn, each with the full
+/// timeout, the way `TcpStream::connect` does without one. A name often
+/// resolves to an IPv6 address first, and a network with no IPv6 route
+/// would otherwise never reach the IPv4 one.
+fn connect_each(address: &str, timeout: Duration) -> Result<TcpStream, Error> {
+  let mut last = None;
+  for addr in address.to_socket_addrs()? {
+    match TcpStream::connect_timeout(&addr, timeout) {
+      Ok(stream) => return Ok(stream),
+      Err(e) => last = Some(e),
+    }
+  }
+  Err(last.unwrap_or_else(|| {
+    Error::new(
+      ErrorKind::InvalidInput,
+      "the address did not resolve to anything",
+    )
+  }))
+}
+
 fn tcp_connect(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_method_arg_range!(ctx, 1, 2);
   enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TCP_STREAM));
@@ -501,8 +521,7 @@ fn tcp_connect(ctx: &mut ZuriContext) -> Result<Value, String> {
   let stream = if timeout == 0.0 {
     TcpStream::connect(address)
   } else {
-    let addr: SocketAddr = address.parse::<SocketAddr>().map_err(|e| e.to_string())?;
-    TcpStream::connect_timeout(&addr, Duration::from_millis(timeout as u64))
+    connect_each(address, Duration::from_millis(timeout as u64))
   }
   .map_err(socket_error)?;
 

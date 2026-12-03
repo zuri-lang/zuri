@@ -224,7 +224,14 @@ class Proxy {
    */
   connect(host: string, port: number, timeout: ?number) {
     var limit = timeout == nil ? 30000 : timeout
-    var socket = _open(self.host, self.port, limit)
+    var socket = TcpStream()
+
+    socket.connect(
+      self.host.contains(':')
+          ? '[${self.host}]:${self.port}'
+          : '${self.host}:${self.port}',
+      limit,
+    )
 
     socket.set_read_timeout(limit)
     socket.set_write_timeout(limit)
@@ -416,27 +423,6 @@ class Proxy {
   @to_string() {
     return self.to_string()
   }
-}
-
-# Connects to each address a name resolves to in turn, since a timeout
-# needs an address and not a name.
-def _open(host: string, port: number, timeout: number) {
-  var where = host.contains(':') ? '[${host}]:${port}' : '${host}:${port}'
-  var failure = nil
-
-  for address in resolve(where) {
-    var socket = TcpStream()
-
-    catch {
-      socket.connect(address, timeout)
-
-      return socket
-    } as error {
-      failure = error
-    }
-  }
-
-  raise failure or Error('${host} did not resolve to any address')
 }
 
 # Reads up to and including the blank line that ends the response
