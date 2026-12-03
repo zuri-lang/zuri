@@ -13,3 +13,6 @@ owner round trip: true
 group known: true
 unknown user: nil
 missing raises: true
+absolute root: true
+absolute relative: false
+absolute home: true

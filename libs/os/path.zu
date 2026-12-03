@@ -217,6 +217,37 @@ def _windows_root(path: string) {
 }
 
 /**
+ * Whether `path` is absolute, so it names the same place whatever the
+ * current directory is.
+ *
+ * On Windows that takes a drive and a separator (`C:\\work`) or a
+ * UNC share (`\\\\server\\share`). `C:work` and `\\work` are
+ * relative there: the first to the current directory of drive `C:`,
+ * the second to the root of the current drive.
+ *
+ * ```zuri-repl
+ * %> os.is_absolute('/etc/hosts')
+ * true
+ * %> os.is_absolute('notes/today.md')
+ * false
+ * ```
+ *
+ * @param string path
+ * @returns bool
+ */
+def is_absolute(path: string) {
+  if _os.platform != 'windows' {
+    return path.starts_with('/')
+  }
+
+  var anchor = _windows_root(path)
+
+  return anchor != nil and
+      (anchor.root.starts_with('\\\\') or
+          (anchor.root != '' and anchor.rest.starts_with('\\')))
+}
+
+/**
  * Returns the parent directory of the pathname pointed to by
  * `path`. Any trailing `/` characters are not counted as part of
  * the directory name. If `path` is an empty string, or contains

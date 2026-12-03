@@ -66,3 +66,7 @@ catch {
 
 echo 'missing raises: ${missing}'
 os.remove_dir(dir, true)
+
+echo 'absolute root: ${os.is_absolute(os.platform == 'windows' ? 'C:\\work' : '/etc')}'
+echo 'absolute relative: ${os.is_absolute('notes/today.md')}'
+echo 'absolute home: ${os.is_absolute(os.home_dir())}'
