@@ -1,0 +1,44 @@
+import hash
+
+var hasher = hash.Hasher('SHA256')
+
+hasher.update('Hello, ').update(bytes([0x57, 0x6f, 0x72, 0x6c, 0x64]))
+echo hasher.digest() == hash.sha256('Hello, World')
+
+# After a digest the hasher starts again.
+echo hasher.update('abc').digest() == hash.sha256('abc')
+echo hasher.update('abc').digest(true) == hash.sha256('abc', true)
+
+var data = bytes(0)
+var pieces = hash.Hasher('sha512')
+
+iter var i = 0; i < 1000; i++ {
+  var piece = '${i},'.to_bytes()
+
+  data.extend(piece)
+  pieces.update(piece)
+}
+
+echo pieces.digest() == hash.sha512(data)
+
+for name in [
+  'md5',
+  'sha1',
+  'sha224',
+  'sha384',
+  'sha3-256',
+  'blake2b512',
+  'ripemd160',
+  'sm3',
+] {
+  echo '${name} ${hash.Hasher(name).update('zuri').digest() == hash.hash(name, 'zuri')}'
+}
+
+echo hasher
+echo hasher.algorithm()
+
+catch {
+  hash.Hasher('fnv1')
+} as error {
+  echo error.message
+}

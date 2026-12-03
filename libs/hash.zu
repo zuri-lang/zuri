@@ -98,6 +98,93 @@ def hash(algorithm, data, as_bytes) {
   return convert.bytes_to_hex(result)
 }
 
+/**
+ * A digest computed a piece at a time, for data too large to hold in
+ * memory at once, such as a file read in chunks.
+ *
+ * ```zuri,ignore
+ * import hash
+ *
+ * var hasher = hash.Hasher('sha256')
+ * var source = file('backup.tar', 'rb')
+ *
+ * source.open()
+ *
+ * while true {
+ *   var piece = source.gets(65536)
+ *
+ *   if piece == nil or piece.is_empty() {
+ *     break
+ *   }
+ *
+ *   hasher.update(piece)
+ * }
+ *
+ * source.close()
+ * echo hasher.digest()
+ * ```
+ *
+ * It takes the algorithms `hash()` does, except the FNV family, GOST,
+ * MD2, `md5-sha1` and SHAKE.
+ *
+ * @printable
+ */
+class Hasher {
+
+  /**
+   * @param string algorithm
+   * @throws Error if the algorithm is unknown or can't be computed in
+   *    pieces.
+   */
+  @new(algorithm: string) {
+    self._algorithm = algorithm.lower()
+    self._ptr = _hash.hasher_new(algorithm)
+  }
+
+  /**
+   * Adds data to the digest.
+   *
+   * @param {string|bytes} data
+   * @returns Hasher itself.
+   */
+  update(data: string|bytes) {
+    _hash.hasher_update(self._ptr, data)
+
+    return self
+  }
+
+  /**
+   * The digest of everything added so far, as hexadecimal unless
+   * `as_bytes` is true. The hasher is empty again afterwards, ready
+   * for new data.
+   *
+   * @param ?bool as_bytes
+   * @returns {string|bytes}
+   */
+  digest(as_bytes: ?bool) {
+    var result = _hash.hasher_finish(self._ptr)
+
+    return as_bytes ? result : convert.bytes_to_hex(result)
+  }
+
+  /**
+   * The algorithm's name, in lowercase.
+   *
+   * @returns string
+   */
+  algorithm() {
+    return self._algorithm
+  }
+
+  to_string() {
+    return '<Hasher ${self._algorithm}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
 #################################################################################
 # MD DEFINITION BEGINS
 #################################################################################
