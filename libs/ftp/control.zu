@@ -1,0 +1,389 @@
+/**
+ * @module control
+ *
+ * The FTP control connection: commands out, numbered replies in.
+ *
+ * RFC 959 runs the control connection as a Telnet session, which shows
+ * in two places. A byte of 255 is Telnet's command marker, so one that
+ * belongs to a file name is sent twice, and a server may mix Telnet
+ * commands in with its replies. `ControlConnection` handles both, and
+ * reads replies that span several lines.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import mail.encoding as charsets
+import net.lines
+
+import .errors { ConnectionClosed, FtpError, ProtocolError }
+
+# The longest reply line accepted. A server that sends more isn't going
+# to stop.
+var MAX_LINE = lines.MAX_LINE
+
+# The most lines one reply can have, so a server can't hold a client in
+# a reply that never ends.
+var MAX_REPLY_LINES = 100000
+
+var _IAC = 255
+
+/**
+ * One reply from an FTP server: a three-digit code and its text.
+ *
+ * @printable
+ */
+class Reply {
+
+  /**
+   * The reply code.
+   * @type number
+   */
+  var code
+
+  /**
+   * Every line of the reply, without the code on the first and last
+   * lines.
+   * @type list
+   */
+  var lines
+
+  /**
+   * @param number code
+   * @param list lines
+   */
+  @new(code: number, lines: list) {
+    self.code = code
+    self.lines = lines
+  }
+
+  /**
+   * The text of the reply, its lines joined with newlines.
+   *
+   * @returns string
+   */
+  text() {
+    return '\n'.join(self.lines)
+  }
+
+  /**
+   * A 1xx reply: the server has started and another reply will follow.
+   *
+   * @returns bool
+   */
+  is_preliminary() {
+    return self.code >= 100 and self.code < 200
+  }
+
+  /**
+   * A 2xx reply: the command succeeded.
+   *
+   * @returns bool
+   */
+  is_success() {
+    return self.code >= 200 and self.code < 300
+  }
+
+  /**
+   * A 3xx reply: the server needs another command to finish.
+   *
+   * @returns bool
+   */
+  is_intermediate() {
+    return self.code >= 300 and self.code < 400
+  }
+
+  /**
+   * A 4xx reply: the command failed, and may succeed later.
+   *
+   * @returns bool
+   */
+  is_transient() {
+    return self.code >= 400 and self.code < 500
+  }
+
+  /**
+   * A 5xx reply: the command failed, and repeating it won't help.
+   *
+   * @returns bool
+   */
+  is_permanent() {
+    return self.code >= 500 and self.code < 600
+  }
+
+  to_string() {
+    return '${self.code} ${self.lines.length() > 0 ? self.lines[0] : ''}'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * Turns text into bytes in the given encoding.
+ *
+ * @param string text
+ * @param string encoding
+ * @returns bytes
+ * @throws ProtocolError if a character can't be written in `latin-1`.
+ */
+def encode(text: string, encoding: string) {
+  if encoding == 'latin-1' {
+    var out = bytes(0)
+
+    iter var at = 0; at < text.length(); at++ {
+      var point = text[at].ord()
+
+      if point > 255 {
+        raise ProtocolError(
+          '${text[at]} cannot be sent to a server that uses latin-1',
+        )
+      }
+
+      out.append(point)
+    }
+
+    return out
+  }
+
+  return text.to_bytes()
+}
+
+# Removes Telnet commands from a line as it arrived, and turns a
+# doubled 255 back into one.
+def _strip_telnet(raw) {
+  var out = bytes(0)
+  var at = 0
+
+  while at < raw.length() {
+    var byte = raw[at]
+
+    if byte != _IAC {
+      out.append(byte)
+      at++
+      continue
+    }
+
+    if at + 1 >= raw.length() {
+      break
+    }
+
+    var command = raw[at + 1]
+
+    if command == _IAC {
+      out.append(_IAC)
+      at += 2
+    } else if command >= 251 and command <= 254 {
+      # WILL, WON'T, DO and DON'T carry an option byte.
+      at += 3
+    } else {
+      at += 2
+    }
+  }
+
+  return out
+}
+
+/**
+ * The control connection of an FTP session: a `net.LineStream` that
+ * speaks Telnet's escapes and reads FTP's replies.
+ *
+ * @printable
+ */
+class ControlConnection < lines.LineStream {
+
+  /**
+   * @param any transport: A `TcpStream` or `TlsStream`.
+   * @param bool secure: Whether the transport is encrypted.
+   * @param ?string encoding: `utf-8`, the default, or `latin-1`.
+   */
+  @new(transport, secure: bool, encoding: ?string) {
+    parent(transport, secure)
+    self._encoding = encoding or 'utf-8'
+  }
+
+  /**
+   * The encoding used for commands and replies.
+   *
+   * @returns string
+   */
+  encoding() {
+    return self._encoding
+  }
+
+  /**
+   * Changes the encoding, after `OPTS UTF8 ON`, say.
+   *
+   * @param string encoding
+   * @returns ControlConnection itself.
+   */
+  set_encoding(encoding: string) {
+    self._encoding = encoding
+
+    return self
+  }
+
+  /**
+   * @param string message
+   * @returns ConnectionClosed
+   */
+  closed_error(message: string) {
+    return ConnectionClosed(message)
+  }
+
+  /**
+   * @param string message
+   * @returns ProtocolError
+   */
+  protocol_error(message: string) {
+    return ProtocolError(message)
+  }
+
+  /**
+   * Reads one line, without its line break or any Telnet commands.
+   *
+   * @returns string
+   * @throws ConnectionClosed if the connection ends or fails first.
+   * @throws ProtocolError if the line is longer than `MAX_LINE`.
+   */
+  read_line() {
+    var raw = nil
+
+    catch {
+      raw = self.read_line_bytes(MAX_LINE)
+    } as error {
+      if instance_of(error, FtpError) {
+        raise error
+      }
+
+      raise ConnectionClosed('the control connection failed: ${error.message}')
+    }
+
+    if raw.index_of(_IAC) > -1 {
+      raw = _strip_telnet(raw)
+    }
+
+    return charsets.decode_text(raw, self._encoding)
+  }
+
+  /**
+   * Reads one reply, however many lines it has.
+   *
+   * A reply of several lines starts with its code and a hyphen and ends
+   * with a line that starts with the same code and a space. Lines in
+   * between can say anything, including something that looks like
+   * another code, as RFC 959 allows.
+   *
+   * @returns Reply
+   * @throws ProtocolError if the reply is malformed.
+   * @throws ConnectionClosed if the connection ends first.
+   */
+  read_reply() {
+    var first = self.read_line()
+
+    if first.length() < 3 or !_is_code(first[0, 3]) {
+      raise ProtocolError(
+        'the server sent something that is not a reply: ${first}',
+      )
+    }
+
+    var code = first[0, 3].to_number()
+    var text = first.length() > 4 ? first[4, first.length()] : ''
+
+    if first.length() < 4 or first[3] != '-' {
+      return Reply(code, [text])
+    }
+
+    var body = [text]
+    var ending = '${code} '
+
+    while true {
+      var line = self.read_line()
+
+      if line.starts_with(ending) or line == '${code}' {
+        body.append(line.length() > 4 ? line[4, line.length()] : '')
+
+        return Reply(code, body)
+      }
+
+      # Some servers indent continuation lines, and some repeat the
+      # code with a hyphen on each one.
+      body.append(line.starts_with('${code}-') ? line[4, line.length()] : line)
+
+      if body.length() > MAX_REPLY_LINES {
+        raise ProtocolError(
+          'the server sent a reply of more than ${MAX_REPLY_LINES} lines',
+        )
+      }
+    }
+  }
+
+  /**
+   * Sends one command line. A byte of 255 is doubled, as Telnet needs.
+   *
+   * @param string line
+   * @returns ControlConnection itself.
+   * @throws ProtocolError if the line holds a line break, which would
+   *    end the command early and start another.
+   * @throws ConnectionClosed if the connection fails.
+   */
+  send(line: string) {
+    if line.contains('\r') or line.contains('\n') {
+      raise ProtocolError('a command cannot contain a line break')
+    }
+
+    var raw = encode(line, self._encoding)
+
+    if raw.index_of(_IAC) > -1 {
+      var doubled = bytes(0)
+
+      iter var at = 0; at < raw.length(); at++ {
+        doubled.append(raw[at])
+
+        if raw[at] == _IAC {
+          doubled.append(_IAC)
+        }
+      }
+
+      raw = doubled
+    }
+
+    raw.extend(bytes([0x0d, 0x0a]))
+
+    catch {
+      self.write(raw)
+    } as error {
+      raise ConnectionClosed('the control connection failed: ${error.message}')
+    }
+
+    return self
+  }
+
+  /**
+   * Sends a command and reads the reply to it.
+   *
+   * @param string line
+   * @returns Reply
+   */
+  command(line: string) {
+    self.send(line)
+
+    return self.read_reply()
+  }
+
+  to_string() {
+    return '<ControlConnection ${self.is_secure() ? 'tls' : 'plain'}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+def _is_code(text: string) {
+  return text.length() == 3 and
+      text.is_number() and
+      '12345'.index_of(text[0]) > -1
+}

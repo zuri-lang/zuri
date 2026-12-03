@@ -1,0 +1,1288 @@
+/**
+ * @module filesystem
+ *
+ * Where an FTP or SFTP server keeps the files it serves.
+ *
+ * A server works with paths in a tree of its own, rooted at `/`, and a
+ * `FileSystem` decides what is behind them. `LocalFileSystem` maps the
+ * tree onto a directory on disk, and `MemoryFileSystem` keeps it in
+ * memory, which is what a test needs. Any other storage, such as a
+ * database or an object store, needs a subclass that implements the
+ * same methods.
+ *
+ * The servers normalise every path before a filesystem sees it: it's
+ * absolute, it has no `.` or `..` parts and no empty ones, and it
+ * holds no NUL byte. The servers also check `Permissions`, so a
+ * filesystem only has to store and fetch.
+ *
+ * ```zuri
+ * import ftp.filesystem { MemoryFileSystem }
+ *
+ * var files = MemoryFileSystem()
+ *
+ * files.mkdir('/reports', nil)
+ *
+ * var writer = files.open_write('/reports/q3.csv', {})
+ *
+ * writer.write('quarter,total\nq3,41\n')
+ * writer.close()
+ *
+ * echo files.list('/reports').map(@(entry) => '${entry.name} ${entry.size}')
+ * ```
+ *
+ * ```console
+ * [q3.csv 20]
+ * ```
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import io
+import os
+import url
+
+import .entry { Entry }
+import .errors { * }
+
+/**
+ * Splits a normalised path into its names. `/` gives an empty list.
+ *
+ * @param string path
+ * @returns list
+ */
+def parts_of(path: string) {
+  return path.split('/').filter(@(part) => part != '')
+}
+
+/**
+ * Normalises a path the way the servers do: relative to `base`, with
+ * `.` and `..` resolved and never rising above `/`.
+ *
+ * ```zuri
+ * import ftp.filesystem
+ *
+ * echo filesystem.normalize('../etc/./passwd', '/home/ada')
+ * echo filesystem.normalize('/a//b/', '/')
+ * ```
+ *
+ * ```console
+ * /home/etc/passwd
+ * /a/b
+ * ```
+ *
+ * @param string path
+ * @param string base: an absolute, normalised directory.
+ * @returns string
+ * @throws PermissionDenied if the path holds a NUL byte.
+ */
+def normalize(path: string, base: string) {
+  if path.contains('\0') {
+    raise PermissionDenied('a path cannot contain a NUL byte', { path })
+  }
+
+  var joined = path.replace('\\', '/')
+
+  if !joined.starts_with('/') {
+    joined = base + '/' + joined
+  }
+
+  # Empty names go first, so `url` only ever sees `/name/name...`, and a
+  # `..` it meets at the top stays at the top.
+  var resolved = url.remove_dot_segments('/' + '/'.join(parts_of(joined)))
+
+  return resolved.length() > 1 and resolved.ends_with('/')
+      ? resolved[0, resolved.length() - 1]
+      : resolved
+}
+
+/**
+ * What an account may do. Every action is allowed unless switched off.
+ *
+ * | Action | Covers |
+ * | - | - |
+ * | `list` | Listing directories and describing files |
+ * | `read` | Downloading |
+ * | `write` | Creating files and replacing them |
+ * | `append` | Adding to the end of a file, and resuming an upload |
+ * | `delete` | Deleting files |
+ * | `rename` | Renaming and moving |
+ * | `mkdir` | Creating directories |
+ * | `rmdir` | Removing directories |
+ * | `chmod` | Changing permission bits and ownership |
+ * | `set_times` | Changing modification times |
+ * | `link` | Creating symbolic and hard links |
+ *
+ * ```zuri
+ * import ftp.filesystem { Permissions }
+ *
+ * var visitor = Permissions.read_only()
+ *
+ * echo visitor.allows('read')
+ * echo visitor.allows('delete')
+ * ```
+ *
+ * ```console
+ * true
+ * false
+ * ```
+ *
+ * @printable
+ */
+class Permissions {
+
+  /**
+   * @param ?dict choices: `false` for each action to forbid, such as
+   *    `{ delete: false, rmdir: false }`.
+   */
+  @new(choices: ?dict) {
+    var given = choices == nil ? {} : choices
+
+    self._allowed = {}
+
+    for action in Permissions.actions() {
+      self._allowed[action] = given.get(action, true) == true
+    }
+  }
+
+  /**
+   * Every action name.
+   *
+   * @returns list
+   */
+  static actions() {
+    return [
+      'list',
+      'read',
+      'write',
+      'append',
+      'delete',
+      'rename',
+      'mkdir',
+      'rmdir',
+      'chmod',
+      'set_times',
+      'link',
+    ]
+  }
+
+  /**
+   * Permission to list and download, and nothing else.
+   *
+   * @returns Permissions
+   */
+  static read_only() {
+    var choices = {}
+
+    for action in Permissions.actions() {
+      choices[action] = action == 'list' or action == 'read'
+    }
+
+    return Permissions(choices)
+  }
+
+  /**
+   * Permission to upload into place without seeing, changing or
+   * deleting anything, for a drop box.
+   *
+   * @returns Permissions
+   */
+  static upload_only() {
+    var choices = {}
+
+    for action in Permissions.actions() {
+      choices[action] = action == 'write' or action == 'mkdir'
+    }
+
+    return Permissions(choices)
+  }
+
+  /**
+   * Whether an action is allowed.
+   *
+   * @param string action
+   * @returns bool
+   */
+  allows(action: string) {
+    return self._allowed.get(action, false)
+  }
+
+  to_string() {
+    var allowed = Permissions.actions().filter(@(action) => self.allows(action))
+
+    return '<Permissions ${', '.join(allowed)}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * The interface a server stores files through. Every method raises
+ * `NotSupported` here, and a subclass implements the ones its storage
+ * can do.
+ *
+ * Methods report problems with the errors in `ftp.errors`: `NotFound`,
+ * `AlreadyExists`, `PermissionDenied`, `DirectoryNotEmpty` and
+ * `QuotaExceeded`. The servers turn each into the right reply for
+ * their protocol.
+ *
+ * | Method | Purpose |
+ * | - | - |
+ * | `stat(path, follow)` | Describes a path as an `Entry`; with `follow` false, a link itself |
+ * | `list(path)` | The entries in a directory |
+ * | `open_read(path, offset)` | An open file to read from, positioned at `offset`: anything with `gets(length)` and `close()`, as `file()` and `io.BytesIO` have |
+ * | `open_write(path, options)` | An open file to write to, with `puts(data)` and `close()`. `options` has `append`, `offset`, `truncate` and `exclusive`. |
+ * | `sync(path)` | Waits until what was written to a file has reached storage |
+ * | `remove(path)` | Deletes a file or link |
+ * | `rename(from, to, overwrite)` | Renames, replacing `to` only when `overwrite` is set |
+ * | `mkdir(path, mode)` | Creates one directory |
+ * | `rmdir(path)` | Removes an empty directory |
+ * | `set_times(path, accessed, modified, follow)` | Sets the times |
+ * | `chmod(path, mode)` | Sets the permission bits |
+ * | `chown(path, owner, group)` | Sets the owner and group by numeric id |
+ * | `readlink(path)` | Where a link points |
+ * | `symlink(target, link)` | Creates a symbolic link |
+ * | `link(existing, new)` | Creates a hard link |
+ * | `space(path)` | `total`, `free` and `available` bytes, as `os.disk_usage()` gives them |
+ *
+ * @printable
+ */
+class FileSystem {
+
+  _unsupported(what: string, path: ?string) {
+    raise NotSupported('this filesystem cannot ${what}', { path })
+  }
+
+  /**
+   * @param string path
+   * @param bool follow
+   * @returns Entry
+   */
+  stat(path: string, follow: bool) {
+    self._unsupported('describe files', path)
+  }
+
+  /**
+   * @param string path
+   * @returns list of `Entry`
+   */
+  list(path: string) {
+    self._unsupported('list directories', path)
+  }
+
+  /**
+   * @param string path
+   * @param number offset
+   * @returns any
+   */
+  open_read(path: string, offset: number) {
+    self._unsupported('read files', path)
+  }
+
+  /**
+   * @param string path
+   * @param dict options
+   * @returns any
+   */
+  open_write(path: string, options: dict) {
+    self._unsupported('write files', path)
+  }
+
+  /**
+   * Waits until what was written to a file has reached storage. Storage
+   * that has nothing to wait for does nothing.
+   *
+   * @param string path
+   */
+  sync(path: string) {}
+
+  /**
+   * @param string path
+   */
+  remove(path: string) {
+    self._unsupported('delete files', path)
+  }
+
+  /**
+   * @param string from
+   * @param string to
+   * @param bool overwrite
+   */
+  rename(from: string, to: string, overwrite: bool) {
+    self._unsupported('rename files', from)
+  }
+
+  /**
+   * @param string path
+   * @param ?number mode
+   */
+  mkdir(path: string, mode: ?number) {
+    self._unsupported('create directories', path)
+  }
+
+  /**
+   * @param string path
+   */
+  rmdir(path: string) {
+    self._unsupported('remove directories', path)
+  }
+
+  /**
+   * @param string path
+   * @param number accessed
+   * @param number modified
+   * @param bool follow
+   */
+  set_times(path: string, accessed: number, modified: number, follow: bool) {
+    self._unsupported('set times', path)
+  }
+
+  /**
+   * @param string path
+   * @param number mode
+   */
+  chmod(path: string, mode: number) {
+    self._unsupported('change permissions', path)
+  }
+
+  /**
+   * @param string path
+   * @param ?number owner
+   * @param ?number group
+   */
+  chown(path: string, owner: ?number, group: ?number) {
+    self._unsupported('change ownership', path)
+  }
+
+  /**
+   * @param string path
+   * @returns string
+   */
+  readlink(path: string) {
+    self._unsupported('read links', path)
+  }
+
+  /**
+   * @param string target
+   * @param string link
+   */
+  symlink(target: string, link: string) {
+    self._unsupported('create symbolic links', link)
+  }
+
+  /**
+   * @param string existing
+   * @param string new_name
+   */
+  link(existing: string, new_name: string) {
+    self._unsupported('create hard links', new_name)
+  }
+
+  /**
+   * @param string path
+   * @returns dict
+   */
+  space(path: string) {
+    self._unsupported('report free space', path)
+  }
+
+  to_string() {
+    return '<FileSystem>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# Turns an operating system error into the matching ftp error, by the
+# error number Rust appends to the message, or failing that the text.
+def _translate(error, path: string) {
+  if instance_of(error, FtpError) {
+    return error
+  }
+
+  var message = error.message
+  var number = -1
+  var marker = message.index_of('(os error ')
+
+  if marker > -1 {
+    number = message[marker + 10, message.length()].split(')')[0].to_number()
+  }
+
+  var details = { path }
+  var lower = message.lower()
+  var windows = os.platform == 'windows'
+
+  if (!windows and number == 2) or
+      (windows and (number == 2 or number == 3)) or
+      lower.contains('no such file') or
+      lower.contains('cannot find') or
+      lower.contains('not found') {
+    return NotFound('${path} does not exist', details)
+  }
+
+  if (!windows and (number == 13 or number == 1)) or
+      (windows and number == 5) or
+      lower.contains('permission denied') or
+      lower.contains('access is denied') {
+    return PermissionDenied('permission denied on ${path}', details)
+  }
+
+  if (!windows and number == 17) or
+      (windows and (number == 80 or number == 183)) or
+      lower.contains('exists') {
+    return AlreadyExists('${path} already exists', details)
+  }
+
+  if (!windows and (number == 66 or number == 39)) or
+      (windows and number == 145) or
+      lower.contains('not empty') {
+    return DirectoryNotEmpty('${path} is not empty', details)
+  }
+
+  if (!windows and (number == 28 or number == 69 or number == 122)) or
+      (windows and (number == 39 or number == 112)) or
+      lower.contains('no space') or
+      lower.contains('quota') {
+    return QuotaExceeded('no space left for ${path}', details)
+  }
+
+  return RemoteError('${path}: ${message}', details)
+}
+
+# Names Windows treats as devices, whatever extension follows them.
+var _DEVICE_NAMES = ['CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$']
+
+/**
+ * Serves a directory on disk as the whole tree, so `/` is the directory
+ * itself and nothing outside it can be reached.
+ *
+ * Every path is checked one name at a time on its way down. A name the
+ * operating system would read as something other than a plain name is
+ * refused: on Windows that includes drive letters, `\`, the `:` of an
+ * alternate data stream, device names such as `NUL` and names ending in
+ * a dot or a space.
+ *
+ * Symbolic links inside the directory aren't followed unless
+ * `follow_symlinks` is set, and then only to somewhere that is still
+ * inside it. They can always be listed, read with `readlink()` and
+ * deleted.
+ *
+ * The checks happen just before each operation, and a link can be
+ * changed between the check and the use by anyone else who can write to
+ * the directory. Where users of other services can create links inside
+ * it, run the server in a container or chroot as well.
+ *
+ * | Option | Default | What it does |
+ * | - | - | - |
+ * | `follow_symlinks` | `false` | Follow links that stay inside the directory |
+ * | `file_mode` | `0c644` | Permission bits for new files |
+ * | `dir_mode` | `0c755` | Permission bits for new directories |
+ *
+ * @printable
+ */
+class LocalFileSystem < FileSystem {
+
+  /**
+   * @param string root: the directory to serve.
+   * @param ?dict options
+   * @throws NotFound if `root` isn't a directory.
+   */
+  @new(root: string, options: ?dict) {
+    var given = options == nil ? {} : options
+
+    if !os.dir_exists(root) {
+      raise NotFound('${root} is not a directory', { path: root })
+    }
+
+    self._root = os.real_path(root)
+    self._follow = given.get('follow_symlinks', false)
+    self._file_mode = given.get('file_mode', 0c644)
+    self._dir_mode = given.get('dir_mode', 0c755)
+  }
+
+  /**
+   * The directory on disk this serves.
+   *
+   * @returns string
+   */
+  root() {
+    return self._root
+  }
+
+  # Checks one name for meanings beyond being a name.
+  _check_name(name: string, path: string) {
+    if name.contains('/') or name.contains('\0') {
+      raise PermissionDenied('${path} has a forbidden name', { path })
+    }
+
+    if os.platform == 'windows' {
+      var base = name.split('.')[0].upper().trim()
+
+      if name.contains('\\') or
+          name.contains(':') or
+          name.ends_with('.') or
+          name.ends_with(' ') or
+          _DEVICE_NAMES.contains(base) or
+          ((base.starts_with('COM') or base.starts_with('LPT')) and
+              base.length() == 4 and
+              '123456789'.index_of(base[3]) > -1) {
+        raise PermissionDenied('${path} has a name Windows reserves', { path })
+      }
+    }
+  }
+
+  # The path on disk for a tree path. Every name on the way is checked,
+  # and so is every link: refused, or with `follow_symlinks`, followed
+  # only if it lands inside the root. `last` decides whether the final
+  # name, when it's a link, is followed too.
+  _native(path: string, last: bool) {
+    var names = parts_of(path)
+    var native = self._root
+
+    iter var index = 0; index < names.length(); index++ {
+      self._check_name(names[index], path)
+
+      native = os.join_paths(native, names[index])
+
+      var final = index == names.length() - 1
+
+      if os.is_symlink(native) and (!final or last) {
+        if !self._follow {
+          raise PermissionDenied('${path} goes through a symbolic link', {
+            path,
+          })
+        }
+
+        var resolved = nil
+
+        catch {
+          resolved = os.real_path(native)
+        } as error {
+          raise NotFound('${path} is a link to something that does not exist', {
+            path,
+          })
+        }
+
+        if !os.path_contains(self._root, resolved) {
+          raise PermissionDenied('${path} links outside the served directory', {
+            path,
+          })
+        }
+
+        native = resolved
+      }
+    }
+
+    return native
+  }
+
+  # The tree path for a path on disk, which has to be inside the root.
+  _virtual(native: string) {
+    if native == self._root {
+      return '/'
+    }
+
+    var relative = os.relative_path(self._root, native)
+
+    return '/' + relative.replace('\\', '/')
+  }
+
+  _entry(name: string, native: string, info: dict) {
+    var type = info.type == 'dir'
+        ? 'dir'
+        : info.type == 'file'
+        ? 'file'
+        : info.type == 'link'
+        ? 'link'
+        : 'other'
+    var entry = Entry(name, type)
+
+    entry.size = info.size
+    entry.modified = info.mtime
+    entry.accessed = info.atime
+    entry.created = info.birthtime
+    entry.permissions = info.mode & 0c7777
+
+    if os.platform != 'windows' {
+      entry.owner = os.user_name(info.uid) or '${info.uid}'
+      entry.group = os.group_name(info.gid) or '${info.gid}'
+    }
+
+    entry.facts = {
+      uid: info.uid,
+      gid: info.gid,
+      nlink: info.nlink,
+      unique: '${info.dev}.${info.ino}',
+    }
+
+    if type == 'link' {
+      catch {
+        entry.target = os.readlink(native)
+      } as error {
+        # A link that can't be read still lists.
+      }
+    }
+
+    return entry
+  }
+
+  stat(path: string, follow: bool) {
+    var native = self._native(path, follow)
+
+    catch {
+      var info = os.stat(native, follow)
+      var name = path == '/' ? '/' : parts_of(path).last()
+      var entry = self._entry(name, native, info)
+
+      entry.path = path
+
+      return entry
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  list(path: string) {
+    var native = self._native(path, true)
+    var entries = []
+
+    catch {
+      if !os.is_dir(native) {
+        raise NotFound('${path} is not a directory', { path })
+      }
+
+      for name in os.read_dir(native, false) {
+        if name == '.' or name == '..' {
+          continue
+        }
+
+        var child = os.join_paths(native, name)
+
+        catch {
+          var entry = self._entry(name, child, os.stat(child, false))
+
+          entry.path = path == '/' ? '/' + name : path + '/' + name
+          entries.append(entry)
+        } as error {
+          # A file removed while the directory was read is left out.
+        }
+      }
+    } as error {
+      raise _translate(error, path)
+    }
+
+    return entries
+  }
+
+  open_read(path: string, offset: number) {
+    var native = self._native(path, true)
+
+    catch {
+      if os.is_dir(native) {
+        raise PermissionDenied('${path} is a directory', { path })
+      }
+
+      var handle = file(native, 'rb')
+
+      handle.open()
+
+      if offset > 0 {
+        handle.seek(offset, io.SEEK_SET)
+      }
+
+      return handle
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  open_write(path: string, options: dict) {
+    var native = self._native(path, true)
+
+    catch {
+      if os.is_dir(native) {
+        raise PermissionDenied('${path} is a directory', { path })
+      }
+
+      var existed = file(native).exists()
+      var offset = options.get('offset', 0)
+      var handle = nil
+
+      if options.get('exclusive', false) {
+        handle = file(native, 'xb')
+      } else if options.get('append', false) {
+        handle = file(native, 'ab')
+      } else if offset > 0 or options.get('truncate', true) == false {
+        handle = file(native, existed ? 'r+b' : 'w+b')
+      } else {
+        handle = file(native, 'wb')
+      }
+
+      handle.open()
+
+      if offset > 0 and !options.get('append', false) {
+        handle.seek(offset, io.SEEK_SET)
+      }
+
+      if !existed and os.platform != 'windows' {
+        os.chmod(native, self._file_mode)
+      }
+
+      return handle
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  sync(path: string) {
+    catch {
+      os.sync_file(self._native(path, true))
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  remove(path: string) {
+    var native = self._native(path, false)
+
+    catch {
+      if os.is_dir(native) and !os.is_symlink(native) {
+        raise PermissionDenied('${path} is a directory; remove it as one', {
+          path,
+        })
+      }
+
+      file(native).delete()
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  rename(from: string, to: string, overwrite: bool) {
+    if to == from or to.starts_with(from + '/') {
+      raise PermissionDenied('${from} cannot be moved inside itself', {
+        path: to,
+      })
+    }
+
+    var source = self._native(from, false)
+    var target = self._native(to, false)
+
+    catch {
+      if !file(source).exists() and
+          !os.is_symlink(source) and
+          !os.dir_exists(source) {
+        raise NotFound('${from} does not exist', { path: from })
+      }
+
+      var taken = file(target).exists() or
+          os.dir_exists(target) or
+          os.is_symlink(target)
+
+      if taken and !overwrite {
+        raise AlreadyExists('${to} already exists', { path: to })
+      }
+
+      if taken and os.platform == 'windows' and !os.dir_exists(target) {
+        file(target).delete()
+      }
+
+      os.rename(source, target)
+    } as error {
+      raise _translate(error, from)
+    }
+  }
+
+  mkdir(path: string, mode: ?number) {
+    var native = self._native(path, true)
+
+    catch {
+      if file(native).exists() or os.dir_exists(native) {
+        raise AlreadyExists('${path} already exists', { path })
+      }
+
+      os.create_dir(native, mode == nil ? self._dir_mode : mode, false)
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  rmdir(path: string) {
+    if path == '/' {
+      raise PermissionDenied('the root directory cannot be removed', { path })
+    }
+
+    var native = self._native(path, false)
+
+    catch {
+      if !os.dir_exists(native) or os.is_symlink(native) {
+        raise NotFound('${path} is not a directory', { path })
+      }
+
+      var names = os
+          .read_dir(native, false)
+          .filter(@(name) => name != '.' and name != '..')
+
+      if !names.is_empty() {
+        raise DirectoryNotEmpty('${path} is not empty', { path })
+      }
+
+      os.remove_dir(native, false)
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  set_times(path: string, accessed: number, modified: number, follow: bool) {
+    var native = self._native(path, follow)
+
+    catch {
+      os.set_times(native, accessed, modified, follow)
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  chmod(path: string, mode: number) {
+    var native = self._native(path, true)
+
+    catch {
+      os.chmod(native, mode & 0c7777)
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  chown(path: string, owner: ?number, group: ?number) {
+    var native = self._native(path, true)
+
+    catch {
+      var info = os.stat(native, true)
+
+      os.chown(
+        native,
+        owner == nil ? info.uid : owner,
+        group == nil ? info.gid : group,
+      )
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  readlink(path: string) {
+    var native = self._native(path, false)
+
+    catch {
+      var target = os.readlink(native)
+
+      if target.starts_with('/') or
+          (os.platform == 'windows' and target.contains(':')) {
+        if !os.path_contains(self._root, target) {
+          raise PermissionDenied('${path} links outside the served directory', {
+            path,
+          })
+        }
+
+        return self._virtual(target)
+      }
+
+      return target.replace('\\', '/')
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  symlink(target: string, link: string) {
+    var native_link = self._native(link, false)
+    var folder = '/' +
+        '/'.join(parts_of(link).take(parts_of(link).length() - 1))
+    var resolved = normalize(target, folder)
+    var native_target = nil
+
+    # The link may not lead outside the tree, whichever way it is
+    # written.
+    if target.starts_with('/') {
+      native_target = self._native(resolved, false)
+    } else {
+      self._native(resolved, false)
+      native_target = target.replace('/', os.path_separator)
+    }
+
+    catch {
+      file(native_target).symlink(native_link)
+    } as error {
+      raise _translate(error, link)
+    }
+  }
+
+  link(existing: string, new_name: string) {
+    var source = self._native(existing, true)
+    var target = self._native(new_name, false)
+
+    catch {
+      os.link(source, target)
+    } as error {
+      raise _translate(error, new_name)
+    }
+  }
+
+  space(path: string) {
+    var native = self._native(path, true)
+
+    catch {
+      return os.disk_usage(native)
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  to_string() {
+    return '<LocalFileSystem ${self._root}>'
+  }
+}
+
+# One node of a MemoryFileSystem.
+class _Node {
+  @new(type: string, mode: number) {
+    self.type = type
+    self.data = bytes(0)
+    self.children = {}
+    self.target = nil
+    self.mode = mode
+    self.modified = time()
+    self.accessed = self.modified
+    self.created = self.modified
+    self.links = 1
+  }
+}
+
+# A file of a MemoryFileSystem open for writing. It writes to a copy,
+# as every writable `BytesIO` does, and puts the copy in place when it
+# is closed.
+class _MemoryFile < io.BytesIO {
+  @new(node, mode: string) {
+    parent(node.data, mode)
+    self._node = node
+  }
+
+  close() {
+    parent.close()
+    self._node.data = self.source
+    self._node.modified = time()
+  }
+}
+
+/**
+ * A filesystem held in memory, empty at first. It forgets everything
+ * when the program ends, which is what a test or a short-lived server
+ * needs.
+ *
+ * @printable
+ */
+class MemoryFileSystem < FileSystem {
+
+  /**
+   * @param ?number capacity: the most bytes it may hold, for testing
+   *    what happens when space runs out. No limit when not given.
+   */
+  @new(capacity: ?number) {
+    self._root = _Node('dir', 0c755)
+    self._capacity = capacity
+  }
+
+  _used(node) {
+    if node.type == 'file' {
+      return node.data.length()
+    }
+
+    var total = 0
+
+    for name in node.children.keys() {
+      total += self._used(node.children[name])
+    }
+
+    return total
+  }
+
+  _find(path: string, follow: bool) {
+    var node = self._root
+    var names = parts_of(path)
+
+    iter var index = 0; index < names.length(); index++ {
+      if node.type != 'dir' or !node.children.contains(names[index]) {
+        raise NotFound('${path} does not exist', { path })
+      }
+
+      node = node.children[names[index]]
+
+      if node.type == 'link' and (index < names.length() - 1 or follow) {
+        var folder = '/' + '/'.join(names.take(index))
+
+        node = self._find(normalize(node.target, folder), true)
+      }
+    }
+
+    return node
+  }
+
+  _parent(path: string) {
+    var names = parts_of(path)
+
+    if names.is_empty() {
+      raise PermissionDenied('the root directory has no parent', { path })
+    }
+
+    var folder = self._find(
+      '/' + '/'.join(names.take(names.length() - 1)),
+      true,
+    )
+
+    if folder.type != 'dir' {
+      raise NotFound('the directory for ${path} does not exist', { path })
+    }
+
+    return [folder, names.last()]
+  }
+
+  _entry(name: string, path: string, node) {
+    var entry = Entry(name, node.type)
+
+    entry.path = path
+    entry.size = node.type == 'file' ? node.data.length() : 0
+    entry.modified = node.modified
+    entry.accessed = node.accessed
+    entry.created = node.created
+    entry.permissions = node.mode
+    entry.target = node.target
+    entry.owner = 'ftp'
+    entry.group = 'ftp'
+    entry.facts = { nlink: node.links }
+
+    return entry
+  }
+
+  stat(path: string, follow: bool) {
+    var node = self._find(path, follow)
+
+    return self._entry(path == '/' ? '/' : parts_of(path).last(), path, node)
+  }
+
+  list(path: string) {
+    var node = self._find(path, true)
+
+    if node.type != 'dir' {
+      raise NotFound('${path} is not a directory', { path })
+    }
+
+    var entries = []
+
+    for name in node.children.keys().sort() {
+      entries.append(
+        self._entry(
+          name,
+          path == '/' ? '/' + name : path + '/' + name,
+          node.children[name],
+        ),
+      )
+    }
+
+    return entries
+  }
+
+  open_read(path: string, offset: number) {
+    var node = self._find(path, true)
+
+    if node.type != 'file' {
+      raise PermissionDenied('${path} is not a file', { path })
+    }
+
+    node.accessed = time()
+
+    var reader = io.BytesIO(node.data, 'r')
+
+    reader.seek(offset, io.SEEK_SET)
+
+    return reader
+  }
+
+  open_write(path: string, options: dict) {
+    var place = self._parent(path)
+    var folder = place[0]
+    var name = place[1]
+    var node = folder.children.get(name, nil)
+
+    if node != nil and node.type == 'link' {
+      node = self._find(path, true)
+    }
+
+    if node != nil and options.get('exclusive', false) {
+      raise AlreadyExists('${path} already exists', { path })
+    }
+
+    if node != nil and node.type == 'dir' {
+      raise PermissionDenied('${path} is a directory', { path })
+    }
+
+    if self._capacity != nil and self._used(self._root) >= self._capacity {
+      raise QuotaExceeded('the filesystem is full', { path })
+    }
+
+    if node == nil {
+      node = _Node('file', 0c644)
+      folder.children[name] = node
+    }
+
+    if options.get('append', false) {
+      return _MemoryFile(node, 'ab')
+    }
+
+    if options.get('offset', 0) == 0 and options.get('truncate', true) {
+      node.data = bytes(0)
+    }
+
+    var writer = _MemoryFile(node, 'r+b')
+
+    if options.get('offset', 0) > 0 {
+      writer.seek(options.offset, io.SEEK_SET)
+    }
+
+    return writer
+  }
+
+  remove(path: string) {
+    var place = self._parent(path)
+
+    if !place[0].children.contains(place[1]) {
+      raise NotFound('${path} does not exist', { path })
+    }
+
+    if place[0].children[place[1]].type == 'dir' {
+      raise PermissionDenied('${path} is a directory; remove it as one', {
+        path,
+      })
+    }
+
+    place[0].children.remove(place[1])
+  }
+
+  rename(from: string, to: string, overwrite: bool) {
+    var source = self._parent(from)
+
+    if !source[0].children.contains(source[1]) {
+      raise NotFound('${from} does not exist', { path: from })
+    }
+
+    if to == from or to.starts_with(from + '/') {
+      raise PermissionDenied('${from} cannot be moved inside itself', {
+        path: to,
+      })
+    }
+
+    var target = self._parent(to)
+
+    if target[0].children.contains(target[1]) and !overwrite {
+      raise AlreadyExists('${to} already exists', { path: to })
+    }
+
+    target[0].children[target[1]] = source[0].children[source[1]]
+    source[0].children.remove(source[1])
+  }
+
+  mkdir(path: string, mode: ?number) {
+    var place = self._parent(path)
+
+    if place[0].children.contains(place[1]) {
+      raise AlreadyExists('${path} already exists', { path })
+    }
+
+    place[0].children[place[1]] = _Node('dir', mode == nil ? 0c755 : mode)
+  }
+
+  rmdir(path: string) {
+    var place = self._parent(path)
+    var node = place[0].children.get(place[1], nil)
+
+    if node == nil or node.type != 'dir' {
+      raise NotFound('${path} is not a directory', { path })
+    }
+
+    if !node.children.is_empty() {
+      raise DirectoryNotEmpty('${path} is not empty', { path })
+    }
+
+    place[0].children.remove(place[1])
+  }
+
+  set_times(path: string, accessed: number, modified: number, follow: bool) {
+    var node = self._find(path, follow)
+
+    node.accessed = accessed
+    node.modified = modified
+  }
+
+  chmod(path: string, mode: number) {
+    self._find(path, true).mode = mode & 0c7777
+  }
+
+  chown(path: string, owner: ?number, group: ?number) {
+    self._find(path, true)
+  }
+
+  readlink(path: string) {
+    var node = self._find(path, false)
+
+    if node.type != 'link' {
+      raise RemoteError('${path} is not a link', { path })
+    }
+
+    return node.target
+  }
+
+  symlink(target: string, link: string) {
+    var place = self._parent(link)
+
+    if place[0].children.contains(place[1]) {
+      raise AlreadyExists('${link} already exists', { path: link })
+    }
+
+    var node = _Node('link', 0c777)
+
+    node.target = target
+    place[0].children[place[1]] = node
+  }
+
+  link(existing: string, new_name: string) {
+    var node = self._find(existing, true)
+    var place = self._parent(new_name)
+
+    if place[0].children.contains(place[1]) {
+      raise AlreadyExists('${new_name} already exists', { path: new_name })
+    }
+
+    if node.type != 'file' {
+      raise PermissionDenied('only files can have hard links', {
+        path: existing,
+      })
+    }
+
+    node.links++
+    place[0].children[place[1]] = node
+  }
+
+  space(path: string) {
+    var used = self._used(self._root)
+    var total = self._capacity == nil ? 1099511627776 : self._capacity
+    var left = total - used < 0 ? 0 : total - used
+
+    return { total, free: left, available: left }
+  }
+
+  to_string() {
+    return '<MemoryFileSystem>'
+  }
+}

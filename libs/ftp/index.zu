@@ -1,0 +1,180 @@
+/**
+ * @module ftp
+ *
+ * File transfer over FTP and FTPS, as a client and as a server.
+ *
+ * The client speaks FTP as RFC 959 defines it, with the extensions
+ * servers use today: TLS (RFC 4217), machine-readable listings and
+ * modification times (RFC 3659), IPv6 (RFC 2428), UTF-8 file names
+ * (RFC 2640), virtual hosts (RFC 7151), compression and checksums. It
+ * reads the listings of Unix, Windows, VMS and mainframe servers that
+ * predate all of that. The server is the other side of the same
+ * protocol, serving files from a `FileSystem`.
+ *
+ * ```zuri,ignore
+ * import ftp
+ *
+ * ftp.download('ftp://ada@files.example.com/reports/q3.csv', 'q3.csv', { password: secret })
+ * ```
+ *
+ * ### Contents
+ *
+ * | | |
+ * | - | - |
+ * | `connect()` | opens a connection to the server a URL names |
+ * | `download()` | fetches one file, opening and closing the connection |
+ * | `upload()` | sends one file, opening and closing the connection |
+ * | `FtpClient` | a connection to an FTP server |
+ * | `RemoteFile` | a file on the server, read or written in pieces |
+ * | `Entry` | one file or directory, as a listing describes it |
+ * | `FtpServer` | the receiving side of FTP and FTPS |
+ * | `FileSystem` | where a server keeps its files |
+ * | `LocalFileSystem` | a directory on disk, served as the whole tree |
+ * | `MemoryFileSystem` | files held in memory |
+ * | `Permissions` | what an account may do |
+ * | `FtpError` | the base class of every error raised here |
+ *
+ * ### Working with a server
+ *
+ * ```zuri,ignore
+ * import ftp
+ *
+ * var client = ftp.connect('ftp://ada@files.example.com', { password: secret })
+ *
+ * for entry in client.list('/reports', nil) {
+ *   if entry.is_file() and entry.name.ends_with('.csv') {
+ *     client.download(entry.path, entry.name, { resume: true, verify: true })
+ *   }
+ * }
+ *
+ * client.quit()
+ * ```
+ *
+ * ### Security
+ *
+ * An `ftp://` connection switches to TLS with `AUTH TLS` before it
+ * logs in, and refuses to go on when the server can't, unless `tls` is
+ * set to `prefer` or `disable`. Even then, a password is only sent in
+ * the clear when `plaintext_password` is set; anonymous logins are the
+ * exception. `ftps://` is TLS from the first byte. The server, once it
+ * has a certificate, refuses logins and transfers that are not
+ * encrypted, and requires each data connection to resume the TLS
+ * session of its control connection, so nobody else can connect to a
+ * passive port and take a transfer over.
+ *
+ * ### Running a server
+ *
+ * `FtpServer` serves one connection at a time with `listen()`, and
+ * `ftp.pool` serves many at once on a pool of isolates. Who may log in
+ * and what each account sees is decided by `add_user()`, or by an
+ * `on_auth` handler for anything else.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import url
+
+import @.errors { * }
+import @.entry { * }
+import @.control { Reply }
+import @.client { FtpClient, RemoteFile }
+import @.client
+import @.filesystem {
+  FileSystem,
+  LocalFileSystem,
+  MemoryFileSystem,
+  Permissions,
+}
+import @.server { FtpServer, FtpSession }
+import @.transfer { TransferRecord }
+import @.listing
+import @.pool
+
+/**
+ * Opens a connection to the server a URL names, and logs in.
+ *
+ * `ftp://` and `ftps://` URLs open an `FtpClient`. The options are
+ * those of `FtpClient.connect()`.
+ *
+ * @param string address
+ * @param ?dict options
+ * @returns FtpClient
+ * @throws ValueError if the scheme is not one this module speaks.
+ * @throws AuthenticationError if the login is refused.
+ * @throws ConnectionClosed if the server can't be reached.
+ */
+def connect(address: string, options: ?dict) {
+  return FtpClient.connect(address, options)
+}
+
+# The file a URL names, or an error saying the URL names none.
+def _file_of(address: string) {
+  var path = client.url_path(url.parse(address).path)
+
+  if path == nil {
+    raise ValueError('${address} does not name a file')
+  }
+
+  return path
+}
+
+/**
+ * Downloads the file a URL names, then closes the connection.
+ *
+ * The options are those of `connect()` and of `FtpClient.download()`
+ * together, so `{ password: secret, resume: true }` works.
+ *
+ * ```zuri,ignore
+ * ftp.download('ftps://files.example.com/%2Fpub/release.tar.gz', 'release.tar.gz', {
+ *   username: 'ada',
+ *   password: secret,
+ *   verify: true,
+ * })
+ * ```
+ *
+ * A path in a URL is relative to the directory the login starts in, as
+ * RFC 1738 has it. Start it with `%2F` to make it absolute.
+ *
+ * @param string address
+ * @param string local: where to write the file.
+ * @param ?dict options
+ * @returns Entry the remote file, as it was when the download began.
+ */
+def download(address: string, local: string, options: ?dict) {
+  var path = _file_of(address)
+  var session = connect(address, options)
+
+  catch {
+    var remote = session.download(path, local, options)
+
+    session.quit()
+
+    return remote
+  } as error {
+    session.close()
+    raise error
+  }
+}
+
+/**
+ * Uploads a file to the place a URL names, then closes the connection.
+ *
+ * The options are those of `connect()` and of `FtpClient.upload()`
+ * together.
+ *
+ * @param string local
+ * @param string address
+ * @param ?dict options
+ */
+def upload(local: string, address: string, options: ?dict) {
+  var path = _file_of(address)
+  var session = connect(address, options)
+
+  catch {
+    session.upload(local, path, options)
+    session.quit()
+  } as error {
+    session.close()
+    raise error
+  }
+}

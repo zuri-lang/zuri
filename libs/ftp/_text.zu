@@ -1,0 +1,85 @@
+/**
+ * Line ending conversion for FTP's ASCII transfers, shared by the
+ * client and the server.
+ */
+
+#! part of the ftp module
+
+import os
+
+# Converts line endings for a transfer in ASCII mode. FTP sends text
+# with CRLF line endings; locally it's LF everywhere but Windows. A CR at
+# the end of one piece may belong to an LF at the start of the next, so
+# it's held back until the next piece arrives.
+class LineEndings {
+  @new(sending: bool) {
+    self._sending = sending
+    self._held = false
+    self._native = os.platform == 'windows'
+  }
+
+  convert(data) {
+    if self._native {
+      return data
+    }
+
+    var out = bytes(0)
+    var at = 0
+
+    if self._sending {
+      var previous = self._held ? 0x0d : -1
+
+      while at < data.length() {
+        var byte = data[at]
+
+        if byte == 0x0a and previous != 0x0d {
+          out.append(0x0d)
+        }
+
+        out.append(byte)
+        previous = byte
+        at++
+      }
+
+      self._held = data.length() > 0 and data[data.length() - 1] == 0x0d
+
+      return out
+    }
+
+    if self._held {
+      if data.length() == 0 or data[0] != 0x0a {
+        out.append(0x0d)
+      }
+
+      self._held = false
+    }
+
+    while at < data.length() {
+      var byte = data[at]
+
+      if byte == 0x0d {
+        if at + 1 == data.length() {
+          self._held = true
+        } else if data[at + 1] != 0x0a {
+          out.append(byte)
+        }
+      } else {
+        out.append(byte)
+      }
+
+      at++
+    }
+
+    return out
+  }
+
+  finish() {
+    if !self._sending and self._held {
+      self._held = false
+
+      return bytes([0x0d])
+    }
+
+    return bytes(0)
+  }
+}

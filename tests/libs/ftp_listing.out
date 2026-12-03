@@ -1,0 +1,42 @@
+-- MLSD
+file report q3.csv 1234 2024-03-04 12:34:56
+644
+adfrw
+0.25
+nil
+link hosts 10 -
+dir leap nil 2000-01-01 00:00:00
+file short time nil -
+-- Unix
+file this-year.txt 4096 2024-03-04 12:34:00
+file last-year.txt 4096 2023-12-24 08:00:00
+dir leap 64 2020-02-29 00:00:00
+link link 11 2024-01-01 00:00:00
+file no group 12345 2023-06-01 00:00:00
+file   leading spaces 7 2024-01-15 09:30:00
+nil
+target file ada staff 777
+-- Windows
+file figures.csv 1234 2024-03-04 12:34:00
+dir old stuff nil 1999-12-31 23:59:00
+file commas.txt 2048 2024-03-04 00:05:00
+-- EPLF
+file djb.html 280 1996-03-01 22:15:03
+dir 514 nil 1996-02-13 23:58:27
+-- VMS
+file README.TXT 1024 2024-03-04 12:34:56
+dir SUBDIR 512 2023-01-15 08:00:00
+-- OS/400
+dir DATA.FILE 77824 2024-03-04 12:34:56
+-- MVS
+file PROD.REPORT nil 2024-03-04 00:00:00
+-- a whole listing
+dir docs 64 2024-03-04 00:00:00 raw=true
+file a.txt 12 2024-03-04 00:00:00 raw=true
+other something no parser knows nil - raw=true
+-- written back
+-rw-r--r--    1 ada      staff             4096 Mar  4 12:34 this-year.txt
+file this-year.txt 4096 2024-03-04 12:34:00
+drwxr-xr-x    1 ada      staff               64 Feb 29  2020 leap
+type=file;size=1234;modify=20240304123456.250;perm=adfrw; report q3.csv
+file report q3.csv 1234 2024-03-04 12:34:56

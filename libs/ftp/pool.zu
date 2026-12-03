@@ -1,0 +1,94 @@
+/**
+ * @module pool
+ *
+ * Runs an FTP server that serves more than one client at a time.
+ *
+ * `FtpServer.listen()` serves one connection until it ends before
+ * taking the next, which leaves every other client waiting. `serve()`
+ * puts a pool of isolates behind one listening socket, as `net.cluster`
+ * does for any connection-oriented server, and turns away a client
+ * that arrives when every worker is busy with the `421` reply FTP has
+ * for that.
+ *
+ * ```zuri,ignore
+ * import ftp.pool
+ * import .site
+ *
+ * pool.serve(site.build, { host: '0.0.0.0', port: 21, workers: 32, max_per_address: 4 })
+ * ```
+ *
+ * `build` runs inside each worker and returns that worker's server. It
+ * has to be a function in a module of its own, not a closure, because
+ * an isolate finds a module's function by name on its own side and
+ * can't be given one that captures anything from here.
+ *
+ * ```zuri,ignore
+ * # site.zu
+ * import ftp { FtpServer, LocalFileSystem }
+ *
+ * def build() {
+ *   var server = FtpServer({ passive_ports: [50000, 50999] })
+ *
+ *   server.use_tls(file('/etc/ftp/cert.pem').read(), file('/etc/ftp/key.pem').read())
+ *   server.add_user('ada', 'correct horse', { filesystem: LocalFileSystem('/srv/ftp/ada', nil) })
+ *
+ *   return server
+ * }
+ * ```
+ *
+ * Every worker binds its passive ports from the same range, and one
+ * that finds a port taken moves on to the next, so the range needs a
+ * port for each transfer that can be under way at once, not one per
+ * worker. An FTP client keeps its connection while it is idle, so the
+ * number of workers limits how many clients are connected at once, not
+ * how quickly they are served.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import net.cluster
+
+import .server { FtpServer }
+
+def _options(options: ?dict) {
+  var given = options == nil ? {} : options.clone()
+
+  if !given.contains('port') {
+    given.port = 21
+  }
+
+  if !given.contains('refuse') {
+    given.refuse = FtpServer.refuse
+  }
+
+  return given
+}
+
+/**
+ * Starts a pool without running the accept loop, so the address is
+ * known before the first connection.
+ *
+ * It takes the options of `net.cluster.start()`. `port` is `21` unless
+ * given, and `refuse` sends FTP's `421` unless replaced.
+ *
+ * @param function(0) build: A module's function returning an
+ *    `FtpServer`.
+ * @param ?dict options
+ * @returns Cluster
+ */
+def start(build, options: ?dict) {
+  return cluster.start(build, _options(options))
+}
+
+/**
+ * Starts a pool and runs it until something closes it.
+ *
+ * @param function(0) build
+ * @param ?dict options: As `start()`.
+ * @returns Cluster
+ */
+def serve(build, options: ?dict) {
+  return cluster.serve(build, _options(options))
+}

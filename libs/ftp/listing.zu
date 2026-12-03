@@ -1,0 +1,892 @@
+/**
+ * @module listing
+ *
+ * Reads and writes the directory listings FTP servers send.
+ *
+ * A server that supports `MLSD` (RFC 3659) sends one machine-readable
+ * line per file, and `parse_facts()` reads it. An older server only has
+ * `LIST`, whose output was never standardised: it's whatever the
+ * server's operating system prints. `parse_line()` recognises the
+ * formats in use: Unix `ls -l` in its many variants, Windows and IIS,
+ * EPLF, VMS, OS/400 and z/OS (MVS). A line in none of them is kept as
+ * an `Entry` of type `other` with `raw` set, and a program can add a
+ * parser of its own with `add_parser()`.
+ *
+ * ```zuri
+ * import ftp.listing
+ *
+ * var lines = [
+ *   'drwxr-xr-x    2 ada  staff      64 Mar  4  2024 reports',
+ *   '03-04-24  12:34PM                 1234 figures.csv',
+ *   'type=file;size=42;modify=20240304123456; notes.txt',
+ * ]
+ *
+ * for line in lines {
+ *   var entry = line.contains(';') ? listing.parse_facts(line) : listing.parse_line(line, nil)
+ *
+ *   echo '${entry.type} ${entry.name} ${entry.size}'
+ * }
+ * ```
+ *
+ * ```console
+ * dir reports 64
+ * file figures.csv 1234
+ * file notes.txt 42
+ * ```
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import date
+
+import ._time
+import .entry { Entry }
+
+var _MONTH_INDEX = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+}
+
+# Parsers added with add_parser(), tried before the built-in ones.
+var _custom = []
+
+/**
+ * Adds a parser for a listing format this module doesn't know.
+ *
+ * `parser` is called with each line and the options given to
+ * `parse_list()`, and returns an `Entry`, or `nil` to let the next
+ * parser try. Parsers added here are tried first, newest first.
+ *
+ * @param function(2) parser
+ */
+def add_parser(parser) {
+  _custom.insert(0, parser)
+}
+
+/**
+ * Reads one `MLSD` or `MLST` line: facts, a space, then the name.
+ *
+ * The standard facts become fields of the `Entry`: `type`, `size`,
+ * `modify`, `create`, `perm`, `unix.mode`, `unix.owner`, `unix.uid`,
+ * `unix.group` and `unix.gid`. Every fact, standard or not, is also kept
+ * in `facts` under its lowercase name.
+ *
+ * @param string line
+ * @returns ?Entry `nil` for the `cdir` and `pdir` entries, which name
+ *    the directory itself and its parent.
+ */
+def parse_facts(line: string) {
+  var text = line.starts_with(' ') ? line[1, line.length()] : line
+  var space = text.index_of(' ')
+
+  if space < 0 {
+    return nil
+  }
+
+  var facts = {}
+
+  for fact in text[0, space].split(';') {
+    var equals = fact.index_of('=')
+
+    if equals > 0 {
+      facts[fact[0, equals].lower()] = fact[equals + 1, fact.length()]
+    }
+  }
+
+  var name = text[space + 1, text.length()]
+  var kind = facts.get('type', '').lower()
+
+  if kind == 'cdir' or kind == 'pdir' {
+    return nil
+  }
+
+  var type = 'other'
+
+  if kind == 'file' {
+    type = 'file'
+  } else if kind == 'dir' {
+    type = 'dir'
+  } else if kind.starts_with('os.unix=symlink') or
+      kind.starts_with('os.unix=slink') {
+    type = 'link'
+  }
+
+  var entry = Entry(name, type)
+
+  entry.facts = facts
+
+  if facts.contains('size') {
+    entry.size = facts.size.to_number()
+  } else if facts.contains('sizd') {
+    entry.size = facts.sizd.to_number()
+  }
+
+  if facts.contains('modify') {
+    entry.modified = _time.parse_timeval(facts.modify)
+  }
+
+  if facts.contains('create') {
+    entry.created = _time.parse_timeval(facts.create)
+  }
+
+  if facts.contains('unix.mode') {
+    entry.permissions = facts['unix.mode'].to_number(8) & 0c7777
+  }
+
+  entry.owner = facts.get(
+    'unix.ownername',
+    facts.get('unix.owner', facts.get('unix.uid', nil)),
+  )
+  entry.group = facts.get(
+    'unix.groupname',
+    facts.get('unix.group', facts.get('unix.gid', nil)),
+  )
+
+  if kind.starts_with('os.unix=slink:') {
+    entry.target = facts.type[facts.type.index_of(':') + 1, facts.type.length()]
+  }
+
+  return entry
+}
+
+/**
+ * Reads the whole reply to `LIST` into entries, skipping the `total`
+ * line `ls` prints and any line that names `.` or `..`.
+ *
+ * @param string text
+ * @param ?dict options: `system`, the server's reply to `SYST`, which
+ *    decides between formats that look alike, and `now`, the time in
+ *    seconds used to work out the year of a recent Unix entry, which
+ *    leaves it out.
+ * @returns list of `Entry`
+ */
+def parse_list(text: string, options: ?dict) {
+  var given = options == nil ? {} : options
+  var entries = []
+  var lines = text.replace('\r\n', '\n').split('\n')
+  var pending = nil
+
+  for line in lines {
+    if line.trim() == '' {
+      continue
+    }
+
+    # A VMS name too long for its column is printed on a line of its
+    # own, with the rest of the entry on the next.
+    if pending != nil {
+      line = pending + ' ' + line.trim()
+      pending = nil
+    } else if _looks_like_vms_name(line) and !line.trim().contains(' ') {
+      pending = line.trim()
+      continue
+    }
+
+    var entry = parse_line(line, given)
+
+    if entry == nil or entry.name == '.' or entry.name == '..' {
+      continue
+    }
+
+    entries.append(entry)
+  }
+
+  return entries
+}
+
+/**
+ * Reads one line of a `LIST` reply.
+ *
+ * @param string line
+ * @param ?dict options: As for `parse_list()`.
+ * @returns ?Entry `nil` for lines that describe nothing, such as
+ *    `total 12` or a column heading. A line in an unknown format
+ *    gives an `Entry` of type `other` holding the whole line as its
+ *    name and `raw`.
+ */
+def parse_line(line: string, options: ?dict) {
+  var given = options == nil ? {} : options
+  var text = line.replace('\r', '')
+
+  if text.trim() == '' {
+    return nil
+  }
+
+  for parser in _custom {
+    var custom = parser
+    var found = custom(text, given)
+
+    if found != nil {
+      found.raw = text
+
+      return found
+    }
+  }
+
+  var system = given.get('system', '').upper()
+  var now = given.get('now', time())
+  var entry = nil
+
+  if text.starts_with('+') {
+    entry = _parse_eplf(text)
+  } else if text.lower().starts_with('total ') {
+    return nil
+  } else if system.starts_with('MVS') or system.contains('Z/OS') {
+    entry = _parse_mvs(text)
+  } else if system.starts_with('OS/400') {
+    entry = _parse_os400(text)
+  }
+
+  if entry == nil {
+    entry = _parse_unix(text, now)
+  }
+
+  if entry == nil {
+    entry = _parse_dos(text)
+  }
+
+  if entry == nil {
+    entry = _parse_vms(text)
+  }
+
+  if entry == nil {
+    entry = _parse_os400(text)
+  }
+
+  if entry == nil {
+    entry = _parse_mvs(text)
+  }
+
+  if entry == nil {
+    if _is_heading(text) {
+      return nil
+    }
+
+    entry = Entry(text.trim(), 'other')
+  }
+
+  entry.raw = text
+
+  return entry
+}
+
+def _is_heading(text: string) {
+  var upper = text.upper()
+
+  return upper.starts_with('VOLUME ') or
+      upper.starts_with('NAME ') or
+      upper.starts_with('DIRECTORY ') or
+      upper.starts_with('TOTAL OF ')
+}
+
+# Splits on runs of spaces and tabs, keeping where each token ends, so
+# a name can be taken from the original line with its spaces intact.
+def _tokens(text: string) {
+  var tokens = []
+  var start = -1
+
+  iter var at = 0; at <= text.length(); at++ {
+    var blank = at == text.length() or text[at] == ' ' or text[at] == '\t'
+
+    if blank and start > -1 {
+      tokens.append([text[start, at], start, at])
+      start = -1
+    } else if !blank and start < 0 {
+      start = at
+    }
+  }
+
+  return tokens
+}
+
+def _mode_bits(mode: string) {
+  var bits = 0
+  var weights = [0c400, 0c200, 0c100, 0c40, 0c20, 0c10, 0c4, 0c2, 0c1]
+
+  iter var at = 0; at < 9 and at + 1 < mode.length(); at++ {
+    var ch = mode[at + 1]
+
+    if ch != '-' and ch != 'S' and ch != 'T' {
+      bits = bits | weights[at]
+    }
+
+    if at == 2 and (ch == 's' or ch == 'S') {
+      bits = bits | 0c4000
+    } else if at == 5 and (ch == 's' or ch == 'S') {
+      bits = bits | 0c2000
+    } else if at == 8 and (ch == 't' or ch == 'T') {
+      bits = bits | 0c1000
+    }
+  }
+
+  return bits
+}
+
+def _parse_unix(text: string, now: number) {
+  if text.length() < 10 or 'd-lbcpsDn'.index_of(text[0]) < 0 {
+    return nil
+  }
+
+  var mode = text[0, 10]
+
+  iter var at = 1; at < 10; at++ {
+    if 'rwxsStTlL-'.index_of(mode[at]) < 0 {
+      return nil
+    }
+  }
+
+  var tokens = _tokens(text)
+  var month_at = -1
+
+  # The month is the anchor: the columns before it differ from server
+  # to server, and the name is everything after the time or year.
+  iter var index = 2; index + 2 < tokens.length(); index++ {
+    var word = tokens[index][0].lower()
+
+    if _MONTH_INDEX.contains(word) and tokens[index + 1][0].is_number() {
+      month_at = index
+      break
+    }
+  }
+
+  if month_at < 0 or month_at + 3 > tokens.length() {
+    return nil
+  }
+
+  var clock = tokens[month_at + 2]
+  var name_from = clock[2] + 1
+
+  if name_from > text.length() {
+    return nil
+  }
+
+  var name = text[name_from, text.length()]
+  var kind = text[0]
+  var type = kind == 'd'
+      ? 'dir'
+      : kind == 'l'
+      ? 'link'
+      : kind == '-'
+      ? 'file'
+      : 'other'
+  var target = nil
+
+  if type == 'link' {
+    var arrow = name.index_of(' -> ')
+
+    if arrow > -1 {
+      target = name[arrow + 4, name.length()]
+      name = name[0, arrow]
+    }
+  }
+
+  var entry = Entry(name, type)
+  var size_text = tokens[month_at - 1][0]
+
+  entry.size = size_text.is_number() ? size_text.to_number() : nil
+  entry.permissions = _mode_bits(mode)
+  entry.target = target
+
+  # `mode links owner group size` when every column is there, and fewer
+  # columns on servers that leave the group or the link count out.
+  var before = month_at - 1
+
+  if before >= 4 {
+    entry.owner = tokens[2][0]
+    entry.group = tokens[3][0]
+  } else if before == 3 {
+    entry.owner = tokens[tokens[1][0].is_number() ? 2 : 1][0]
+  }
+
+  entry.modified = _unix_time(
+    _MONTH_INDEX[tokens[month_at][0].lower()],
+    tokens[month_at + 1][0].to_number(),
+    clock[0],
+    now,
+  )
+
+  return entry
+}
+
+def _unix_time(month: number, day: number, clock: string, now: number) {
+  var colon = clock.index_of(':')
+
+  if colon < 0 {
+    return clock.is_number()
+        ? _time.utc(clock.to_number(), month, day, 0, 0, 0)
+        : nil
+  }
+
+  var hour = clock[0, colon].to_number()
+  var minute = clock[colon + 1, colon + 3].to_number()
+  var year = date.from_time(now).year
+  var stamp = _time.utc(year, month, day, hour, minute, 0)
+
+  # `ls` shows a time instead of a year for the last six months, so a
+  # date that would be well in the future belongs to last year. So does
+  # February 29 when this year has none.
+  if stamp == nil or stamp > now + 86400 * 2 {
+    stamp = _time.utc(year - 1, month, day, hour, minute, 0)
+  }
+
+  return stamp
+}
+
+def _parse_dos(text: string) {
+  var tokens = _tokens(text)
+
+  if tokens.length() < 4 {
+    return nil
+  }
+
+  var date = tokens[0][0]
+  var parts = date.contains('-') ? date.split('-') : date.split('/')
+
+  if parts.length() != 3 or
+      !parts[0].is_number() or
+      !parts[1].is_number() or
+      !parts[2].is_number() {
+    return nil
+  }
+
+  var year = 0
+  var month = 0
+  var day = 0
+
+  if parts[0].length() == 4 {
+    year = parts[0].to_number()
+    month = parts[1].to_number()
+    day = parts[2].to_number()
+  } else {
+    month = parts[0].to_number()
+    day = parts[1].to_number()
+    year = parts[2].to_number()
+
+    if year < 100 {
+      year += year < 70 ? 2000 : 1900
+    }
+  }
+
+  var clock = tokens[1][0].upper()
+  var colon = clock.index_of(':')
+
+  if colon < 0 {
+    return nil
+  }
+
+  var hour = clock[0, colon].to_number()
+  var minute = clock[colon + 1, colon + 3].to_number()
+  var meridiem_at = 2
+
+  if clock.ends_with('PM') and hour < 12 {
+    hour += 12
+  } else if clock.ends_with('AM') and hour == 12 {
+    hour = 0
+  }
+
+  # Some servers put AM or PM in a column of its own.
+  if tokens[2][0].upper() == 'AM' or tokens[2][0].upper() == 'PM' {
+    if tokens[2][0].upper() == 'PM' and hour < 12 {
+      hour += 12
+    } else if tokens[2][0].upper() == 'AM' and hour == 12 {
+      hour = 0
+    }
+
+    meridiem_at = 3
+  }
+
+  if meridiem_at + 1 >= tokens.length() + 1 {
+    return nil
+  }
+
+  var marker = tokens[meridiem_at]
+  var name = text[marker[2], text.length()].ltrim()
+  var entry = nil
+
+  if marker[0].upper() == '<DIR>' {
+    entry = Entry(name, 'dir')
+  } else if marker[0].upper() == '<JUNCTION>' or
+      marker[0].upper() == '<SYMLINKD>' or
+      marker[0].upper() == '<SYMLINK>' {
+    entry = Entry(name, 'link')
+  } else if marker[0].replace(',', '').is_number() {
+    entry = Entry(name, 'file')
+    entry.size = marker[0].replace(',', '').to_number()
+  } else {
+    return nil
+  }
+
+  if name == '' {
+    return nil
+  }
+
+  entry.modified = _time.utc(year, month, day, hour, minute, 0)
+
+  return entry
+}
+
+def _parse_eplf(text: string) {
+  var tab = text.index_of('\t')
+
+  if tab < 0 {
+    return nil
+  }
+
+  var name = text[tab + 1, text.length()]
+  var type = 'other'
+  var size = nil
+  var modified = nil
+  var permissions = nil
+  var facts = {}
+
+  for fact in text[1, tab].split(',') {
+    if fact == '' {
+      continue
+    }
+
+    var key = fact[0]
+    var value = fact[1, fact.length()]
+
+    facts[key] = value
+
+    if key == '/' {
+      type = 'dir'
+    } else if key == 'r' {
+      type = 'file'
+    } else if key == 's' {
+      size = value.to_number()
+    } else if key == 'm' {
+      modified = value.to_number()
+    } else if key == 'u' and value.starts_with('p') {
+      permissions = value[1, value.length()].to_number(8)
+    }
+  }
+
+  var entry = Entry(name, type)
+
+  entry.size = size
+  entry.modified = modified
+  entry.permissions = permissions
+  entry.facts = facts
+
+  return entry
+}
+
+def _looks_like_vms_name(text: string) {
+  var trimmed = text.trim()
+  var semicolon = trimmed.index_of(';')
+
+  return semicolon > 0 and
+      trimmed[semicolon + 1, trimmed.length()].split(' ')[0].is_number()
+}
+
+def _parse_vms(text: string) {
+  var tokens = _tokens(text)
+
+  if tokens.length() < 2 or !_looks_like_vms_name(tokens[0][0]) {
+    return nil
+  }
+
+  var full = tokens[0][0]
+  var name = full[0, full.index_of(';')]
+  var type = 'file'
+
+  if name.upper().ends_with('.DIR') {
+    type = 'dir'
+    name = name[0, name.length() - 4]
+  }
+
+  var entry = Entry(name, type)
+
+  entry.facts = { version: full[full.index_of(';') + 1, full.length()] }
+
+  # Sizes are in 512-byte blocks, written `used` or `used/allocated`.
+  var blocks = tokens[1][0].split('/')[0]
+
+  if blocks.is_number() {
+    entry.size = blocks.to_number() * 512
+  }
+
+  if tokens.length() >= 4 {
+    var date = tokens[2][0].split('-')
+
+    if date.length() == 3 and _MONTH_INDEX.contains(date[1].lower()) {
+      var clock = tokens[3][0].split(':')
+
+      entry.modified = _time.utc(
+        date[2].to_number(),
+        _MONTH_INDEX[date[1].lower()],
+        date[0].to_number(),
+        clock[0].to_number(),
+        clock.length() > 1 ? clock[1].to_number() : 0,
+        clock.length() > 2 ? clock[2].split('.')[0].to_number() : 0,
+      )
+    }
+  }
+
+  for token in tokens {
+    if token[0].starts_with('[') and token[0].ends_with(']') {
+      var owner = token[0][1, token[0].length() - 1]
+
+      entry.owner = owner.contains(',') ? owner.split(',')[1] : owner
+      entry.group = owner.contains(',') ? owner.split(',')[0] : nil
+    }
+  }
+
+  return entry
+}
+
+def _parse_os400(text: string) {
+  var tokens = _tokens(text)
+  var kind_at = -1
+
+  iter var index = 1; index < tokens.length(); index++ {
+    if tokens[index][0].starts_with('*') {
+      kind_at = index
+      break
+    }
+  }
+
+  if kind_at < 0 or kind_at + 1 >= tokens.length() {
+    return nil
+  }
+
+  var kind = tokens[kind_at][0].upper()
+  var name = text[tokens[kind_at + 1][1], text.length()].trim()
+  var type = kind == '*DIR' or
+          kind == '*LIB' or
+          kind == '*FILE' or
+          name.ends_with('/')
+      ? 'dir'
+      : 'file'
+
+  if name.ends_with('/') {
+    name = name[0, name.length() - 1]
+  }
+
+  var entry = Entry(name, type)
+
+  entry.owner = tokens[0][0]
+  entry.facts = { 'os400.type': kind }
+
+  if kind_at >= 2 and tokens[1][0].is_number() {
+    entry.size = tokens[1][0].to_number()
+  }
+
+  if kind_at >= 4 {
+    var date = tokens[2][0].contains('/')
+        ? tokens[2][0].split('/')
+        : tokens[2][0].split('.')
+    var clock = tokens[3][0].split(':')
+
+    if date.length() == 3 and clock.length() >= 2 {
+      var year = date[2].to_number()
+
+      if year < 100 {
+        year += year < 70 ? 2000 : 1900
+      }
+
+      entry.modified = _time.utc(
+        year,
+        date[0].to_number(),
+        date[1].to_number(),
+        clock[0].to_number(),
+        clock[1].to_number(),
+        clock.length() > 2 ? clock[2].to_number() : 0,
+      )
+    }
+  }
+
+  return entry
+}
+
+def _parse_mvs(text: string) {
+  var tokens = _tokens(text)
+
+  if tokens.length() == 0 or _is_heading(text) {
+    return nil
+  }
+
+  var last = tokens[tokens.length() - 1][0]
+
+  # A data set line ends with its organisation and name, and starts
+  # with the volume, or with `Migrated` for a data set on tape.
+  if tokens.length() >= 2 {
+    var organisation = tokens[tokens.length() - 2][0].upper()
+
+    if ['PS', 'PO', 'PO-E', 'VS', 'DA', 'IS'].contains(organisation) or
+        tokens[0][0].upper() == 'MIGRATED' {
+      var name = last.replace("'", '')
+      var entry = Entry(name, organisation.starts_with('PO') ? 'dir' : 'file')
+
+      entry.facts = { 'mvs.dsorg': organisation }
+
+      for token in tokens {
+        var date = token[0].split('/')
+
+        if date.length() == 3 and
+            date[0].length() == 4 and
+            date[0].is_number() {
+          entry.modified = _time.utc(
+            date[0].to_number(),
+            date[1].to_number(),
+            date[2].to_number(),
+            0,
+            0,
+            0,
+          )
+          break
+        }
+      }
+
+      return entry
+    }
+  }
+
+  # A member of a partitioned data set: name, version, created,
+  # changed date and time, size and more.
+  if tokens.length() >= 6 and
+      tokens[1][0].contains('.') and
+      tokens[2][0].contains('/') {
+    var entry = Entry(tokens[0][0], 'file')
+    var date = tokens[3][0].split('/')
+    var clock = tokens[4][0].split(':')
+
+    if date.length() == 3 and clock.length() >= 2 {
+      entry.modified = _time.utc(
+        date[0].to_number(),
+        date[1].to_number(),
+        date[2].to_number(),
+        clock[0].to_number(),
+        clock[1].to_number(),
+        0,
+      )
+    }
+
+    if tokens[5][0].is_number() {
+      entry.facts = { 'mvs.records': tokens[5][0].to_number() }
+    }
+
+    return entry
+  }
+
+  return nil
+}
+
+def _mode_text(entry) {
+  var kind = entry.type == 'dir' ? 'd' : entry.type == 'link' ? 'l' : '-'
+  var bits = entry.permissions == nil
+      ? (entry.type == 'dir' ? 0c755 : 0c644)
+      : entry.permissions
+  var letters = 'rwxrwxrwx'
+  var text = kind
+
+  iter var at = 0; at < 9; at++ {
+    var on = (bits >> (8 - at)) & 1
+
+    text += on == 1 ? letters[at] : '-'
+  }
+
+  if bits & 0c4000 {
+    text = text[0, 3] + (text[3] == 'x' ? 's' : 'S') + text[4, text.length()]
+  }
+
+  if bits & 0c2000 {
+    text = text[0, 6] + (text[6] == 'x' ? 's' : 'S') + text[7, text.length()]
+  }
+
+  if bits & 0c1000 {
+    text = text[0, 9] + (text[9] == 'x' ? 't' : 'T')
+  }
+
+  return text
+}
+
+/**
+ * Writes an entry as a line of `ls -l` output, which every FTP client
+ * can read. An FTP server answers `LIST` with these.
+ *
+ * @param Entry entry
+ * @param ?number now: the current time in seconds, which decides
+ *    whether the date shows a time or a year.
+ * @returns string
+ */
+def format_line(entry, now: ?number) {
+  var modified = entry.modified == nil ? 0 : entry.modified
+  var stamp = _time.format_ls(modified, now == nil ? time() : now)
+  var size = '${entry.size == nil ? 0 : entry.size}'.lpad(13, ' ')
+  var owner = (entry.owner or 'ftp').rpad(8, ' ')
+  var group = (entry.group or 'ftp').rpad(8, ' ')
+  var links = entry.facts.get('nlink', 1)
+  var name = entry.name
+
+  if entry.type == 'link' and entry.target != nil {
+    name += ' -> ${entry.target}'
+  }
+
+  return '${_mode_text(entry)} ${'${links}'.lpad(4, ' ')} ${owner} ${group} ${size} ${stamp} ${name}'
+}
+
+/**
+ * Writes an entry as an `MLSD` or `MLST` line, with the facts named in
+ * `wanted`, in RFC 3659's spelling.
+ *
+ * @param Entry entry
+ * @param list wanted: fact names, such as `['type', 'size', 'modify']`.
+ * @param ?string type: what to write for `type`, when it should be
+ *    `cdir` or `pdir`.
+ * @returns string
+ */
+def format_facts(entry, wanted: list, type: ?string) {
+  var text = ''
+
+  for fact in wanted {
+    var name = fact.lower()
+    var value = nil
+
+    if name == 'type' {
+      value = type != nil
+          ? type
+          : entry.type == 'link'
+          ? 'OS.unix=symlink'
+          : entry.type == 'dir'
+          ? 'dir'
+          : entry.type == 'file'
+          ? 'file'
+          : 'OS.unix=other'
+    } else if name == 'size' and entry.size != nil and entry.type != 'dir' {
+      value = '${entry.size}'
+    } else if name == 'sizd' and entry.size != nil and entry.type == 'dir' {
+      value = '${entry.size}'
+    } else if name == 'modify' and entry.modified != nil {
+      value = _time.format_timeval(entry.modified, true)
+    } else if name == 'create' and entry.created != nil {
+      value = _time.format_timeval(entry.created, true)
+    } else if name == 'unix.mode' and entry.permissions != nil {
+      value = '0' + (entry.permissions & 0c7777).oct()
+    } else if name == 'unix.owner' and entry.owner != nil {
+      value = entry.owner
+    } else if name == 'unix.group' and entry.group != nil {
+      value = entry.group
+    } else if entry.facts.contains(name) {
+      value = '${entry.facts[name]}'
+    }
+
+    if value != nil {
+      text += '${fact}=${value};'
+    }
+  }
+
+  return '${text} ${entry.name}'
+}

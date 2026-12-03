@@ -1,0 +1,62 @@
+-- normalize
+/home/ada/reports/q3.csv
+/etc/passwd
+/a/b/c
+/a/b
+/
+/home
+[a, b, c]
+PermissionDenied
+-- local
+hello world
+world
+hello world!
+hello WORLD!
+new
+AlreadyExists
+NotFound
+PermissionDenied
+AlreadyExists
+DirectoryNotEmpty
+PermissionDenied
+a.txt file 3
+[a.txt /docs/a.txt]
+1709555696
+[b.txt]
+0
+true
+-- memory
+hello world
+world
+hello world!
+hello WORLD!
+new
+AlreadyExists
+NotFound
+PermissionDenied
+AlreadyExists
+DirectoryNotEmpty
+PermissionDenied
+a.txt file 3
+[a.txt /docs/a.txt]
+1709555696
+[b.txt]
+0
+true
+-- confinement on disk
+shared
+PermissionDenied
+PermissionDenied
+PermissionDenied
+ok shared
+PermissionDenied
+-- memory capacity
+QuotaExceeded
+-- permissions
+list true true false true
+read true true false true
+write true false true true
+append true false false true
+delete true false false false
+rename true false false false
+mkdir true false true true

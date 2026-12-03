@@ -1,0 +1,112 @@
+/**
+ * The servers `ftp_server.zu` runs, each in an isolate of its own.
+ *
+ * Each one serves until a client sends `SITE STOP`, then sends what its
+ * handlers saw back down the channel.
+ */
+
+import ftp
+
+def _stoppable(server, seen) {
+  server.on_command(@(session, verb, argument) {
+    if verb == 'SITE' and argument.upper() == 'STOP' {
+      server.close()
+
+      return { code: 200, message: 'Stopping.' }
+    }
+
+    if verb == 'SITE' and argument.upper() == 'WHO' {
+      return {
+        code: 200,
+        message: ['Logged in:', ' ${session.username}', 'End'],
+      }
+    }
+  })
+
+  server.on_transfer(@(session, record) {
+    seen.transfers.append(record.to_xferlog())
+  })
+
+  server.on_change(@(session, change) {
+    var to = change.get('to', nil)
+
+    seen.changes.append(
+      to
+          ? '${change.action} ${change.path} ${to}'
+          : '${change.action} ${change.path}',
+    )
+  })
+
+  server.on_error(@(error, session) {
+    seen.errors.append(error.message)
+  })
+}
+
+/**
+ * Plain FTP, which needs `plaintext_password` to take a password at all,
+ * with one account over memory and a read-only anonymous area.
+ */
+def plain_server(channel) {
+  var files = ftp.MemoryFileSystem(nil)
+  var public = ftp.MemoryFileSystem(nil)
+  var writer = public.open_write('/readme.txt', {})
+
+  writer.puts('Read me.\n')
+  writer.close()
+
+  var server = ftp.FtpServer({
+    port: 0,
+    plaintext_password: true,
+    login_delay: 0,
+    passive_ports: [40000, 40100],
+    anonymous: public,
+  })
+  var seen = { transfers: [], changes: [], errors: [] }
+
+  server.add_user('ada', 'secret', { filesystem: files })
+  _stoppable(server, seen)
+
+  channel.send(server.address().port())
+  server.listen()
+  channel.send(seen)
+}
+
+/**
+ * FTPS with TLS required on every connection and every data connection
+ * resuming the control connection's session, over a directory on disk.
+ */
+def tls_server(channel, certificate, key, root) {
+  var server = ftp.FtpServer({ port: 0, login_delay: 0 })
+  var seen = { transfers: [], changes: [], errors: [] }
+
+  server.use_tls(certificate, key)
+  server.add_user('ada', 'secret', {
+    filesystem: ftp.LocalFileSystem(root, nil),
+    permissions: ftp.Permissions({ delete: false }),
+  })
+  _stoppable(server, seen)
+
+  channel.send(server.address().port())
+  server.listen()
+  channel.send(seen)
+}
+
+/**
+ * Plain FTP that holds each session to a rate.
+ */
+def slow_server(channel, rate) {
+  var server = ftp.FtpServer({
+    port: 0,
+    plaintext_password: true,
+    login_delay: 0,
+    rate_limit: rate,
+  })
+  var seen = { transfers: [], changes: [], errors: [] }
+
+  server.add_user('ada', 'secret', { filesystem: ftp.MemoryFileSystem(nil) })
+  _stoppable(server, seen)
+
+  channel.send(server.address().port())
+  server.listen()
+  channel.send(seen)
+}

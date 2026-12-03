@@ -1,0 +1,2462 @@
+/**
+ * @module client
+ *
+ * The FTP and FTPS client.
+ *
+ * `FtpClient.connect()` opens a session, secures it with TLS, logs in,
+ * and reads what the server supports. The methods after that work with
+ * files by path, and choose the best command the server offers: `MLSD`
+ * over `LIST`, `EPSV` over `PASV`, `MFMT` over `SITE UTIME`, and so on.
+ *
+ * ```zuri,ignore
+ * import ftp { FtpClient }
+ *
+ * var server = FtpClient.connect('ftp://reports.example.com', {
+ *   username: 'reports',
+ *   password: secret,
+ * })
+ *
+ * for entry in server.list('/outgoing') {
+ *   if entry.is_file() {
+ *     server.download(entry.path, 'inbox/${entry.name}', { resume: true })
+ *   }
+ * }
+ *
+ * server.quit()
+ * ```
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import compress.zlib
+import hash
+import net
+import net.ip { Ip }
+import net.proxy
+import net.tls
+import os
+import url
+
+import ._text { LineEndings }
+import ._time
+import .control { ControlConnection, Reply }
+import .entry { Entry }
+import .errors { * }
+import .listing
+
+# What each scheme means: the port, and whether TLS starts with the first
+# byte. `ftp://` negotiates TLS with AUTH TLS.
+var SCHEMES = {
+  ftp: { port: 21, implicit: false },
+  ftps: { port: 990, implicit: true },
+}
+
+# The facts asked for with OPTS MLST, when the server offers them.
+var _MLST_FACTS = [
+  'type',
+  'size',
+  'sizd',
+  'modify',
+  'create',
+  'perm',
+  'unique',
+  'unix.mode',
+  'unix.owner',
+  'unix.group',
+  'unix.ownername',
+  'unix.groupname',
+  'unix.uid',
+  'unix.gid',
+]
+
+# The hash algorithms of the HASH command, by the names checksum()
+# takes, and the older commands that give one algorithm each.
+var _HASH_NAMES = {
+  sha256: 'SHA-256',
+  sha512: 'SHA-512',
+  sha1: 'SHA-1',
+  md5: 'MD5',
+  crc32: 'CRC32',
+}
+var _HASH_COMMANDS = {
+  sha256: 'XSHA256',
+  sha512: 'XSHA512',
+  sha1: 'XSHA1',
+  md5: 'XMD5',
+  crc32: 'XCRC',
+}
+
+var _CHUNK = 65536
+
+/**
+ * Raises the error that matches an FTP reply.
+ *
+ * @param Reply reply
+ * @param string what: what was being attempted, for the message.
+ * @param ?string path: the remote path involved.
+ * @throws RemoteError or one of its subclasses, `AuthenticationError`
+ *    for 530 and 532, and `ConnectionClosed` for 421.
+ */
+def raise_for(reply, what: string, path: ?string) {
+  var message = '${what}: ${reply.code} ${reply.text()}'
+  var details = { code: reply.code, path, transient: reply.is_transient() }
+  var code = reply.code
+
+  if code == 421 {
+    raise ConnectionClosed(message)
+  }
+
+  if code == 530 or code == 532 {
+    raise AuthenticationError(message)
+  }
+
+  if code == 452 or code == 552 {
+    raise QuotaExceeded(message, details)
+  }
+
+  if code == 500 or code == 502 or code == 504 {
+    raise NotSupported(message, details)
+  }
+
+  raise RemoteError(message, details)
+}
+
+# Joins a directory and a name with `/`, the separator FTP paths use
+# whatever the server's own system is.
+def _join(directory: ?string, name: string) {
+  if directory == nil or directory == '' or directory == '.' {
+    return name
+  }
+
+  return directory.ends_with('/') ? directory + name : directory + '/' + name
+}
+
+def _parent(path: string) {
+  var trimmed = path.length() > 1 and path.ends_with('/')
+      ? path[0, path.length() - 1]
+      : path
+  var slash = trimmed.last_index_of('/')
+
+  if slash < 0 {
+    return ''
+  }
+
+  return slash == 0 ? '/' : trimmed[0, slash]
+}
+
+def _base(path: string) {
+  var trimmed = path.length() > 1 and path.ends_with('/')
+      ? path[0, path.length() - 1]
+      : path
+  var slash = trimmed.last_index_of('/')
+
+  return slash < 0 ? trimmed : trimmed[slash + 1, trimmed.length()]
+}
+
+# Whether an address can be reached from the internet. A server behind
+# NAT puts its own private address in a PASV reply by mistake, which a
+# client outside could never reach.
+def _is_global(address: string) {
+  catch {
+    return Ip.parse(address).is_global()
+  } as error {
+    return true
+  }
+}
+
+# Opens a TCP connection to a host, directly or through a proxy.
+def _dial(host: string, port: number, timeout: number, through: ?string) {
+  if through != nil {
+    return proxy.connect(through, host, port, timeout)
+  }
+
+  var socket = net.TcpStream()
+
+  socket.connect(
+    host.contains(':') and !host.starts_with('[')
+        ? '[${host}]:${port}'
+        : '${host}:${port}',
+    timeout,
+  )
+
+  return socket
+}
+
+/**
+ * A file on the server opened with `FtpClient.open()`, read or written
+ * as its bytes cross the data connection.
+ *
+ * Close it when done. For a file being read, closing early stops the
+ * transfer with `ABOR`. For one being written, closing is what tells
+ * the server the file is complete.
+ *
+ * @printable
+ */
+class RemoteFile {
+
+  /**
+   * @param FtpClient client
+   * @param any stream: The data connection.
+   * @param string path
+   * @param bool writing
+   * @param dict state: The transfer's settings.
+   */
+  @new(client, stream, path: string, writing: bool, state: dict) {
+    self._client = client
+    self._stream = stream
+    self._path = path
+    self._writing = writing
+    self._state = state
+    self._done = state.get('finished', false)
+    self._ended = state.get('finished', false)
+    self._pending = bytes(0)
+    self.transferred = 0
+  }
+
+  /**
+   * The remote path.
+   *
+   * @returns string
+   */
+  path() {
+    return self._path
+  }
+
+  # One piece from the data connection, decompressed and converted, or
+  # nil at the end.
+  _next() {
+    while true {
+      if self._ended {
+        return nil
+      }
+
+      var chunk = nil
+
+      catch {
+        chunk = self._stream.read(_CHUNK)
+      } as error {
+        # A TLS data connection that the server closes without a
+        # close_notify ends here; the final reply says whether the
+        # transfer was complete.
+        if error.message.contains('close_notify') or
+            error.message.contains('UnexpectedEof') {
+          chunk = nil
+        } else {
+          raise TransferError(
+            'the data connection failed: ${error.message}',
+            self.transferred,
+          )
+        }
+      }
+
+      if chunk == nil or chunk.is_empty() {
+        self._ended = true
+
+        var tail = bytes(0)
+
+        if self._state.get('ascii', nil) != nil {
+          tail = self._state.ascii.finish()
+        }
+
+        return tail.is_empty() ? nil : tail
+      }
+
+      self.transferred += chunk.length()
+
+      if self._state.get('inflate', nil) != nil {
+        chunk = self._state.inflate.feed(chunk, 16 * 1024 * 1024)
+      }
+
+      if self._state.get('ascii', nil) != nil {
+        chunk = self._state.ascii.convert(chunk)
+      }
+
+      if !chunk.is_empty() {
+        return chunk
+      }
+    }
+  }
+
+  /**
+   * Reads up to `length` bytes. An empty result means the file has
+   * been read to the end.
+   *
+   * @param ?number length: 64 KiB when not given.
+   * @returns bytes
+   * @throws TransferError if the data connection fails.
+   */
+  read(length: ?number) {
+    var want = length == nil ? _CHUNK : length
+
+    while self._pending.length() < want {
+      var piece = self._next()
+
+      if piece == nil {
+        break
+      }
+
+      self._pending = self._pending + piece
+    }
+
+    var take = want < self._pending.length() ? want : self._pending.length()
+    var out = self._pending[0, take]
+
+    self._pending = self._pending[take, self._pending.length()]
+
+    return out
+  }
+
+  /**
+   * Reads everything that is left.
+   *
+   * @returns bytes
+   */
+  read_all() {
+    var out = self._pending
+
+    self._pending = bytes(0)
+
+    while true {
+      var piece = self._next()
+
+      if piece == nil {
+        return out
+      }
+
+      out = out + piece
+    }
+  }
+
+  /**
+   * Writes bytes to the file.
+   *
+   * @param bytes|string data
+   * @returns RemoteFile itself.
+   * @throws TransferError if the data connection fails.
+   */
+  write(data) {
+    var piece = is_string(data) ? data.to_bytes() : data
+
+    if self._state.get('ascii', nil) != nil {
+      piece = self._state.ascii.convert(piece)
+    }
+
+    if self._state.get('deflate', nil) != nil {
+      self._state.deflate.write(piece)
+      piece = self._state.deflate.flush()
+    }
+
+    catch {
+      self._stream.write_all(piece)
+    } as error {
+      raise TransferError(
+        'the data connection failed: ${error.message}',
+        self.transferred,
+      )
+    }
+
+    self.transferred += is_string(data)
+        ? data.to_bytes().length()
+        : data.length()
+
+    return self
+  }
+
+  /**
+   * Finishes the transfer and reads the server's verdict on it.
+   *
+   * @returns Reply the server's final reply.
+   * @throws TransferError if the server says the transfer failed.
+   */
+  close() {
+    if self._done {
+      return nil
+    }
+
+    self._done = true
+
+    var early = !self._writing and !self._ended
+
+    if self._writing and self._state.get('deflate', nil) != nil {
+      catch {
+        self._stream.write_all(self._state.deflate.finish())
+      } as error {
+        # The final reply reports a transfer that didn't finish.
+      }
+    }
+
+    catch {
+      if self._writing {
+        if instance_of(self._stream, tls.TlsStream) {
+          self._stream.shutdown()
+        } else {
+          self._stream.shutdown(net.Shutdown.WRITE)
+        }
+      }
+    } as error {
+      # Shutting down a TLS stream already closed by the server fails,
+      # and closing below is all that is left to do.
+    }
+
+    catch {
+      self._stream.close()
+    } as error {
+      # Already closed by the server.
+    }
+
+    return self._client.finish_transfer(self, early)
+  }
+
+  to_string() {
+    return '<RemoteFile ${self._path} ${self._writing ? 'writing' : 'reading'}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * A connection to an FTP or FTPS server.
+ *
+ * @printable
+ */
+class FtpClient {
+
+  /**
+   * The server's greeting.
+   * @type string
+   */
+  var welcome
+
+  /**
+   * @param ControlConnection control
+   * @param TcpStream socket: The control socket under any TLS.
+   * @param string host: The name the connection was opened with.
+   * @param dict settings: The options `connect()` was given, with
+   *    defaults filled in.
+   */
+  @new(control, socket, host: string, settings: dict) {
+    self._control = control
+    self._socket = socket
+    self._host = host
+    self._settings = settings
+    self._features = {}
+    self._system = nil
+    self._type = nil
+    self._protected = false
+    self._transfer = nil
+    self._compressing = false
+    self._epsv = settings.epsv
+    self._tls_config = settings.tls_config
+    self._server_name = settings.server_name or host
+    self._peer = 'unknown'
+    self._local = '0.0.0.0'
+    self.welcome = ''
+
+    # Read now, since the socket answers nothing once TLS has taken it
+    # over.
+    catch {
+      self._peer = socket.peer_address().ip().to_string()
+      self._local = socket.local_address().ip().to_string()
+    } as error {
+      # A connection that failed at once has no addresses to give.
+    }
+  }
+
+  /**
+   * Connects, negotiates TLS, logs in and reads the server's features.
+   *
+   * | Option | Default | What it does |
+   * | - | - | - |
+   * | `username`, `password` | from the URL, else `anonymous` | The account |
+   * | `account` | none | Sent with `ACCT` if the server asks for it |
+   * | `tls` | `require` | `require`, `prefer` or `disable`, for `ftp://` |
+   * | `tls_config` | a new `TlsConfig` | Trusted CAs and client certificates |
+   * | `server_name` | the host | The name the certificate is checked against |
+   * | `protect_data` | `true` | Encrypt data connections too (`PROT P`) when TLS is on |
+   * | `plaintext_password` | `false` | Allow a password over an unencrypted connection |
+   * | `passive` | `true` | Passive data connections. `false` for active mode. |
+   * | `passive_address` | `auto` | `auto`, `control` or `reply`: see below |
+   * | `active_address` | the control socket's address | The address to give the server in active mode |
+   * | `active_ports` | any | `[first, last]`, the ports active mode listens on |
+   * | `epsv` | `true` | Try `EPSV` before `PASV` |
+   * | `timeout` | `30000` | Milliseconds for connecting and for each reply |
+   * | `data_timeout` | `60000` | Milliseconds a data connection may stay silent |
+   * | `keepalive` | `60000` | TCP keepalive on the control connection, or `false` |
+   * | `encoding` | `utf-8` | `latin-1` for servers that don't use UTF-8 |
+   * | `compress` | `false` | Use `MODE Z` when the server supports it |
+   * | `proxy` | none | A SOCKS or HTTP proxy, as `net.proxy` takes it |
+   * | `host` | none | A virtual host name to send with `HOST` |
+   *
+   * A server behind NAT sometimes puts its private address in the reply
+   * to `PASV`. With `passive_address` set to `auto`, a private address
+   * in a reply from a public server is replaced with the address the
+   * control connection went to, which is what the server meant.
+   * `control` always uses the control address and `reply` always
+   * trusts the reply.
+   *
+   * @param string url: `ftp://[user[:password]@]host[:port]` or
+   *    `ftps://...` for TLS from the first byte.
+   * @param ?dict options
+   * @returns FtpClient
+   * @throws AuthenticationError if the login fails, or would send a
+   *    password unencrypted.
+   * @throws ConnectionClosed if the server can't be reached or closes
+   *    the connection.
+   */
+  static connect(address: string, options: ?dict) {
+    var given = options == nil ? {} : options
+    var where = _endpoint(address)
+    var settings = {
+      username: given.get('username', where.username),
+      password: given.get('password', where.password),
+      account: given.get('account', nil),
+      tls: where.implicit ? 'implicit' : given.get('tls', 'require'),
+      tls_config: given.get('tls_config', nil) or tls.TlsConfig(),
+      server_name: given.get('server_name', nil),
+      protect_data: given.get('protect_data', true),
+      plaintext_password: given.get('plaintext_password', false),
+      passive: given.get('passive', true),
+      passive_address: given.get('passive_address', 'auto'),
+      active_address: given.get('active_address', nil),
+      active_ports: given.get('active_ports', nil),
+      epsv: given.get('epsv', true),
+      timeout: given.get('timeout', 30000),
+      data_timeout: given.get('data_timeout', 60000),
+      keepalive: given.get('keepalive', 60000),
+      encoding: given.get('encoding', 'utf-8'),
+      compress: given.get('compress', false),
+      proxy: given.get('proxy', nil),
+      host: given.get('host', nil),
+    }
+
+    if !['require', 'prefer', 'disable', 'implicit'].contains(settings.tls) {
+      raise ValueError(
+        'tls must be require, prefer or disable, not ${settings.tls}',
+      )
+    }
+
+    var socket = _dial(where.host, where.port, settings.timeout, settings.proxy)
+
+    socket.set_read_timeout(settings.timeout)
+    socket.set_write_timeout(settings.timeout)
+
+    if settings.keepalive != false and settings.keepalive != nil {
+      catch {
+        socket.set_keepalive(settings.keepalive)
+      } as error {
+        # Keepalive is an improvement, and a platform without it still
+        # gets a working connection.
+      }
+    }
+
+    var transport = socket
+
+    if settings.tls == 'implicit' {
+      catch {
+        transport = tls.TlsStream.connect(
+          socket,
+          settings.tls_config,
+          settings.server_name or where.host,
+        )
+      } as error {
+        raise ConnectionClosed('the TLS handshake failed: ${error.message}')
+      }
+    }
+
+    var control = ControlConnection(
+      transport,
+      settings.tls == 'implicit',
+      settings.encoding,
+    )
+    var client = FtpClient(control, socket, where.host, settings)
+
+    catch {
+      client.begin()
+    } as error {
+      control.close()
+
+      raise error
+    }
+
+    return client
+  }
+
+  /**
+   * Runs the start of a session: the greeting, TLS, the login and the
+   * features. `connect()` calls this.
+   *
+   * @internal
+   * @returns FtpClient itself.
+   */
+  begin() {
+    self._greet()
+    self._secure()
+    self.login(
+      self._settings.username,
+      self._settings.password,
+      self._settings.account,
+    )
+    self._prepare()
+
+    return self
+  }
+
+  _greet() {
+    var reply = self._control.read_reply()
+
+    # 120 means the server is busy and will be ready soon.
+    while reply.code == 120 {
+      reply = self._control.read_reply()
+    }
+
+    if reply.code != 220 {
+      raise_for(reply, 'the server refused the connection', nil)
+    }
+
+    self.welcome = reply.text()
+    self._read_features()
+  }
+
+  _read_features() {
+    var reply = self._control.command('FEAT')
+
+    if reply.code != 211 {
+      return
+    }
+
+    var found = {}
+
+    for line in reply.lines[1, reply.lines.length() - 1] {
+      var text = line.trim()
+
+      if text == '' {
+        continue
+      }
+
+      var space = text.index_of(' ')
+      var name = (space > -1 ? text[0, space] : text).upper()
+      var value = space > -1 ? text[space + 1, text.length()] : ''
+
+      found[name] = found.contains(name) ? '${found[name]} ${value}' : value
+    }
+
+    self._features = found
+  }
+
+  _secure() {
+    var mode = self._settings.tls
+
+    if mode == 'implicit' {
+      self._protect()
+
+      return
+    }
+
+    if mode == 'disable' {
+      return
+    }
+
+    var reply = self._control.command('AUTH TLS')
+
+    # Servers from before RFC 4217 only know the older name.
+    if reply.code >= 500 {
+      reply = self._control.command('AUTH SSL')
+    }
+
+    if reply.code != 234 and reply.code != 334 {
+      if mode == 'require' {
+        raise AuthenticationError(
+          'the server does not offer TLS (${reply.code} ${reply.text()}); ' +
+              'pass tls: \'prefer\' to continue without it',
+        )
+      }
+
+      return
+    }
+
+    catch {
+      self._control.upgrade(
+        tls.TlsStream.connect(
+          self._socket,
+          self._tls_config,
+          self._server_name,
+        ),
+      )
+    } as error {
+      raise ConnectionClosed('the TLS handshake failed: ${error.message}')
+    }
+
+    self._read_features()
+    self._protect()
+  }
+
+  # PBSZ and PROT come after the TLS handshake, as RFC 4217 requires.
+  _protect() {
+    self._control.command('PBSZ 0')
+
+    var level = self._settings.protect_data ? 'P' : 'C'
+    var reply = self._control.command('PROT ${level}')
+
+    self._protected = level == 'P' and reply.is_success()
+
+    if level == 'P' and !reply.is_success() {
+      raise_for(reply, 'the server would not encrypt data connections', nil)
+    }
+  }
+
+  /**
+   * Logs in. `connect()` does this; call it again only after `REIN`.
+   *
+   * With no user name, the session logs in as `anonymous`. A real
+   * password is only sent over an encrypted connection unless the
+   * client was given `plaintext_password: true`.
+   *
+   * @param ?string username
+   * @param ?string password
+   * @param ?string account
+   * @returns FtpClient itself.
+   * @throws AuthenticationError if the server refuses, or the password
+   *    would go out unencrypted.
+   */
+  login(username: ?string, password: ?string, account: ?string) {
+    var name = username or 'anonymous'
+    var anonymous = name.lower() == 'anonymous' or name.lower() == 'ftp'
+    var secret = password
+
+    if secret == nil {
+      secret = anonymous ? 'anonymous@' : ''
+    }
+
+    if !self._control.is_secure() and
+        !anonymous and
+        !self._settings.plaintext_password {
+      raise AuthenticationError(
+        'the connection is not encrypted, so the password would be sent in the clear; ' +
+            'use TLS, or pass plaintext_password: true for a server that cannot',
+      )
+    }
+
+    if self._settings.host != nil {
+      var host_reply = self._control.command('HOST ${self._settings.host}')
+
+      if !host_reply.is_success() and
+          host_reply.code != 500 and
+          host_reply.code != 502 {
+        raise_for(host_reply, 'the server refused the virtual host', nil)
+      }
+    }
+
+    var reply = self._control.command('USER ${name}')
+
+    if reply.code == 331 {
+      reply = self._control.command('PASS ${secret}')
+    }
+
+    if reply.code == 332 {
+      if account == nil {
+        raise AuthenticationError('the server wants an account (ACCT) as well')
+      }
+
+      reply = self._control.command('ACCT ${account}')
+    }
+
+    if reply.code != 230 and reply.code != 202 {
+      if reply.code >= 500 or reply.code == 430 {
+        raise AuthenticationError('login failed: ${reply.code} ${reply.text()}')
+      }
+
+      raise_for(reply, 'login failed', nil)
+    }
+
+    return self
+  }
+
+  _prepare() {
+    if self._features.is_empty() {
+      self._read_features()
+    }
+
+    if self._features.contains('UTF8') and self._settings.encoding == 'utf-8' {
+      self._control.command('OPTS UTF8 ON')
+    }
+
+    if self._features.contains('MLST') {
+      var offered = self._features.MLST.lower().split(';')
+      var wanted = _MLST_FACTS.filter(@(fact) {
+        for item in offered {
+          if item.replace('*', '') == fact {
+            return true
+          }
+        }
+
+        return false
+      })
+
+      if !wanted.is_empty() {
+        self._control.command('OPTS MLST ${';'.join(wanted)};')
+      }
+    }
+
+    self._set_type('I')
+  }
+
+  /**
+   * The features the server listed in reply to `FEAT`, by their names
+   * in capitals, each with whatever followed the name.
+   *
+   * @returns dict
+   */
+  features() {
+    return self._features
+  }
+
+  /**
+   * Whether the server listed a feature, such as `MLST` or `REST`.
+   *
+   * @param string name
+   * @returns bool
+   */
+  supports(name: string) {
+    return self._features.contains(name.upper())
+  }
+
+  /**
+   * Whether the control connection is encrypted.
+   *
+   * @returns bool
+   */
+  is_secure() {
+    return self._control.is_secure()
+  }
+
+  /**
+   * Whether data connections are encrypted.
+   *
+   * @returns bool
+   */
+  is_data_secure() {
+    return self._protected
+  }
+
+  /**
+   * The server's operating system, from `SYST`, such as
+   * `UNIX Type: L8`.
+   *
+   * @returns string
+   */
+  system() {
+    if self._system == nil {
+      var reply = self._control.command('SYST')
+
+      self._system = reply.is_success() ? reply.text() : 'UNKNOWN'
+    }
+
+    return self._system
+  }
+
+  /**
+   * Sends a command as it is and returns the reply, whatever it says.
+   * Use it for anything this class has no method for.
+   *
+   * @param string line
+   * @returns Reply
+   */
+  command(line: string) {
+    self._idle()
+
+    return self._control.command(line)
+  }
+
+  /**
+   * Sends a `SITE` command, such as `SITE CHMOD 644 file`.
+   *
+   * @param string text: what follows `SITE`.
+   * @returns Reply
+   * @throws RemoteError if the server refuses.
+   */
+  site(text: string) {
+    var reply = self.command('SITE ${text}')
+
+    if !reply.is_success() {
+      raise_for(reply, 'SITE ${text.split(' ')[0]}', nil)
+    }
+
+    return reply
+  }
+
+  /**
+   * Keeps the connection alive between transfers, and checks it still
+   * works.
+   *
+   * @returns FtpClient itself.
+   */
+  noop() {
+    var reply = self.command('NOOP')
+
+    if !reply.is_success() {
+      raise_for(reply, 'NOOP', nil)
+    }
+
+    return self
+  }
+
+  /**
+   * Ends the session politely and closes the connection.
+   *
+   * @returns FtpClient itself.
+   */
+  quit() {
+    catch {
+      if self._transfer == nil and !self._control.is_closed() {
+        self._control.command('QUIT')
+      }
+    } as error {
+      # Leaving a session that already failed is still leaving.
+    }
+
+    self._control.close()
+
+    return self
+  }
+
+  /**
+   * Closes the connection without saying goodbye, for when something
+   * has gone wrong.
+   *
+   * @returns FtpClient itself.
+   */
+  close() {
+    self._control.close()
+
+    return self
+  }
+
+  _idle() {
+    if self._transfer != nil {
+      raise StateError(
+        'a transfer of ${self._transfer.path()} is still open; close it first',
+      )
+    }
+
+    if self._control.is_closed() {
+      raise ConnectionClosed('the connection is closed')
+    }
+  }
+
+  /**
+   * The current directory on the server.
+   *
+   * @returns string
+   */
+  pwd() {
+    var reply = self.command('PWD')
+
+    if reply.code != 257 {
+      raise_for(reply, 'PWD', nil)
+    }
+
+    # The directory is quoted, with any quote inside it doubled.
+    var text = reply.lines[0]
+    var start = text.index_of('"')
+
+    if start < 0 {
+      return text.trim()
+    }
+
+    var out = ''
+    var at = start + 1
+
+    while at < text.length() {
+      if text[at] == '"' {
+        if at + 1 < text.length() and text[at + 1] == '"' {
+          out += '"'
+          at += 2
+          continue
+        }
+
+        break
+      }
+
+      out += text[at]
+      at++
+    }
+
+    return out
+  }
+
+  /**
+   * Changes the current directory.
+   *
+   * @param string path
+   * @returns FtpClient itself.
+   */
+  cd(path: string) {
+    var reply = self.command('CWD ${path}')
+
+    if !reply.is_success() {
+      raise_for(reply, 'cannot change to ${path}', path)
+    }
+
+    return self
+  }
+
+  /**
+   * Changes to the parent of the current directory.
+   *
+   * @returns FtpClient itself.
+   */
+  cdup() {
+    var reply = self.command('CDUP')
+
+    if !reply.is_success() {
+      raise_for(reply, 'CDUP', nil)
+    }
+
+    return self
+  }
+
+  _set_type(type: string) {
+    if self._type == type {
+      return
+    }
+
+    var reply = self._control.command('TYPE ${type}')
+
+    if !reply.is_success() {
+      raise_for(reply, 'TYPE ${type}', nil)
+    }
+
+    self._type = type
+  }
+
+  # The data connection, set up before the command that uses it. Passive
+  # mode connects now; active mode listens now and accepts after the
+  # command.
+  _data_channel() {
+    if self._settings.passive {
+      return { socket: self._passive_socket() }
+    }
+
+    return { listener: self._active_listener() }
+  }
+
+  _passive_socket() {
+    var host = nil
+    var port = nil
+
+    if self._epsv {
+      var reply = self._control.command('EPSV')
+
+      if reply.code == 229 {
+        var text = reply.text()
+        var open = text.index_of('(')
+        var close = text.index_of(')', open)
+
+        if open > -1 and close > open + 1 {
+          var inner = text[open + 1, close]
+          var fields = inner.split(inner[0])
+
+          if fields.length() >= 4 and fields[3] != '' {
+            port = fields[3].to_number()
+          }
+        }
+
+        if port == nil {
+          raise ProtocolError(
+            'the server sent an EPSV reply without a port: ${text}',
+          )
+        }
+      } else if reply.code >= 500 {
+        self._epsv = false
+      } else {
+        raise_for(reply, 'EPSV', nil)
+      }
+    }
+
+    if port == nil {
+      var reply = self._control.command('PASV')
+
+      if reply.code != 227 {
+        raise_for(reply, 'PASV', nil)
+      }
+
+      var numbers = _six_numbers(reply.text())
+
+      if numbers == nil {
+        raise ProtocolError(
+          'the server sent a PASV reply without an address: ${reply.text()}',
+        )
+      }
+
+      var offered = '${numbers[0]}.${numbers[1]}.${numbers[2]}.${numbers[3]}'
+      var choice = self._settings.passive_address
+
+      port = numbers[4] * 256 + numbers[5]
+
+      if choice == 'reply' {
+        host = offered
+      } else if choice == 'auto' and
+          offered != '0.0.0.0' and
+          (_is_global(offered) or !_is_global(self._peer)) {
+        host = offered
+      }
+    }
+
+    if host == nil {
+      host = self._settings.proxy != nil ? self._host : self._peer
+
+      if host == 'unknown' {
+        host = self._host
+      }
+    }
+
+    catch {
+      var socket = _dial(
+        host,
+        port,
+        self._settings.timeout,
+        self._settings.proxy,
+      )
+
+      socket.set_read_timeout(self._settings.data_timeout)
+      socket.set_write_timeout(self._settings.data_timeout)
+
+      return socket
+    } as error {
+      raise TransferError(
+        'could not open the data connection to ${host}:${port}: ${error.message}',
+        0,
+      )
+    }
+  }
+
+  _active_listener() {
+    if self._settings.proxy != nil {
+      raise StateError(
+        'active mode cannot work through a proxy; use passive mode',
+      )
+    }
+
+    var local = self._local
+    var listener = nil
+    var range = self._settings.active_ports
+
+    if range == nil {
+      listener = net.TcpStream()
+      listener.bind(local.contains(':') ? '[${local}]:0' : '${local}:0')
+    } else {
+      iter var candidate = range[0]; candidate <= range[1] and
+          listener == nil; candidate++ {
+        var attempt = net.TcpStream()
+
+        catch {
+          attempt.bind(
+            local.contains(':')
+                ? '[${local}]:${candidate}'
+                : '${local}:${candidate}',
+          )
+          listener = attempt
+        } as error {
+          # Taken; try the next.
+        }
+      }
+
+      if listener == nil {
+        raise TransferError(
+          'no port in ${range[0]}-${range[1]} is free for active mode',
+          0,
+        )
+      }
+    }
+
+    var advertised = self._settings.active_address or local
+    var port = listener.local_address().port()
+    var reply = nil
+
+    if self._epsv or advertised.contains(':') {
+      reply = self._control.command(
+        'EPRT |${advertised.contains(':') ? 2 : 1}|${advertised}|${port}|',
+      )
+
+      if reply.code >= 500 and !advertised.contains(':') {
+        self._epsv = false
+        reply = nil
+      }
+    }
+
+    if reply == nil {
+      var parts = advertised.split('.')
+
+      reply = self._control.command(
+        'PORT ${','.join(parts)},${port // 256},${port % 256}',
+      )
+    }
+
+    if !reply.is_success() {
+      listener.close()
+      raise_for(reply, 'the server refused active mode', nil)
+    }
+
+    return listener
+  }
+
+  # Turns the prepared channel into the stream data flows over, after
+  # the transfer command has been accepted.
+  _establish(channel) {
+    var socket = channel.get('socket', nil)
+
+    if socket == nil {
+      var acceptor = net.Acceptor(channel.listener)
+      var deadline = time() + self._settings.data_timeout / 1000
+
+      while socket == nil {
+        socket = acceptor.next()
+
+        if socket == nil and time() > deadline {
+          channel.listener.close()
+          raise TransferError('the server did not open the data connection', 0)
+        }
+      }
+
+      channel.listener.close()
+
+      # A data connection from anywhere but the server is someone else's
+      # attempt to take over the transfer.
+      var from = socket.peer_address().ip().to_string()
+
+      if from != self._peer {
+        socket.close()
+        raise TransferError(
+          'a data connection came from ${from}, not from the server',
+          0,
+        )
+      }
+
+      socket.set_read_timeout(self._settings.data_timeout)
+      socket.set_write_timeout(self._settings.data_timeout)
+    }
+
+    if !self._protected {
+      return socket
+    }
+
+    catch {
+      return tls.TlsStream.connect(socket, self._tls_config, self._server_name)
+    } as error {
+      raise TransferError(
+        'the TLS handshake on the data connection failed: ${error.message}',
+        0,
+      )
+    }
+  }
+
+  _close_channel(channel) {
+    catch {
+      if channel.get('socket', nil) != nil {
+        channel.socket.close()
+      } else {
+        channel.listener.close()
+      }
+    } as error {
+      # Already closed.
+    }
+  }
+
+  # Starts a transfer: sets up the data connection, sends the command,
+  # and returns the stream once the server has started.
+  _start(command: string, path: ?string, options: dict) {
+    self._idle()
+
+    var mode = options.get('mode', 'binary')
+
+    self._set_type(mode == 'ascii' ? 'A' : 'I')
+
+    var compressing = options.get('compress', self._settings.compress) and
+        self.supports('MODE Z')
+
+    if compressing {
+      var mode_reply = self._control.command('MODE Z')
+
+      compressing = mode_reply.is_success()
+    }
+
+    var channel = self._data_channel()
+
+    if options.get('offset', 0) > 0 {
+      var rest = self._control.command('REST ${options.offset}')
+
+      if rest.code != 350 {
+        self._close_channel(channel)
+        self._restore_mode(compressing)
+        raise_for(
+          rest,
+          'the server cannot resume at byte ${options.offset}',
+          path,
+        )
+      }
+    }
+
+    var reply = self._control.command(command)
+
+    if !reply.is_preliminary() {
+      self._close_channel(channel)
+      self._restore_mode(compressing)
+
+      if reply.is_success() {
+        # Some servers finish an empty transfer without a 1xx reply.
+        return { stream: nil, reply, compressing }
+      }
+
+      raise_for(reply, command.split(' ')[0], path)
+    }
+
+    var stream = nil
+
+    catch {
+      stream = self._establish(channel)
+    } as error {
+      self._restore_mode(compressing)
+      self._drain_after_failure()
+
+      raise error
+    }
+
+    return { stream, reply: nil, compressing }
+  }
+
+  _restore_mode(compressing: bool) {
+    if compressing {
+      self._control.command('MODE S')
+    }
+  }
+
+  # After a failed data connection, reads the replies the server still
+  # owes, so the next command gets its own reply and not a stale one.
+  _drain_after_failure() {
+    catch {
+      var reply = self._control.read_reply()
+
+      while reply.is_preliminary() {
+        reply = self._control.read_reply()
+      }
+    } as error {
+      # The connection may be gone too.
+    }
+  }
+
+  _open_stream(command: string, path: string, writing: bool, options: dict) {
+    var started = self._start(command, path, options)
+    var state = {}
+
+    if options.get('mode', 'binary') == 'ascii' {
+      state.ascii = LineEndings(writing)
+    }
+
+    if started.compressing {
+      if writing {
+        state.deflate = zlib.ZlibEncoder(6)
+      } else {
+        state.inflate = zlib.ZlibDecoder(bytes(0))
+      }
+    }
+
+    state.finished = started.stream == nil
+
+    var file = RemoteFile(
+      self,
+      started.stream or _EmptyStream(),
+      path,
+      writing,
+      state,
+    )
+
+    if started.stream == nil {
+      return file
+    }
+
+    self._transfer = file
+    self._compressing = started.compressing
+
+    return file
+  }
+
+  /**
+   * Reads the server's final reply to a transfer. `RemoteFile.close()`
+   * calls this.
+   *
+   * @internal
+   * @param RemoteFile file
+   * @param bool early: whether the file was closed before its end.
+   * @returns Reply
+   */
+  finish_transfer(file, early: bool) {
+    self._transfer = nil
+
+    if early {
+      return self._abort(file)
+    }
+
+    var reply = nil
+
+    catch {
+      reply = self._control.read_reply()
+    } as error {
+      raise TransferError(
+        'the server did not confirm the transfer: ${error.message}',
+        file.transferred,
+      )
+    }
+
+    self._restore_mode(self._compressing)
+
+    if !reply.is_success() {
+      raise TransferError(
+        'the transfer of ${file.path()} failed: ${reply.code} ${reply.text()}',
+        file.transferred,
+      )
+    }
+
+    return reply
+  }
+
+  # Stops a download partway through. Over a plain connection the Telnet
+  # interrupt and synch come first, with the synch as TCP urgent data so
+  # a server busy sending notices it. Over TLS, urgent data would bypass
+  # the encryption, so ABOR goes in-band alone.
+  _abort(file) {
+    catch {
+      if !self._control.is_secure() {
+        self._control.write(bytes([255, 244]))
+        self._socket.send_urgent(bytes([255]))
+        self._control.write(bytes([242]))
+      }
+
+      self._control.send('ABOR')
+
+      # Two replies are owed (RFC 959, 4.1.3): the transfer's own, 426
+      # if it was cut short or 226 if it had already finished, and then
+      # the one for ABOR.
+      var reply = self._control.read_reply()
+
+      while reply.is_preliminary() {
+        reply = self._control.read_reply()
+      }
+
+      reply = self._control.read_reply()
+      self._restore_mode(self._compressing)
+
+      return reply
+    } as error {
+      raise TransferError(
+        'the transfer could not be stopped cleanly: ${error.message}',
+        file.transferred,
+      )
+    }
+  }
+
+  /**
+   * Opens a remote file to read or write it as a stream, without
+   * holding it all in memory or on disk.
+   *
+   * | `mode` | What happens |
+   * | - | - |
+   * | `r` | Reads the file (`RETR`) |
+   * | `w` | Creates or replaces the file (`STOR`) |
+   * | `a` | Adds to the end of the file (`APPE`) |
+   *
+   * Only one file can be open on a connection at a time, and no other
+   * command can be sent until it's closed.
+   *
+   * @param string path
+   * @param ?string mode: `r` by default.
+   * @param ?dict options: `offset` to start reading or writing at a
+   *    byte other than the first (`REST`), `mode` set to `ascii` for a
+   *    text transfer with line endings converted, and `compress`.
+   * @returns RemoteFile
+   */
+  open(path: string, mode: ?string, options: ?dict) {
+    var given = options == nil ? {} : options
+    var how = mode or 'r'
+
+    if how == 'r' {
+      return self._open_stream('RETR ${path}', path, false, given)
+    }
+
+    if how == 'w' {
+      return self._open_stream('STOR ${path}', path, true, given)
+    }
+
+    if how == 'a' {
+      return self._open_stream('APPE ${path}', path, true, given)
+    }
+
+    raise ValueError('open() mode must be r, w or a, not ${how}')
+  }
+
+  /**
+   * Reads a whole remote file into memory.
+   *
+   * @param string path
+   * @param ?dict options: As for `open()`.
+   * @returns bytes
+   */
+  read(path: string, options: ?dict) {
+    var file = self.open(path, 'r', options)
+
+    catch {
+      var data = file.read_all()
+
+      file.close()
+
+      return data
+    } as error {
+      self._transfer = nil
+      raise error
+    }
+  }
+
+  /**
+   * Writes a remote file from memory, replacing it if it exists.
+   *
+   * @param string path
+   * @param bytes|string data
+   * @param ?dict options: As for `open()`, and `append: true` to add to
+   *    the end instead.
+   * @returns FtpClient itself.
+   */
+  write(path: string, data, options: ?dict) {
+    var given = options == nil ? {} : options
+    var file = self.open(path, given.get('append', false) ? 'a' : 'w', given)
+
+    catch {
+      file.write(data)
+      file.close()
+    } as error {
+      self._transfer = nil
+      raise error
+    }
+
+    return self
+  }
+
+  /**
+   * Copies a remote file to the local disk.
+   *
+   * | Option | What it does |
+   * | - | - |
+   * | `resume` | Continue a partial local copy from where it stopped (`REST`) |
+   * | `mode` | `binary`, the default, or `ascii` |
+   * | `preserve` | Give the local copy the remote modification time |
+   * | `verify` | Compare a checksum from the server with the local copy, when the server can compute one |
+   * | `on_progress` | Called as `(done, total)` while it runs; `total` is `nil` when unknown |
+   * | `compress` | Use `MODE Z` for this transfer |
+   *
+   * @param string remote
+   * @param string local
+   * @param ?dict options
+   * @returns Entry the remote file, as it was when the download began.
+   * @throws TransferError if the transfer fails partway. Its
+   *    `transferred` field says how much of the file arrived.
+   */
+  download(remote: string, local: string, options: ?dict) {
+    var given = options == nil ? {} : options
+    var info = nil
+
+    catch {
+      info = self.stat(remote)
+    } as error {
+      if instance_of(error, NotSupported) {
+        info = Entry(_base(remote), 'file')
+        info.path = remote
+      } else {
+        raise error
+      }
+    }
+
+    var offset = 0
+    var target = file(local)
+
+    if given.get('resume', false) and target.exists() {
+      offset = target.stats().size
+
+      if info.size != nil and offset >= info.size {
+        return info
+      }
+    }
+
+    var transfer_options = {
+      offset,
+      mode: given.get('mode', 'binary'),
+      compress: given.get('compress', self._settings.compress),
+    }
+    var source = self.open(remote, 'r', transfer_options)
+    var sink = file(local, offset > 0 ? 'ab' : 'wb')
+    var done = offset
+    var progress = given.get('on_progress', nil)
+
+    sink.open()
+
+    catch {
+      while true {
+        var piece = source.read(_CHUNK)
+
+        if piece.is_empty() {
+          break
+        }
+
+        sink.puts(piece)
+        done += piece.length()
+
+        if progress != nil {
+          var report = progress
+
+          report(done, info.size)
+        }
+      }
+
+      sink.close()
+      source.close()
+    } as error {
+      sink.close()
+      self._transfer = nil
+
+      if instance_of(error, TransferError) {
+        raise TransferError(error.message, done)
+      }
+
+      raise error
+    }
+
+    if given.get('preserve', false) and info.modified != nil {
+      os.set_times(local, info.modified, info.modified, true)
+    }
+
+    if given.get('verify', false) {
+      self._verify(remote, local)
+    }
+
+    return info
+  }
+
+  /**
+   * Copies a local file to the server.
+   *
+   * | Option | What it does |
+   * | - | - |
+   * | `resume` | Continue a partial remote copy from its current size (`APPE`) |
+   * | `atomic` | Upload under a temporary name, then rename it into place |
+   * | `mode` | `binary`, the default, or `ascii` |
+   * | `preserve` | Give the remote copy the local modification time, when the server supports `MFMT` or `SITE UTIME` |
+   * | `verify` | Compare the server's checksum of the upload with the local file |
+   * | `on_progress` | Called as `(done, total)` while it runs |
+   * | `compress` | Use `MODE Z` for this transfer |
+   *
+   * With `atomic`, a reader on the server never sees a half-written
+   * file, and a failed upload leaves the previous version in place.
+   *
+   * @param string local
+   * @param string remote
+   * @param ?dict options
+   * @returns FtpClient itself.
+   * @throws TransferError if the transfer fails partway.
+   */
+  upload(local: string, remote: string, options: ?dict) {
+    var given = options == nil ? {} : options
+    var source_file = file(local)
+
+    if !source_file.exists() {
+      raise FtpError('${local} does not exist')
+    }
+
+    var total = source_file.stats().size
+    var offset = 0
+
+    if given.get('resume', false) {
+      catch {
+        offset = self.size(remote)
+      } as error {
+        offset = 0
+      }
+
+      if offset >= total {
+        return self
+      }
+    }
+
+    var atomic = given.get('atomic', false) and offset == 0
+    var destination = atomic
+        ? _join(
+            _parent(remote),
+            '.${_base(remote)}.part-${os.pid()}-${time().floor()}',
+          )
+        : remote
+    var transfer_options = {
+      mode: given.get('mode', 'binary'),
+      compress: given.get('compress', self._settings.compress),
+    }
+    var sink = self.open(destination, offset > 0 ? 'a' : 'w', transfer_options)
+    var source = file(local, 'rb')
+    var done = offset
+    var progress = given.get('on_progress', nil)
+
+    catch {
+      source.open()
+
+      if offset > 0 {
+        source.seek(offset, 0)
+      }
+
+      while true {
+        var piece = source.gets(_CHUNK)
+
+        if piece == nil or piece.is_empty() {
+          break
+        }
+
+        sink.write(piece)
+        done += piece.length()
+
+        if progress != nil {
+          var report = progress
+
+          report(done, total)
+        }
+      }
+
+      source.close()
+      sink.close()
+    } as error {
+      source.close()
+      self._transfer = nil
+
+      if atomic {
+        catch {
+          self.delete(destination)
+        } as cleanup {
+          # The partial upload stays, under a name nobody reads.
+        }
+      }
+
+      if instance_of(error, TransferError) {
+        raise TransferError(error.message, done)
+      }
+
+      raise error
+    }
+
+    if atomic {
+      catch {
+        self.rename(destination, remote)
+      } as error {
+        # Some servers won't rename over an existing file.
+        self.delete(remote)
+        self.rename(destination, remote)
+      }
+    }
+
+    if given.get('preserve', false) {
+      catch {
+        self.set_modified(remote, os.stat(local, true).mtime)
+      } as error {
+        if !instance_of(error, NotSupported) {
+          raise error
+        }
+      }
+    }
+
+    if given.get('verify', false) {
+      self._verify(remote, local)
+    }
+
+    return self
+  }
+
+  _verify(remote: string, local: string) {
+    var algorithm = nil
+
+    for name in ['sha256', 'sha512', 'sha1', 'md5'] {
+      if self._hash_supported(name) {
+        algorithm = name
+        break
+      }
+    }
+
+    if algorithm == nil {
+      raise NotSupported(
+        'the server cannot compute a checksum to verify against',
+        { path: remote },
+      )
+    }
+
+    var expected = self.checksum(remote, algorithm)
+    var hasher = hash.Hasher(algorithm)
+    var source = file(local, 'rb')
+
+    source.open()
+
+    catch {
+      while true {
+        var piece = source.gets(_CHUNK)
+
+        if piece == nil or piece.is_empty() {
+          break
+        }
+
+        hasher.update(piece)
+      }
+    } as error {
+      source.close()
+      raise error
+    }
+
+    source.close()
+
+    var actual = hasher.digest()
+
+    if expected.lower() != actual.lower() {
+      raise TransferError(
+        'the ${algorithm} checksum of ${remote} does not match the local copy',
+        0,
+      )
+    }
+  }
+
+  _hash_supported(name: string) {
+    if self.supports('HASH') {
+      for offered in self._features.HASH.upper().split(';') {
+        if offered.replace('*', '') == _HASH_NAMES[name] {
+          return true
+        }
+      }
+    }
+
+    return self.supports(_HASH_COMMANDS[name])
+  }
+
+  /**
+   * Asks the server for a checksum of a file, without downloading it.
+   *
+   * The `HASH` command is used when the server offers it, and otherwise
+   * the older single-algorithm commands (`XSHA256`, `XSHA1`, `XMD5`,
+   * `XCRC`).
+   *
+   * @param string path
+   * @param ?string algorithm: `sha256`, the default, `sha512`, `sha1`,
+   *    `md5` or `crc32`.
+   * @returns string the checksum in hexadecimal.
+   * @throws NotSupported if the server can't compute that checksum.
+   */
+  checksum(path: string, algorithm: ?string) {
+    var name = (algorithm or 'sha256').lower()
+
+    if !_HASH_NAMES.contains(name) {
+      raise ValueError('unknown checksum algorithm ${name}')
+    }
+
+    if self.supports('HASH') {
+      var choose = self.command('OPTS HASH ${_HASH_NAMES[name]}')
+
+      if choose.is_success() {
+        var reply = self.command('HASH ${path}')
+
+        if reply.code == 213 {
+          # `<algorithm> <start>-<end> <hash> <path>`
+          var fields = reply.lines[0].split(' ')
+
+          return fields.length() >= 3 ? fields[2] : fields[0]
+        }
+
+        if reply.code != 502 and reply.code != 504 {
+          raise_for(reply, 'HASH', path)
+        }
+      }
+    }
+
+    var reply = self.command('${_HASH_COMMANDS[name]} ${path}')
+
+    if reply.is_success() {
+      var fields = reply.lines[0].trim().split(' ')
+
+      return fields[0]
+    }
+
+    raise_for(reply, _HASH_COMMANDS[name], path)
+  }
+
+  /**
+   * Lists a directory.
+   *
+   * `MLSD` is used when the server supports it, since its output is
+   * standardised. Otherwise the reply to `LIST` is read with
+   * `ftp.listing`, which understands the formats servers use.
+   *
+   * @param ?string path: the current directory when not given.
+   * @param ?dict options: `hidden: true` to ask a `LIST` server for
+   *    names starting with a dot too (`LIST -a`), which servers differ
+   *    on.
+   * @returns list of `Entry`
+   */
+  list(path: ?string, options: ?dict) {
+    var given = options == nil ? {} : options
+    var target = path or ''
+    var entries = []
+
+    if self.supports('MLST') {
+      var text = self._listing_text(
+        target == '' ? 'MLSD' : 'MLSD ${target}',
+        'ascii',
+        target,
+      )
+
+      for line in text.replace('\r\n', '\n').split('\n') {
+        if line.trim() == '' {
+          continue
+        }
+
+        var entry = listing.parse_facts(line)
+
+        if entry != nil {
+          entries.append(entry)
+        }
+      }
+    } else {
+      var command = given.get('hidden', false) ? 'LIST -a' : 'LIST'
+      var text = self._listing_text(
+        target == '' ? command : '${command} ${target}',
+        'ascii',
+        target,
+      )
+
+      entries = listing.parse_list(text, { system: self.system() })
+    }
+
+    for entry in entries {
+      entry.path = _join(target, entry.name)
+    }
+
+    return entries
+  }
+
+  /**
+   * The names in a directory (`NLST`), without anything else about
+   * them. On some servers this is much faster than `list()`.
+   *
+   * @param ?string path
+   * @returns list of `string`
+   */
+  names(path: ?string) {
+    var target = path or ''
+    var text = self._listing_text(
+      target == '' ? 'NLST' : 'NLST ${target}',
+      'ascii',
+      target,
+    )
+    var found = []
+
+    for line in text.replace('\r\n', '\n').split('\n') {
+      if line.trim() != '' {
+        found.append(line)
+      }
+    }
+
+    return found
+  }
+
+  _listing_text(command: string, mode: string, path: string) {
+    var stream = self._open_stream(command, path, false, { mode: 'binary' })
+    var data = stream.read_all()
+
+    stream.close()
+
+    return data.to_string()
+  }
+
+  /**
+   * Describes one file or directory.
+   *
+   * `MLST` gives a full answer in one command. Without it, `SIZE` and
+   * `MDTM` give the size and time of a file, and a directory is
+   * recognised by being able to change into it.
+   *
+   * @param string path
+   * @returns Entry
+   * @throws RemoteError if the path doesn't exist.
+   */
+  stat(path: string) {
+    if self.supports('MLST') {
+      var reply = self.command('MLST ${path}')
+
+      if reply.code != 250 {
+        raise_for(reply, 'cannot describe ${path}', path)
+      }
+
+      for line in reply.lines {
+        if line.starts_with(' ') or line.contains('=') {
+          var entry = listing.parse_facts(
+            line.starts_with(' ') ? line : ' ' + line,
+          )
+
+          if entry != nil {
+            entry.name = _base(entry.name)
+            entry.path = path
+
+            return entry
+          }
+
+          # `cdir`, describing the directory asked about.
+          var directory = Entry(_base(path), 'dir')
+
+          directory.path = path
+
+          return directory
+        }
+      }
+
+      raise ProtocolError('the server sent an MLST reply without facts')
+    }
+
+    var size_reply = self.command('SIZE ${path}')
+
+    if size_reply.code == 213 {
+      var entry = Entry(_base(path), 'file')
+
+      entry.path = path
+      entry.size = size_reply.lines[0].trim().to_number()
+      entry.modified = self._mdtm(path)
+
+      return entry
+    }
+
+    var here = self.pwd()
+    var cwd = self.command('CWD ${path}')
+
+    if cwd.is_success() {
+      self.command('CWD ${here}')
+
+      var directory = Entry(_base(path), 'dir')
+
+      directory.path = path
+
+      return directory
+    }
+
+    # SIZE may be refused in ASCII mode or not implemented, so the
+    # parent's listing has the last word.
+    for entry in self.list(_parent(path)) {
+      if entry.name == _base(path) {
+        entry.path = path
+
+        return entry
+      }
+    }
+
+    raise_for(
+      size_reply.code == 213 ? cwd : size_reply,
+      'cannot describe ${path}',
+      path,
+    )
+  }
+
+  _mdtm(path: string) {
+    var reply = self.command('MDTM ${path}')
+
+    return reply.code == 213 ? _time.parse_timeval(reply.lines[0]) : nil
+  }
+
+  /**
+   * Whether a file or directory exists.
+   *
+   * @param string path
+   * @returns bool
+   */
+  exists(path: string) {
+    catch {
+      self.stat(path)
+
+      return true
+    } as error {
+      if instance_of(error, RemoteError) and !instance_of(error, NotSupported) {
+        return false
+      }
+
+      raise error
+    }
+  }
+
+  /**
+   * The size of a file in bytes (`SIZE`).
+   *
+   * @param string path
+   * @returns number
+   */
+  size(path: string) {
+    self._set_type('I')
+
+    var reply = self.command('SIZE ${path}')
+
+    if reply.code == 213 {
+      return reply.lines[0].trim().to_number()
+    }
+
+    if reply.code == 500 or reply.code == 502 {
+      var entry = self.stat(path)
+
+      if entry.size != nil {
+        return entry.size
+      }
+    }
+
+    raise_for(reply, 'cannot get the size of ${path}', path)
+  }
+
+  /**
+   * When a file was last changed, in seconds since the Unix epoch
+   * (`MDTM`).
+   *
+   * @param string path
+   * @returns ?number
+   */
+  modified(path: string) {
+    var reply = self.command('MDTM ${path}')
+
+    if reply.code == 213 {
+      return _time.parse_timeval(reply.lines[0])
+    }
+
+    raise_for(reply, 'cannot get the time of ${path}', path)
+  }
+
+  /**
+   * Sets when a file was last changed: `MFMT` where the server has it,
+   * otherwise `SITE UTIME`.
+   *
+   * @param string path
+   * @param number seconds: seconds since the Unix epoch.
+   * @returns FtpClient itself.
+   * @throws NotSupported if the server has neither.
+   */
+  set_modified(path: string, seconds: number) {
+    var stamp = _time.format_timeval(seconds, false)
+
+    if self.supports('MFMT') {
+      var reply = self.command('MFMT ${stamp} ${path}')
+
+      if reply.is_success() {
+        return self
+      }
+
+      raise_for(reply, 'cannot set the time of ${path}', path)
+    }
+
+    var reply = self.command('SITE UTIME ${stamp} ${path}')
+
+    if reply.is_success() {
+      return self
+    }
+
+    # The five-argument form ProFTPD and Pure-FTPd use.
+    reply = self.command('SITE UTIME ${path} ${stamp} ${stamp} ${stamp} UTC')
+
+    if reply.is_success() {
+      return self
+    }
+
+    raise NotSupported('the server cannot set modification times', {
+      path,
+      code: reply.code,
+    })
+  }
+
+  /**
+   * Renames or moves a file or directory.
+   *
+   * @param string from
+   * @param string to
+   * @returns FtpClient itself.
+   */
+  rename(from: string, to: string) {
+    var reply = self.command('RNFR ${from}')
+
+    if reply.code != 350 {
+      raise_for(reply, 'cannot rename ${from}', from)
+    }
+
+    reply = self.command('RNTO ${to}')
+
+    if !reply.is_success() {
+      raise_for(reply, 'cannot rename ${from} to ${to}', to)
+    }
+
+    return self
+  }
+
+  /**
+   * Deletes a file.
+   *
+   * @param string path
+   * @returns FtpClient itself.
+   */
+  delete(path: string) {
+    var reply = self.command('DELE ${path}')
+
+    if !reply.is_success() {
+      raise_for(reply, 'cannot delete ${path}', path)
+    }
+
+    return self
+  }
+
+  /**
+   * Creates a directory, and with `recursive`, every missing directory
+   * on the way to it.
+   *
+   * @param string path
+   * @param ?bool recursive
+   * @returns FtpClient itself.
+   */
+  mkdir(path: string, recursive: ?bool) {
+    if recursive == true {
+      var parts = path.split('/')
+      var built = path.starts_with('/') ? '/' : ''
+
+      for part in parts {
+        if part == '' {
+          continue
+        }
+
+        built = _join(built, part)
+
+        var reply = self.command('MKD ${built}')
+
+        if !reply.is_success() and !self.exists(built) {
+          raise_for(reply, 'cannot create ${built}', built)
+        }
+      }
+
+      return self
+    }
+
+    var reply = self.command('MKD ${path}')
+
+    if !reply.is_success() {
+      raise_for(reply, 'cannot create ${path}', path)
+    }
+
+    return self
+  }
+
+  /**
+   * Removes a directory, and with `recursive`, everything in it first.
+   *
+   * @param string path
+   * @param ?bool recursive
+   * @returns FtpClient itself.
+   */
+  rmdir(path: string, recursive: ?bool) {
+    if recursive == true {
+      for entry in self.list(path) {
+        if entry.is_dir() {
+          self.rmdir(entry.path, true)
+        } else {
+          self.delete(entry.path)
+        }
+      }
+    }
+
+    var reply = self.command('RMD ${path}')
+
+    if !reply.is_success() {
+      raise_for(reply, 'cannot remove ${path}', path)
+    }
+
+    return self
+  }
+
+  /**
+   * Changes a file's permission bits (`SITE CHMOD`).
+   *
+   * @param string path
+   * @param number mode: such as `0c644`.
+   * @returns FtpClient itself.
+   */
+  chmod(path: string, mode: number) {
+    var reply = self.command('SITE CHMOD ${mode.oct()} ${path}')
+
+    if !reply.is_success() {
+      raise_for(reply, 'cannot change the permissions of ${path}', path)
+    }
+
+    return self
+  }
+
+  /**
+   * Creates a symbolic link on the server (`SITE SYMLINK`), where the
+   * server allows it.
+   *
+   * @param string target
+   * @param string link
+   * @returns FtpClient itself.
+   */
+  symlink(target: string, link: string) {
+    var reply = self.command('SITE SYMLINK ${target} ${link}')
+
+    if !reply.is_success() {
+      raise_for(reply, 'cannot create the link ${link}', link)
+    }
+
+    return self
+  }
+
+  /**
+   * The space available to this account in a directory (`AVBL`), in
+   * bytes.
+   *
+   * @param ?string path
+   * @returns number
+   * @throws NotSupported if the server doesn't say.
+   */
+  space_available(path: ?string) {
+    var reply = self.command(path == nil ? 'AVBL' : 'AVBL ${path}')
+
+    if reply.code == 213 {
+      return reply.lines[0].trim().to_number()
+    }
+
+    raise_for(reply, 'AVBL', path)
+  }
+
+  /**
+   * Every file and directory under a directory, depth first, each with
+   * its full `path`.
+   *
+   * @param string path
+   * @param ?number depth: how many levels down to go. Every level when
+   *    not given.
+   * @returns list of `Entry`
+   */
+  walk(path: string, depth: ?number) {
+    var found = []
+
+    for entry in self.list(path) {
+      found.append(entry)
+
+      if entry.is_dir() and (depth == nil or depth > 1) {
+        found = found + self.walk(entry.path, depth == nil ? nil : depth - 1)
+      }
+    }
+
+    return found
+  }
+
+  to_string() {
+    return '<FtpClient ${self._host} ${self.is_secure() ? 'tls' : 'plain'}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# Stands in for a data connection when the server finished a transfer
+# without opening one.
+class _EmptyStream {
+  read(length) {
+    return bytes(0)
+  }
+
+  write_all(data) {}
+
+  shutdown(how) {}
+
+  close() {}
+}
+
+def _six_numbers(text: string) {
+  var numbers = []
+  var current = ''
+
+  iter var at = 0; at <= text.length(); at++ {
+    var ch = at < text.length() ? text[at] : ' '
+
+    if ch.is_number() {
+      current += ch
+    } else {
+      if current != '' {
+        numbers.append(current.to_number())
+        current = ''
+
+        if numbers.length() == 6 and ch != ',' {
+          return numbers
+        }
+      }
+
+      if ch != ',' {
+        numbers = []
+      }
+    }
+  }
+
+  return nil
+}
+
+# Reads an ftp:// or ftps:// address.
+def _endpoint(address: string) {
+  var parsed = url.parse(address.contains('://') ? address : 'ftp://${address}')
+  var scheme = parsed.scheme.lower()
+
+  if !SCHEMES.contains(scheme) {
+    raise ValueError('${scheme} is not an FTP scheme; use ftp:// or ftps://')
+  }
+
+  if parsed.host == nil or parsed.host == '' {
+    raise ValueError('no host in ${address}')
+  }
+
+  return {
+    scheme,
+    host: parsed.host,
+    port: parsed.port or SCHEMES[scheme].port,
+    implicit: SCHEMES[scheme].implicit,
+    username: parsed.username == nil ? nil : url.decode(parsed.username),
+    password: parsed.password == nil ? nil : url.decode(parsed.password),
+    path: url_path(parsed.path),
+  }
+}
+
+/**
+ * The file a URL's path names, as RFC 1738 reads it: relative to the
+ * directory a login starts in, unless it starts with `%2F`, which makes
+ * it absolute. `nil` when the URL names no file.
+ *
+ * ```zuri
+ * import ftp.client
+ *
+ * echo client.url_path('/reports/q3.csv')
+ * echo client.url_path('/%2Fvar/log/ftp.log')
+ * ```
+ *
+ * ```console
+ * reports/q3.csv
+ * /var/log/ftp.log
+ * ```
+ *
+ * @param string path: the path of a URL, still percent-encoded.
+ * @returns ?string
+ */
+def url_path(path: string) {
+  var rest = path.starts_with('/') ? path[1, path.length()] : path
+
+  if rest == '' {
+    return nil
+  }
+
+  if rest.upper().starts_with('%2F') {
+    return '/' + url.decode(rest[3, rest.length()])
+  }
+
+  return url.decode(rest)
+}

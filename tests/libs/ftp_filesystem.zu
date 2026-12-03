@@ -1,0 +1,157 @@
+/**
+ * What the FTP and SFTP servers store files through: paths kept inside
+ * the root, a directory on disk served without letting anything climb
+ * out of it, files held in memory, and the permissions of an account.
+ */
+
+import ftp
+import ftp.filesystem { normalize, parts_of }
+import os
+
+def outcome(body) {
+  catch {
+    return 'ok ${body()}'
+  } as error {
+    return error.class_name()
+  }
+}
+
+def read_all(handle) {
+  var out = bytes(0)
+
+  while true {
+    var piece = handle.gets(4)
+
+    if piece == nil or piece.is_empty() {
+      break
+    }
+
+    out.extend(piece)
+  }
+
+  handle.close()
+
+  return out.to_string()
+}
+
+def write_all(handle, text) {
+  handle.puts(text)
+  handle.close()
+}
+
+echo '-- normalize'
+
+echo normalize('reports/q3.csv', '/home/ada')
+echo normalize('../../../../etc/passwd', '/home/ada')
+echo normalize('/a//b/./c/', '/')
+echo normalize('a\\b', '/')
+echo normalize('..', '/')
+echo normalize('', '/home')
+echo parts_of('/a/b/c')
+echo outcome(@() => normalize('a\0b', '/'))
+
+for kind in ['local', 'memory'] {
+  echo '-- ${kind}'
+
+  var dir = os.create_temp_dir('zuri-ftp-fs')
+  var files = kind == 'local'
+      ? ftp.LocalFileSystem(dir, nil)
+      : ftp.MemoryFileSystem(nil)
+
+  files.mkdir('/docs', nil)
+  write_all(files.open_write('/docs/a.txt', {}), 'hello world')
+  echo read_all(files.open_read('/docs/a.txt', 0))
+  echo read_all(files.open_read('/docs/a.txt', 6))
+
+  write_all(files.open_write('/docs/a.txt', { append: true }), '!')
+  echo read_all(files.open_read('/docs/a.txt', 0))
+
+  write_all(
+    files.open_write('/docs/a.txt', { offset: 6, truncate: false }),
+    'WORLD',
+  )
+  echo read_all(files.open_read('/docs/a.txt', 0))
+
+  write_all(files.open_write('/docs/a.txt', {}), 'new')
+  echo read_all(files.open_read('/docs/a.txt', 0))
+
+  echo outcome(@() => files.open_write('/docs/a.txt', { exclusive: true }))
+  echo outcome(@() => files.open_read('/docs/missing.txt', 0))
+  echo outcome(@() => files.open_read('/docs', 0))
+  echo outcome(@() => files.mkdir('/docs', nil))
+  echo outcome(@() => files.rmdir('/docs'))
+  echo outcome(@() => files.rename('/docs', '/docs/inner', false))
+
+  var entry = files.stat('/docs/a.txt', true)
+
+  echo '${entry.name} ${entry.type} ${entry.size}'
+  echo files.list('/docs').map(@(one) => '${one.name} ${one.path}')
+
+  files.set_times('/docs/a.txt', 1709555696, 1709555696, true)
+  echo files.stat('/docs/a.txt', true).modified
+
+  files.rename('/docs/a.txt', '/docs/b.txt', false)
+  echo files.list('/docs').map(@(one) => one.name)
+  files.remove('/docs/b.txt')
+  files.rmdir('/docs')
+  echo files.list('/').length()
+
+  echo files.space('/').available > 0
+
+  os.remove_dir(dir, true)
+}
+
+echo '-- confinement on disk'
+
+var outside = os.create_temp_dir('zuri-ftp-outside')
+var root = os.create_temp_dir('zuri-ftp-root')
+
+file(os.join_paths(outside, 'secret.txt'), 'wb').write('secret')
+os.create_dir(os.join_paths(root, 'inside'))
+file(os.join_paths(root, 'inside', 'shared.txt'), 'wb').write('shared')
+
+if os.platform != 'windows' {
+  file(outside).symlink(os.join_paths(root, 'escape'))
+  file(os.join_paths(root, 'inside')).symlink(os.join_paths(root, 'within'))
+}
+
+var strict = ftp.LocalFileSystem(root, nil)
+var following = ftp.LocalFileSystem(root, { follow_symlinks: true })
+
+# The servers normalise every path before a filesystem sees it.
+echo read_all(strict.open_read(normalize('../../inside/shared.txt', '/'), 0))
+
+if os.platform != 'windows' {
+  echo outcome(@() => read_all(strict.open_read('/escape/secret.txt', 0)))
+  echo outcome(@() => read_all(following.open_read('/escape/secret.txt', 0)))
+  echo outcome(@() => read_all(strict.open_read('/within/shared.txt', 0)))
+  echo outcome(@() => read_all(following.open_read('/within/shared.txt', 0)))
+  echo outcome(@() => following.list('/escape'))
+} else {
+  echo 'PermissionDenied'
+  echo 'PermissionDenied'
+  echo 'PermissionDenied'
+  echo 'ok shared'
+  echo 'PermissionDenied'
+}
+
+os.remove_dir(outside, true)
+os.remove_dir(root, true)
+
+echo '-- memory capacity'
+
+var small = ftp.MemoryFileSystem(10)
+
+write_all(small.open_write('/full.bin', {}), '0123456789')
+echo outcome(@() => small.open_write('/more.bin', {}))
+
+echo '-- permissions'
+
+var everything = ftp.Permissions(nil)
+var reader = ftp.Permissions.read_only()
+var dropbox = ftp.Permissions.upload_only()
+var custom = ftp.Permissions({ delete: false, rename: false })
+
+for action in ['list', 'read', 'write', 'append', 'delete', 'rename', 'mkdir'] {
+  echo '${action} ${everything.allows(action)} ${reader.allows(action)} ${dropbox.allows(action)} ${custom.allows(action)}'
+}

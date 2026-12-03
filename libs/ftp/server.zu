@@ -1,0 +1,3044 @@
+/**
+ * @module server
+ *
+ * The FTP and FTPS server.
+ *
+ * `FtpServer` runs the protocol and serves files from a `FileSystem`.
+ * Who may log in, what they see and what they may do is decided by
+ * your handlers and by the `Permissions` each session is given.
+ *
+ * ```zuri,ignore
+ * import ftp { FtpServer, LocalFileSystem, Permissions }
+ *
+ * var server = FtpServer({ host: '0.0.0.0', port: 21, passive_ports: [50000, 50100] })
+ *
+ * server.use_tls(file('cert.pem').read(), file('key.pem').read())
+ *
+ * server.on_auth(@(session, credentials) {
+ *   if !accounts.verify(credentials.username, credentials.password) {
+ *     return { code: 530, message: 'Login incorrect.' }
+ *   }
+ *
+ *   session.filesystem = LocalFileSystem('/srv/ftp/${credentials.username}', nil)
+ *   session.permissions = Permissions({ delete: false })
+ * })
+ *
+ * server.listen()
+ * ```
+ *
+ * A handler that returns nothing accepts. One that returns `false` or
+ * `{ code, message }` refuses, and one that raises an error counts as a
+ * failure on the server's side, which the client is told is
+ * temporary.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import bcrypt
+import compress.checksum
+import compress.zlib
+import crypto
+import hash
+import io
+import net
+import net.tls
+import os
+
+import ._text { LineEndings }
+import ._time
+import .control { ControlConnection }
+import .entry { Entry }
+import .errors { * }
+import .filesystem { normalize, parts_of, Permissions }
+import .listing
+import .transfer { TransferRecord }
+
+# Bad commands in a row before the connection is dropped.
+var MAX_ERRORS = 10
+
+var _CHUNK = 65536
+
+# The facts MLSD and MLST send unless the client chooses others.
+var _DEFAULT_FACTS = [
+  'type',
+  'size',
+  'sizd',
+  'modify',
+  'perm',
+  'unique',
+  'unix.mode',
+  'unix.owner',
+  'unix.group',
+]
+
+var _ALL_FACTS = [
+  'type',
+  'size',
+  'sizd',
+  'modify',
+  'create',
+  'perm',
+  'unique',
+  'unix.mode',
+  'unix.owner',
+  'unix.group',
+]
+
+var _HASHES = ['SHA-256', 'SHA-512', 'SHA-1', 'MD5', 'CRC32']
+
+# Commands that work before a login.
+var _BEFORE_LOGIN = [
+  'USER',
+  'PASS',
+  'ACCT',
+  'AUTH',
+  'PBSZ',
+  'PROT',
+  'FEAT',
+  'HELP',
+  'NOOP',
+  'QUIT',
+  'OPTS',
+  'HOST',
+  'LANG',
+  'CLNT',
+  'SYST',
+  'CCC',
+  'ADAT',
+  'MIC',
+  'CONF',
+  'ENC',
+  'REIN',
+]
+
+/**
+ * One connection, and everything known about it.
+ *
+ * Handlers are given this. `filesystem`, `home` and `permissions` are
+ * what `on_auth` sets to decide what an account sees; `state` is an
+ * empty dictionary for the handlers' own use, kept as long as the
+ * connection.
+ *
+ * @printable
+ */
+class FtpSession {
+
+  /**
+   * @param string peer: the client's IP address.
+   * @param string local: the server's own address on this connection.
+   */
+  @new(peer: string, local: string) {
+    self.peer = peer
+    self.local = local
+    self.secure = false
+    self.data_protected = false
+    self.username = nil
+    self.authenticated = false
+    self.anonymous = false
+    self.filesystem = nil
+    self.home = '/'
+    self.cwd = '/'
+    self.permissions = Permissions(nil)
+    self.host = nil
+    self.client_name = nil
+    self.state = {}
+    self.binary = true
+    self.compress = false
+    self.restart = 0
+    self.rename_from = nil
+    self.facts = _DEFAULT_FACTS
+    self.hash = 'SHA-256'
+    self.epsv_all = false
+    self.protection_size = nil
+    self.client_tls = false
+    self.login_failures = 0
+    self.tls_config = nil
+    self.data_listener = nil
+    self.data_target = nil
+  }
+
+  /**
+   * Whether the client has logged in.
+   *
+   * @returns bool
+   */
+  is_authenticated() {
+    return self.authenticated
+  }
+
+  /**
+   * Turns a path the client sent into a normalised path in the
+   * filesystem's tree, relative to the current directory.
+   *
+   * @param ?string path
+   * @returns string
+   */
+  resolve(path: ?string) {
+    if path == nil or path == '' {
+      return self.cwd
+    }
+
+    return normalize(path, self.cwd)
+  }
+
+  # Everything a login set, cleared by REIN and by AUTH.
+  reset() {
+    self.username = nil
+    self.authenticated = false
+    self.anonymous = false
+    self.filesystem = nil
+    self.home = '/'
+    self.cwd = '/'
+    self.permissions = Permissions(nil)
+    self.restart = 0
+    self.rename_from = nil
+
+    return self
+  }
+
+  to_string() {
+    return '<FtpSession ${self.peer} ${self.username or '-'}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# A handler's answer, normalised. Nothing or `true` accepts; `false`
+# refuses with the default; a dict carries the code and message.
+def _verdict(result, refused_code: number, refused_text: string) {
+  if result == nil or result == true {
+    return { ok: true }
+  }
+
+  if result == false {
+    return { ok: false, code: refused_code, message: refused_text }
+  }
+
+  if is_dict(result) {
+    return {
+      ok: false,
+      code: result.get('code', refused_code),
+      message: result.get('message', refused_text),
+    }
+  }
+
+  return { ok: true }
+}
+
+# Splits `LIST -la some/dir` into its options and its path.
+def _list_argument(argument: string) {
+  var rest = argument.trim()
+  var options = ''
+
+  while rest.starts_with('-') {
+    var space = rest.index_of(' ')
+
+    options += space > -1 ? rest[1, space] : rest[1, rest.length()]
+    rest = space > -1 ? rest[space + 1, rest.length()].ltrim() : ''
+  }
+
+  return { options, path: rest }
+}
+
+def _quote(path: string) {
+  return '"${path.replace('"', '""')}"'
+}
+
+/**
+ * The receiving side of FTP and FTPS.
+ *
+ * @printable
+ */
+class FtpServer {
+
+  /**
+   * | Option | Default | What it does |
+   * | - | - | - |
+   * | `host` | `127.0.0.1` | The address to bind to |
+   * | `port` | `21` | The port to bind to |
+   * | `banner` | `Zuri FTP` | Text for the greeting |
+   * | `timeout` | `300000` | Milliseconds a client can stay silent |
+   * | `data_timeout` | `60000` | Milliseconds a data connection can stay silent, or take to open |
+   * | `passive_ports` | any | `[first, last]`, the ports passive mode listens on |
+   * | `passive_address` | the server's address | The address passive replies give: text, or a function of the session for one that depends on the client |
+   * | `active` | `true` | Allow active mode (`PORT`, `EPRT`) |
+   * | `allow_fxp` | `false` | Allow data connections to and from addresses other than the client's, for server-to-server transfers |
+   * | `implicit_tls` | `false` | TLS from the first byte, as on port 990 |
+   * | `require_tls` | `true` | Refuse logins and data on unencrypted connections, once TLS is configured |
+   * | `require_tls_reuse` | `true` | Require each TLS data connection to resume the control connection's session |
+   * | `plaintext_password` | `false` | Accept passwords on unencrypted connections |
+   * | `anonymous` | none | A `FileSystem` for anonymous logins, read-only unless `anonymous_permissions` says otherwise |
+   * | `anonymous_permissions` | read-only | The `Permissions` of anonymous sessions |
+   * | `max_login_attempts` | `3` | Failed logins before the connection is dropped |
+   * | `login_delay` | `1000` | Milliseconds to wait before answering a failed login |
+   * | `max_upload` | none | The largest upload, in bytes |
+   * | `rate_limit` | none | Bytes per second for each session's transfers |
+   * | `compression` | `true` | Offer `MODE Z` |
+   *
+   * @param ?dict options
+   */
+  @new(options: ?dict) {
+    var given = options == nil ? {} : options
+
+    self.host = given.get('host', '127.0.0.1')
+    self.port = given.get('port', 21)
+    self.banner = given.get('banner', 'Zuri FTP')
+    self.timeout = given.get('timeout', 300000)
+    self.data_timeout = given.get('data_timeout', 60000)
+    self.passive_ports = given.get('passive_ports', nil)
+    self.passive_address = given.get('passive_address', nil)
+    self.active = given.get('active', true)
+    self.allow_fxp = given.get('allow_fxp', false)
+    self.implicit_tls = given.get('implicit_tls', false)
+    self.require_tls = given.get('require_tls', true)
+    self.require_tls_reuse = given.get('require_tls_reuse', true)
+    self.plaintext_password = given.get('plaintext_password', false)
+    self.anonymous = given.get('anonymous', nil)
+    self.anonymous_permissions = given.get(
+      'anonymous_permissions',
+      Permissions.read_only(),
+    )
+    self.max_login_attempts = given.get('max_login_attempts', 3)
+    self.login_delay = given.get('login_delay', 1000)
+    self.max_upload = given.get('max_upload', nil)
+    self.rate_limit = given.get('rate_limit', nil)
+    self.compression = given.get('compression', true)
+
+    self._users = {}
+    self._tls = nil
+    self._listener = nil
+    self._acceptor = nil
+    self._running = false
+
+    self._on_connect = nil
+    self._on_auth = nil
+    self._on_command = nil
+    self._on_host = nil
+    self._on_transfer = nil
+    self._on_change = nil
+    self._on_close = nil
+    self._on_error = nil
+  }
+
+  /**
+   * Called with the session when a connection opens. Refusing closes it
+   * with `421` before the greeting.
+   *
+   * @param function(1) handler
+   * @returns FtpServer itself.
+   */
+  on_connect(handler) {
+    self._on_connect = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session and the credentials, `username`,
+   * `password` and `account`, when a client logs in.
+   *
+   * To accept, set `session.filesystem`, and optionally `home` and
+   * `permissions`, and return nothing. Without this handler, only
+   * accounts added with `add_user()` and anonymous logins can log in.
+   *
+   * @param function(2) handler
+   * @returns FtpServer itself.
+   */
+  on_auth(handler) {
+    self._on_auth = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session, the command and its argument before the
+   * server handles a command, for adding `SITE` commands or changing
+   * how any command behaves.
+   *
+   * Returning nothing lets the server handle the command. Returning
+   * `{ code, message }` answers it instead, and `message` can be a
+   * list for a reply of several lines.
+   *
+   * @param function(3) handler
+   * @returns FtpServer itself.
+   */
+  on_command(handler) {
+    self._on_command = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session and the name a client sent with `HOST`
+   * (RFC 7151), before it logs in. Use it to pick a different site, by
+   * setting `session.filesystem` or `session.state`. Refusing answers
+   * `504`.
+   *
+   * @param function(2) handler
+   * @returns FtpServer itself.
+   */
+  on_host(handler) {
+    self._on_host = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session and a `TransferRecord` after each upload
+   * and download, finished or not.
+   *
+   * @param function(2) handler
+   * @returns FtpServer itself.
+   */
+  on_transfer(handler) {
+    self._on_transfer = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session and a description of each change a client
+   * makes besides uploading: `{ action, path }`, with `to` for a rename.
+   * `action` is `delete`, `rename`, `mkdir`, `rmdir`, `chmod`,
+   * `set_times` or `link`.
+   *
+   * @param function(2) handler
+   * @returns FtpServer itself.
+   */
+  on_change(handler) {
+    self._on_change = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session when a connection closes, however it
+   * closed.
+   *
+   * @param function(1) handler
+   * @returns FtpServer itself.
+   */
+  on_close(handler) {
+    self._on_close = handler
+
+    return self
+  }
+
+  /**
+   * Called with an error and the session when something fails inside
+   * the server.
+   *
+   * @param function(2) handler
+   * @returns FtpServer itself.
+   */
+  on_error(handler) {
+    self._on_error = handler
+
+    return self
+  }
+
+  /**
+   * Adds an account, for servers with a handful of users. The password
+   * is kept as a bcrypt hash.
+   *
+   * @param string username
+   * @param string password
+   * @param dict options: `filesystem`, the `FileSystem` to serve, and
+   *    optionally `home` and `permissions`.
+   * @returns FtpServer itself.
+   */
+  add_user(username: string, password: string, options: dict) {
+    if options.get('filesystem', nil) == nil {
+      raise ValueError('add_user() needs a filesystem for ${username}')
+    }
+
+    self._users[username] = {
+      hash: bcrypt.hash(password, nil),
+      filesystem: options.filesystem,
+      home: options.get('home', '/'),
+      permissions: options.get('permissions', Permissions(nil)),
+    }
+
+    return self
+  }
+
+  /**
+   * Turns on TLS with a certificate chain and its key, both in PEM.
+   *
+   * @param string cert_chain
+   * @param string private_key
+   * @returns FtpServer itself.
+   */
+  use_tls(cert_chain: string, private_key: string) {
+    var config = tls.TlsConfig()
+
+    config.set_cert_chain(cert_chain, private_key)
+    self._tls = config
+
+    return self
+  }
+
+  /**
+   * Turns on TLS with a configuration built elsewhere, for client
+   * certificates or one certificate per host name.
+   *
+   * @param TlsConfig config
+   * @returns FtpServer itself.
+   */
+  set_tls_config(config) {
+    self._tls = config
+
+    return self
+  }
+
+  /**
+   * Whether TLS is configured.
+   *
+   * @returns bool
+   */
+  has_tls() {
+    return self._tls != nil
+  }
+
+  /**
+   * Binds the listening socket without accepting anything yet, so the
+   * address is known before the first connection.
+   *
+   * @returns FtpServer itself.
+   */
+  bind() {
+    if self._listener != nil {
+      return self
+    }
+
+    self._listener = net.TcpStream()
+    self._listener.bind(
+      self.host.contains(':')
+          ? '[${self.host}]:${self.port}'
+          : '${self.host}:${self.port}',
+    )
+    self._acceptor = net.Acceptor(self._listener)
+
+    return self
+  }
+
+  /**
+   * The address the server listens on.
+   *
+   * @returns SocketAddr
+   */
+  address() {
+    self.bind()
+
+    return self._listener.local_address()
+  }
+
+  /**
+   * Accepts one connection and serves it to the end.
+   *
+   * @returns FtpServer itself.
+   */
+  accept() {
+    self.bind()
+    self.serve_connection(self._acceptor.wait_for_one())
+
+    return self
+  }
+
+  /**
+   * Serves connections one after another until `close()`. To serve
+   * several at once, use `ftp.pool`.
+   *
+   * @returns FtpServer itself.
+   */
+  listen() {
+    self.bind()
+    self._running = true
+
+    while self._running {
+      var client = nil
+
+      catch {
+        client = self._acceptor.next()
+      } as error {
+        if !self._running {
+          break
+        }
+
+        self._report(error, nil)
+        continue
+      }
+
+      if client != nil {
+        self.serve_connection(client)
+      }
+    }
+
+    return self
+  }
+
+  /**
+   * Stops listening.
+   *
+   * @returns FtpServer itself.
+   */
+  close() {
+    self._running = false
+
+    if self._listener != nil {
+      self._listener.close()
+      self._listener = nil
+      self._acceptor = nil
+    }
+
+    return self
+  }
+
+  /**
+   * Whether the accept loop is running.
+   *
+   * @returns bool
+   */
+  is_listening() {
+    return self._running
+  }
+
+  /**
+   * The reply that turns away a client the pool has no room for.
+   * `ftp.pool` sends it.
+   *
+   * @param TcpStream socket
+   * @param string reason: `busy` or `address`.
+   */
+  static refuse(socket, reason: string) {
+    var message = reason == 'busy'
+        ? '421 Too many users are connected; try again later.\r\n'
+        : '421 Too many connections from your address.\r\n'
+
+    socket.write_all(message)
+  }
+
+  _report(error, session) {
+    if self._on_error == nil {
+      return
+    }
+
+    var callback = self._on_error
+
+    catch {
+      callback(error, session)
+    } as failure {
+      # An error handler that fails has nowhere left to report to.
+    }
+  }
+
+  # A handler held in a field has to be bound to a local before it can
+  # be called, or the call reads as a method on `self`.
+  _call(handler, first) {
+    var callback = handler
+
+    return callback(first)
+  }
+
+  _call2(handler, first, second) {
+    var callback = handler
+
+    return callback(first, second)
+  }
+
+  _call3(handler, first, second, third) {
+    var callback = handler
+
+    return callback(first, second, third)
+  }
+
+  /**
+   * Serves one accepted connection to the end, then closes it.
+   *
+   * @param TcpStream socket
+   * @returns FtpServer itself.
+   */
+  serve_connection(socket) {
+    var peer = 'unknown'
+    var local = self.host
+
+    catch {
+      peer = socket.peer_address().ip().to_string()
+      local = socket.local_address().ip().to_string()
+      socket.set_read_timeout(self.timeout)
+      socket.set_write_timeout(self.timeout)
+      socket.set_urgent_inline(true)
+      socket.set_keepalive(60000)
+    } as error {
+      # A peer that has already gone is served until the first write.
+    }
+
+    var session = FtpSession(peer, local)
+    var connection = nil
+
+    catch {
+      # Each session gets its own TLS session cache, so a data
+      # connection can only resume the session of this control
+      # connection.
+      var config = self._tls == nil ? nil : self._tls.fork()
+
+      session.tls_config = config
+
+      if self.implicit_tls {
+        if config == nil {
+          raise StateError('implicit_tls needs use_tls() first')
+        }
+
+        connection = ControlConnection(
+          tls.TlsStream.accept(socket, config),
+          true,
+          'utf-8',
+        )
+        session.secure = true
+      } else {
+        connection = ControlConnection(socket, false, 'utf-8')
+      }
+
+      self._converse(connection, session)
+    } as error {
+      if !instance_of(error, ConnectionClosed) {
+        self._report(error, session)
+      }
+    }
+
+    self._close_data(session)
+
+    if connection != nil {
+      connection.close()
+    } else {
+      catch {
+        socket.close()
+      } as error {
+        # Already closed.
+      }
+    }
+
+    if self._on_close != nil {
+      catch {
+        self._call(self._on_close, session)
+      } as error {
+        self._report(error, session)
+      }
+    }
+
+    return self
+  }
+
+  _say(connection, code: number, message) {
+    var lines = is_list(message) ? message : '${message}'.split('\n')
+
+    if lines.length() <= 1 {
+      connection.send('${code} ${lines.length() == 0 ? '' : lines[0]}')
+
+      return
+    }
+
+    connection.send('${code}-${lines[0]}')
+
+    iter var index = 1; index < lines.length() - 1; index++ {
+      # A continuation line that starts with digits could be mistaken
+      # for the last line, so it gets a leading space.
+      var line = lines[index]
+
+      connection.send(
+        line.length() > 0 and line[0].is_number() ? ' ' + line : line,
+      )
+    }
+
+    connection.send('${code} ${lines[lines.length() - 1]}')
+  }
+
+  _converse(connection, session) {
+    if self._on_connect != nil {
+      var opening = nil
+
+      catch {
+        opening = _verdict(
+          self._call(self._on_connect, session),
+          421,
+          'Service not available.',
+        )
+      } as error {
+        self._report(error, session)
+        opening = { ok: false, code: 421, message: 'Service not available.' }
+      }
+
+      if !opening.ok {
+        self._say(connection, 421, opening.message)
+
+        return
+      }
+    }
+
+    self._say(connection, 220, self.banner)
+
+    var errors = 0
+
+    while true {
+      var line = nil
+
+      catch {
+        line = connection.read_line()
+      } as error {
+        if error.message.contains('temporarily unavailable') or
+            error.message.contains('timed out') or
+            error.message.contains('os error 35') or
+            error.message.contains('os error 11') {
+          catch {
+            self._say(connection, 421, 'Timeout.')
+          } as ignored {
+            # The client is gone.
+          }
+
+          return
+        }
+
+        raise error
+      }
+
+      var trimmed = line.trim()
+
+      if trimmed == '' {
+        continue
+      }
+
+      var space = trimmed.index_of(' ')
+      var verb = (space > -1 ? trimmed[0, space] : trimmed).upper()
+      var argument = space > -1 ? trimmed[space + 1, trimmed.length()] : ''
+
+      if verb == 'QUIT' {
+        self._say(connection, 221, 'Goodbye.')
+
+        return
+      }
+
+      var outcome = nil
+
+      catch {
+        outcome = self._dispatch(connection, session, verb, argument)
+      } as error {
+        if instance_of(error, ConnectionClosed) {
+          raise error
+        }
+
+        if instance_of(error, RemoteError) {
+          self._say(
+            connection,
+            self._code_for(error),
+            self._public_message(error),
+          )
+          outcome = 'error'
+        } else {
+          self._report(error, session)
+          self._say(
+            connection,
+            451,
+            'Requested action aborted: local error in processing.',
+          )
+          outcome = 'error'
+        }
+      }
+
+      if outcome == 'close' {
+        return
+      }
+
+      if outcome == 'error' {
+        errors++
+
+        if errors >= MAX_ERRORS {
+          self._say(connection, 421, 'Too many errors; closing the connection.')
+
+          return
+        }
+      } else {
+        errors = 0
+      }
+    }
+  }
+
+  # The reply code for an error. The server's own errors carry their
+  # code; a filesystem's never do.
+  _code_for(error) {
+    if error.code != nil {
+      return error.code
+    }
+
+    if instance_of(error, QuotaExceeded) {
+      return 552
+    }
+
+    if instance_of(error, NotSupported) {
+      return 502
+    }
+
+    if error.transient {
+      return 450
+    }
+
+    return 550
+  }
+
+  # What a client is told about an error. A filesystem's own message
+  # can carry details of the machine, so only these known messages go
+  # out, with the path as the client gave it.
+  _public_message(error) {
+    if error.code != nil {
+      var text = error.message
+
+      return text[0].upper() +
+          text[1, text.length()] +
+          (text.ends_with('.') ? '' : '.')
+    }
+
+    var path = error.path or ''
+
+    if instance_of(error, NotFound) {
+      return '${path}: No such file or directory.'
+    }
+
+    if instance_of(error, PermissionDenied) {
+      return '${path}: Permission denied.'
+    }
+
+    if instance_of(error, AlreadyExists) {
+      return '${path}: File exists.'
+    }
+
+    if instance_of(error, DirectoryNotEmpty) {
+      return '${path}: Directory not empty.'
+    }
+
+    if instance_of(error, QuotaExceeded) {
+      return '${path}: Insufficient storage space.'
+    }
+
+    if instance_of(error, NotSupported) {
+      return 'Not supported by this server.'
+    }
+
+    return '${path}: Requested action not taken.'
+  }
+
+  _changed(session, action: string, path: string, to: ?string) {
+    if self._on_change == nil {
+      return
+    }
+
+    catch {
+      var event = { action, path }
+
+      if to != nil {
+        event.to = to
+      }
+
+      self._call2(self._on_change, session, event)
+    } as error {
+      self._report(error, session)
+    }
+  }
+
+  _allowed(connection, session, action: string) {
+    if session.permissions.allows(action) {
+      return true
+    }
+
+    self._say(connection, 550, 'Permission denied.')
+
+    return false
+  }
+
+  _dispatch(connection, session, verb: string, argument: string) {
+    if self._on_command != nil {
+      var answer = self._call3(self._on_command, session, verb, argument)
+
+      if answer != nil and is_dict(answer) {
+        self._say(
+          connection,
+          answer.get('code', 200),
+          answer.get('message', 'OK.'),
+        )
+
+        return answer.get('code', 200) >= 400 ? 'error' : nil
+      }
+    }
+
+    if !session.authenticated and !_BEFORE_LOGIN.contains(verb) {
+      self._say(connection, 530, 'Please log in with USER and PASS.')
+
+      return 'error'
+    }
+
+    if verb != 'RNTO' and
+        verb != 'REST' and
+        session.rename_from != nil and
+        verb != 'RNFR' {
+      session.rename_from = nil
+    }
+
+    if verb == 'USER' {
+      return self._do_user(connection, session, argument)
+    }
+
+    if verb == 'PASS' {
+      return self._do_pass(connection, session, argument)
+    }
+
+    if verb == 'ACCT' {
+      self._say(connection, 202, 'Account not necessary.')
+
+      return nil
+    }
+
+    if verb == 'AUTH' {
+      return self._do_auth(connection, session, argument)
+    }
+
+    if verb == 'PBSZ' {
+      if !session.secure {
+        self._say(connection, 503, 'PBSZ needs a TLS connection first.')
+
+        return 'error'
+      }
+
+      session.protection_size = 0
+      self._say(connection, 200, 'PBSZ=0')
+
+      return nil
+    }
+
+    if verb == 'PROT' {
+      return self._do_prot(connection, session, argument)
+    }
+
+    if verb == 'CCC' {
+      self._say(connection, 534, 'Request denied for policy reasons.')
+
+      return 'error'
+    }
+
+    if verb == 'ADAT' or verb == 'MIC' or verb == 'CONF' or verb == 'ENC' {
+      self._say(connection, 502, 'Command not implemented.')
+
+      return 'error'
+    }
+
+    if verb == 'FEAT' {
+      self._say(connection, 211, self._features(session))
+
+      return nil
+    }
+
+    if verb == 'OPTS' {
+      return self._do_opts(connection, session, argument)
+    }
+
+    if verb == 'HOST' {
+      return self._do_host(connection, session, argument)
+    }
+
+    if verb == 'LANG' {
+      if argument == '' or argument.upper().starts_with('EN') {
+        self._say(connection, 200, 'Using EN.')
+
+        return nil
+      }
+
+      self._say(connection, 504, 'Unsupported language.')
+
+      return 'error'
+    }
+
+    if verb == 'CLNT' {
+      session.client_name = argument
+      self._say(connection, 200, 'Noted.')
+
+      return nil
+    }
+
+    if verb == 'SYST' {
+      self._say(connection, 215, 'UNIX Type: L8')
+
+      return nil
+    }
+
+    if verb == 'NOOP' {
+      self._say(connection, 200, 'NOOP ok.')
+
+      return nil
+    }
+
+    if verb == 'HELP' {
+      return self._do_help(connection, argument)
+    }
+
+    if verb == 'REIN' {
+      self._close_data(session)
+      session.reset()
+      self._say(connection, 220, self.banner)
+
+      return nil
+    }
+
+    if verb == 'PWD' or verb == 'XPWD' {
+      self._say(
+        connection,
+        257,
+        '${_quote(session.cwd)} is the current directory.',
+      )
+
+      return nil
+    }
+
+    if verb == 'CWD' or verb == 'XCWD' {
+      return self._do_cwd(
+        connection,
+        session,
+        session.resolve(argument == '' ? session.home : argument),
+      )
+    }
+
+    if verb == 'CDUP' or verb == 'XCUP' {
+      return self._do_cwd(connection, session, session.resolve('..'))
+    }
+
+    if verb == 'SMNT' {
+      self._say(connection, 502, 'SMNT not implemented.')
+
+      return 'error'
+    }
+
+    if verb == 'TYPE' {
+      return self._do_type(connection, session, argument)
+    }
+
+    if verb == 'STRU' {
+      if argument.upper() == 'F' {
+        self._say(connection, 200, 'Structure set to F.')
+
+        return nil
+      }
+
+      self._say(connection, 504, 'Only file structure is supported.')
+
+      return 'error'
+    }
+
+    if verb == 'MODE' {
+      return self._do_mode(connection, session, argument)
+    }
+
+    if verb == 'ALLO' {
+      self._say(connection, 202, 'No storage allocation necessary.')
+
+      return nil
+    }
+
+    if verb == 'PASV' or verb == 'EPSV' or verb == 'LPSV' or verb == 'CPSV' {
+      return self._do_passive(connection, session, verb, argument)
+    }
+
+    if verb == 'PORT' or verb == 'EPRT' or verb == 'LPRT' {
+      return self._do_active(connection, session, verb, argument)
+    }
+
+    if verb == 'SSCN' {
+      return self._do_sscn(connection, session, argument)
+    }
+
+    if verb == 'REST' {
+      var offset = argument.trim()
+
+      if !offset.is_number() {
+        self._say(connection, 501, 'REST needs a number of bytes.')
+
+        return 'error'
+      }
+
+      session.restart = offset.to_number()
+      self._say(
+        connection,
+        350,
+        'Restarting at ${session.restart}. Send STOR or RETR.',
+      )
+
+      return nil
+    }
+
+    if verb == 'RETR' {
+      return self._do_retr(connection, session, session.resolve(argument))
+    }
+
+    if verb == 'STOR' or verb == 'APPE' or verb == 'STOU' {
+      return self._do_store(connection, session, verb, argument)
+    }
+
+    if verb == 'LIST' or verb == 'NLST' or verb == 'MLSD' {
+      return self._do_list(connection, session, verb, argument)
+    }
+
+    if verb == 'MLST' {
+      return self._do_mlst(connection, session, argument)
+    }
+
+    if verb == 'STAT' {
+      return self._do_stat(connection, session, argument)
+    }
+
+    if verb == 'SIZE' {
+      return self._do_size(connection, session, session.resolve(argument))
+    }
+
+    if verb == 'MDTM' {
+      return self._do_mdtm(connection, session, argument)
+    }
+
+    if verb == 'MFMT' or verb == 'MFCT' {
+      return self._do_mfmt(connection, session, verb, argument)
+    }
+
+    if verb == 'MFF' {
+      return self._do_mff(connection, session, argument)
+    }
+
+    if verb == 'DELE' {
+      if !self._allowed(connection, session, 'delete') {
+        return 'error'
+      }
+
+      var path = session.resolve(argument)
+
+      session.filesystem.remove(path)
+      self._changed(session, 'delete', path, nil)
+      self._say(connection, 250, 'Deleted ${argument}.')
+
+      return nil
+    }
+
+    if verb == 'RMD' or verb == 'XRMD' {
+      if !self._allowed(connection, session, 'rmdir') {
+        return 'error'
+      }
+
+      var path = session.resolve(argument)
+
+      session.filesystem.rmdir(path)
+      self._changed(session, 'rmdir', path, nil)
+      self._say(connection, 250, 'Removed ${argument}.')
+
+      return nil
+    }
+
+    if verb == 'MKD' or verb == 'XMKD' {
+      if !self._allowed(connection, session, 'mkdir') {
+        return 'error'
+      }
+
+      var path = session.resolve(argument)
+
+      session.filesystem.mkdir(path, nil)
+      self._changed(session, 'mkdir', path, nil)
+      self._say(connection, 257, '${_quote(path)} created.')
+
+      return nil
+    }
+
+    if verb == 'RNFR' {
+      if !self._allowed(connection, session, 'rename') {
+        return 'error'
+      }
+
+      var path = session.resolve(argument)
+
+      session.filesystem.stat(path, false)
+      session.rename_from = path
+      self._say(connection, 350, 'Ready for RNTO.')
+
+      return nil
+    }
+
+    if verb == 'RNTO' {
+      if session.rename_from == nil {
+        self._say(connection, 503, 'RNFR first.')
+
+        return 'error'
+      }
+
+      var from = session.rename_from
+      var to = session.resolve(argument)
+
+      session.rename_from = nil
+      session.filesystem.rename(from, to, true)
+      self._changed(session, 'rename', from, to)
+      self._say(connection, 250, 'Renamed.')
+
+      return nil
+    }
+
+    if verb == 'ABOR' {
+      self._close_data(session)
+      self._say(connection, 225, 'No transfer to abort.')
+
+      return nil
+    }
+
+    if verb == 'AVBL' {
+      var space = session.filesystem.space(session.resolve(argument))
+
+      self._say(connection, 213, '${space.available}')
+
+      return nil
+    }
+
+    if verb == 'HASH' {
+      return self._do_hash(connection, session, argument)
+    }
+
+    if ['XMD5', 'XSHA1', 'XSHA256', 'XSHA512', 'XCRC'].contains(verb) {
+      return self._do_xhash(connection, session, verb, argument)
+    }
+
+    if verb == 'SITE' {
+      return self._do_site(connection, session, argument)
+    }
+
+    self._say(connection, 502, '${verb} not understood.')
+
+    return 'error'
+  }
+
+  _features(session) {
+    var lines = ['Features:']
+
+    if self._tls != nil {
+      lines = lines + [' AUTH TLS', ' PBSZ', ' PROT']
+    }
+
+    lines = lines +
+        [
+          ' EPRT',
+          ' EPSV',
+          ' MDTM',
+          ' MFMT',
+          ' MFF modify;UNIX.mode;',
+          ' SIZE',
+          ' REST STREAM',
+          ' TVFS',
+          ' UTF8',
+          ' LANG EN*',
+          ' HOST',
+          ' CLNT',
+          ' AVBL',
+          ' XCRC',
+          ' XMD5',
+          ' XSHA1',
+          ' XSHA256',
+          ' XSHA512',
+        ]
+
+    var hashes = ''
+
+    for name in _HASHES {
+      hashes += name == session.hash ? '${name}*;' : '${name};'
+    }
+
+    lines.append(' HASH ${hashes}')
+
+    var facts = ''
+
+    for fact in _ALL_FACTS {
+      facts += session.facts.contains(fact) ? '${fact}*;' : '${fact};'
+    }
+
+    lines.append(' MLST ${facts}')
+
+    if self.compression {
+      lines.append(' MODE Z')
+    }
+
+    if self.allow_fxp and self._tls != nil {
+      lines = lines + [' SSCN', ' CPSV']
+    }
+
+    lines.append('End')
+
+    return lines
+  }
+
+  _do_help(connection, argument: string) {
+    if argument.upper() == 'SITE' {
+      self._say(connection, 214, [
+        'SITE commands:',
+        ' CHMOD UTIME SYMLINK HELP',
+        'End.',
+      ])
+
+      return nil
+    }
+
+    self._say(connection, 214, [
+      'The following commands are recognised:',
+      ' USER PASS ACCT CWD XCWD CDUP XCUP REIN QUIT PORT PASV EPRT EPSV LPRT LPSV',
+      ' TYPE STRU MODE RETR STOR STOU APPE ALLO REST RNFR RNTO ABOR DELE RMD XRMD',
+      ' MKD XMKD PWD XPWD LIST NLST MLSD MLST SITE SYST STAT HELP NOOP FEAT OPTS',
+      ' AUTH PBSZ PROT HOST LANG CLNT SIZE MDTM MFMT MFF HASH AVBL XCRC XMD5 XSHA1',
+      ' XSHA256 XSHA512 SSCN CPSV',
+      'Help OK.',
+    ])
+
+    return nil
+  }
+
+  _do_user(connection, session, argument: string) {
+    if session.authenticated {
+      self._say(
+        connection,
+        530,
+        'Already logged in; use REIN to change the user.',
+      )
+
+      return 'error'
+    }
+
+    var name = argument.trim()
+    var anonymous = (name.lower() == 'anonymous' or name.lower() == 'ftp') and
+        self.anonymous != nil
+
+    if !session.secure and !anonymous and !self.plaintext_password {
+      if self._tls != nil and self.require_tls {
+        self._say(connection, 530, 'Use AUTH TLS before logging in.')
+      } else if self._tls == nil {
+        self._say(
+          connection,
+          530,
+          'This server does not accept passwords on unencrypted connections.',
+        )
+      } else {
+        session.username = name
+        self._say(connection, 331, 'Password required for ${name}.')
+
+        return nil
+      }
+
+      return 'error'
+    }
+
+    session.username = name
+    session.anonymous = anonymous
+    self._say(
+      connection,
+      331,
+      anonymous
+          ? 'Anonymous login ok; send your address as the password.'
+          : 'Password required for ${name}.',
+    )
+
+    return nil
+  }
+
+  _do_pass(connection, session, argument: string) {
+    if session.username == nil {
+      self._say(connection, 503, 'USER first.')
+
+      return 'error'
+    }
+
+    if session.authenticated {
+      self._say(connection, 230, 'Already logged in.')
+
+      return nil
+    }
+
+    var accepted = false
+
+    if session.anonymous {
+      session.filesystem = self.anonymous
+      session.permissions = self.anonymous_permissions
+      session.home = '/'
+      accepted = true
+    } else if self._on_auth != nil {
+      var verdict = nil
+
+      catch {
+        verdict = _verdict(
+          self._call2(self._on_auth, session, {
+            username: session.username,
+            password: argument,
+            account: nil,
+          }),
+          530,
+          'Login incorrect.',
+        )
+      } as error {
+        self._report(error, session)
+        self._say(connection, 421, 'Service not available; try again later.')
+
+        return 'close'
+      }
+
+      accepted = verdict.ok
+
+      if !accepted {
+        return self._login_failed(
+          connection,
+          session,
+          verdict.code,
+          verdict.message,
+        )
+      }
+    } else if self._users.contains(session.username) {
+      var user = self._users[session.username]
+
+      accepted = bcrypt.compare(argument, user.hash)
+
+      if accepted {
+        session.filesystem = user.filesystem
+        session.home = user.home
+        session.permissions = user.permissions
+      }
+    }
+
+    if !accepted {
+      return self._login_failed(connection, session, 530, 'Login incorrect.')
+    }
+
+    if session.filesystem == nil {
+      self._report(
+        StateError('no filesystem was set for ${session.username}'),
+        session,
+      )
+      self._say(connection, 451, 'The account has nothing to serve.')
+      session.reset()
+
+      return 'error'
+    }
+
+    session.authenticated = true
+    session.home = normalize(session.home, '/')
+    session.cwd = session.home
+
+    catch {
+      session.filesystem.stat(session.home, true)
+    } as error {
+      session.cwd = '/'
+    }
+
+    self._say(connection, 230, 'Login successful.')
+
+    return nil
+  }
+
+  _login_failed(connection, session, code: number, message: string) {
+    session.login_failures++
+
+    var name = session.username
+
+    session.reset()
+
+    if self.login_delay > 0 {
+      os.sleep(self.login_delay / 1000)
+    }
+
+    self._say(connection, code, message)
+
+    if session.login_failures >= self.max_login_attempts {
+      self._say(connection, 421, 'Too many failed logins.')
+
+      return 'close'
+    }
+
+    return 'error'
+  }
+
+  _do_auth(connection, session, argument: string) {
+    var mechanism = argument.upper()
+
+    if self._tls == nil {
+      self._say(connection, 502, 'TLS is not available.')
+
+      return 'error'
+    }
+
+    if session.secure {
+      self._say(connection, 503, 'Already using TLS.')
+
+      return 'error'
+    }
+
+    if mechanism != 'TLS' and
+        mechanism != 'SSL' and
+        mechanism != 'TLS-C' and
+        mechanism != 'TLS-P' {
+      self._say(connection, 504, 'Unknown security mechanism ${argument}.')
+
+      return 'error'
+    }
+
+    self._say(connection, 234, 'Proceed with negotiation.')
+
+    var stream = nil
+
+    catch {
+      stream = tls.TlsStream.accept(connection.transport(), session.tls_config)
+    } as error {
+      raise ConnectionClosed('the TLS handshake failed: ${error.message}')
+    }
+
+    connection.upgrade(stream)
+    session.secure = true
+
+    # RFC 4217: AUTH resets everything about a login, and AUTH SSL means
+    # data connections are protected too, as old clients expect.
+    session.reset()
+
+    if mechanism == 'SSL' or mechanism == 'TLS-P' {
+      session.data_protected = true
+    }
+
+    return nil
+  }
+
+  _do_prot(connection, session, argument: string) {
+    if !session.secure {
+      self._say(connection, 503, 'PROT needs a TLS connection first.')
+
+      return 'error'
+    }
+
+    if session.protection_size == nil {
+      self._say(connection, 503, 'PBSZ first.')
+
+      return 'error'
+    }
+
+    var level = argument.upper()
+
+    if level == 'P' {
+      session.data_protected = true
+      self._say(connection, 200, 'Protection level set to P.')
+
+      return nil
+    }
+
+    if level == 'C' {
+      if self.require_tls {
+        self._say(connection, 534, 'Data connections must be encrypted.')
+
+        return 'error'
+      }
+
+      session.data_protected = false
+      self._say(connection, 200, 'Protection level set to C.')
+
+      return nil
+    }
+
+    self._say(connection, 536, 'Only levels C and P are supported.')
+
+    return 'error'
+  }
+
+  _do_opts(connection, session, argument: string) {
+    var space = argument.index_of(' ')
+    var name = (space > -1 ? argument[0, space] : argument).upper()
+    var value = space > -1 ? argument[space + 1, argument.length()].trim() : ''
+
+    if name == 'UTF8' or name == 'UTF-8' {
+      self._say(
+        connection,
+        200,
+        'UTF8 set to ${value == '' ? 'on' : value.lower()}.',
+      )
+
+      return nil
+    }
+
+    if name == 'MLST' {
+      var chosen = []
+
+      for fact in value.lower().split(';') {
+        if _ALL_FACTS.contains(fact) {
+          chosen.append(fact)
+        }
+      }
+
+      session.facts = chosen
+      self._say(
+        connection,
+        200,
+        'MLST OPTS ${';'.join(chosen)}${chosen.is_empty() ? '' : ';'}',
+      )
+
+      return nil
+    }
+
+    if name == 'HASH' {
+      if value == '' {
+        self._say(connection, 200, session.hash)
+
+        return nil
+      }
+
+      if !_HASHES.contains(value.upper()) {
+        self._say(connection, 501, 'Unknown algorithm ${value}.')
+
+        return 'error'
+      }
+
+      session.hash = value.upper()
+      self._say(connection, 200, session.hash)
+
+      return nil
+    }
+
+    if name == 'MODE' {
+      self._say(connection, 200, 'MODE Z parameters set.')
+
+      return nil
+    }
+
+    self._say(connection, 501, 'Option ${name} not understood.')
+
+    return 'error'
+  }
+
+  _do_host(connection, session, argument: string) {
+    if session.authenticated or session.username != nil {
+      self._say(connection, 503, 'HOST must come before USER.')
+
+      return 'error'
+    }
+
+    var name = argument.trim()
+
+    if self._on_host != nil {
+      var verdict = _verdict(
+        self._call2(self._on_host, session, name),
+        504,
+        'Unknown host.',
+      )
+
+      if !verdict.ok {
+        self._say(connection, verdict.code, verdict.message)
+
+        return 'error'
+      }
+    }
+
+    session.host = name
+    self._say(connection, 220, 'Host accepted.')
+
+    return nil
+  }
+
+  _do_cwd(connection, session, path: string) {
+    if !self._allowed(connection, session, 'list') {
+      return 'error'
+    }
+
+    var entry = session.filesystem.stat(path, true)
+
+    if !entry.is_dir() {
+      self._say(connection, 550, '${path}: Not a directory.')
+
+      return 'error'
+    }
+
+    session.cwd = path
+    self._say(connection, 250, 'Directory changed to ${path}.')
+
+    return nil
+  }
+
+  _do_type(connection, session, argument: string) {
+    var kind = argument.upper().trim()
+
+    if kind == 'I' or kind == 'L 8' or kind == 'L8' {
+      session.binary = true
+      self._say(connection, 200, 'Switching to Binary mode.')
+
+      return nil
+    }
+
+    if kind == 'A' or kind == 'A N' {
+      session.binary = false
+      self._say(connection, 200, 'Switching to ASCII mode.')
+
+      return nil
+    }
+
+    self._say(connection, 504, 'Type ${argument} not supported.')
+
+    return 'error'
+  }
+
+  _do_mode(connection, session, argument: string) {
+    var mode = argument.upper().trim()
+
+    if mode == 'S' {
+      session.compress = false
+      self._say(connection, 200, 'Mode set to S.')
+
+      return nil
+    }
+
+    if mode == 'Z' and self.compression {
+      session.compress = true
+      self._say(connection, 200, 'Mode set to Z.')
+
+      return nil
+    }
+
+    self._say(connection, 504, 'Mode ${argument} not supported.')
+
+    return 'error'
+  }
+
+  _close_data(session) {
+    var listener = session.data_listener
+
+    if listener != nil {
+      catch {
+        listener.close()
+      } as error {
+        # Already closed.
+      }
+    }
+
+    session.data_listener = nil
+    session.data_target = nil
+  }
+
+  # The address to give in a passive reply.
+  _advertised(session) {
+    var chosen = self.passive_address
+
+    if chosen != nil and !is_string(chosen) {
+      chosen = self._call(chosen, session)
+    }
+
+    return chosen or session.local
+  }
+
+  _listen_passive(session) {
+    var local = session.local
+    var range = self.passive_ports
+    var listener = nil
+
+    if range == nil {
+      listener = net.TcpStream()
+      listener.bind(local.contains(':') ? '[${local}]:0' : '${local}:0')
+
+      return listener
+    }
+
+    # A random place in the range to start from makes the next port hard
+    # to guess, which RFC 2577 asks for.
+    var span = range[1] - range[0] + 1
+    var start = crypto.random_bytes(2)[0] * 256 + crypto.random_bytes(1)[0]
+
+    iter var step = 0; step < span and listener == nil; step++ {
+      var candidate = range[0] + (start + step) % span
+      var attempt = net.TcpStream()
+
+      catch {
+        attempt.bind(
+          local.contains(':')
+              ? '[${local}]:${candidate}'
+              : '${local}:${candidate}',
+        )
+        listener = attempt
+      } as error {
+        # Taken.
+      }
+    }
+
+    if listener == nil {
+      raise RemoteError('no passive port is free', {
+        code: 425,
+        transient: true,
+      })
+    }
+
+    return listener
+  }
+
+  _do_passive(connection, session, verb: string, argument: string) {
+    if verb == 'EPSV' and argument.upper() == 'ALL' {
+      session.epsv_all = true
+      self._say(connection, 200, 'EPSV ALL ok.')
+
+      return nil
+    }
+
+    if session.epsv_all and verb != 'EPSV' {
+      self._say(connection, 503, 'Only EPSV is allowed after EPSV ALL.')
+
+      return 'error'
+    }
+
+    if verb == 'CPSV' and !(self.allow_fxp and self._tls != nil) {
+      self._say(connection, 502, 'CPSV not allowed.')
+
+      return 'error'
+    }
+
+    self._close_data(session)
+
+    var listener = self._listen_passive(session)
+    var port = listener.local_address().port()
+
+    session.data_listener = listener
+    session.client_tls = verb == 'CPSV'
+
+    if verb == 'EPSV' {
+      self._say(connection, 229, 'Entering Extended Passive Mode (|||${port}|)')
+
+      return nil
+    }
+
+    var address = self._advertised(session)
+
+    if address.contains(':') {
+      self._close_data(session)
+      self._say(connection, 425, 'Use EPSV on an IPv6 connection.')
+
+      return 'error'
+    }
+
+    var parts = address.split('.')
+
+    if verb == 'LPSV' {
+      self._say(
+        connection,
+        228,
+        'Entering Long Passive Mode (4,4,${','.join(parts)},2,${port // 256},${port % 256})',
+      )
+
+      return nil
+    }
+
+    self._say(
+      connection,
+      227,
+      'Entering Passive Mode (${','.join(parts)},${port // 256},${port % 256}).',
+    )
+
+    return nil
+  }
+
+  _do_active(connection, session, verb: string, argument: string) {
+    if !self.active {
+      self._say(connection, 502, 'Active mode is turned off; use passive mode.')
+
+      return 'error'
+    }
+
+    if session.epsv_all {
+      self._say(connection, 503, 'Only EPSV is allowed after EPSV ALL.')
+
+      return 'error'
+    }
+
+    var address = nil
+    var port = nil
+
+    catch {
+      if verb == 'PORT' {
+        var numbers = argument.split(',').map(@(n) => n.trim().to_number())
+
+        address = '${numbers[0]}.${numbers[1]}.${numbers[2]}.${numbers[3]}'
+        port = numbers[4] * 256 + numbers[5]
+      } else if verb == 'EPRT' {
+        var fields = argument.split(argument[0])
+
+        address = fields[2]
+        port = fields[3].to_number()
+      } else {
+        var numbers = argument.split(',').map(@(n) => n.trim().to_number())
+
+        if numbers[0] != 4 {
+          raise ValueError('only IPv4 in LPRT')
+        }
+
+        address = '${numbers[2]}.${numbers[3]}.${numbers[4]}.${numbers[5]}'
+        port = numbers[7] * 256 + numbers[8]
+      }
+    } as error {
+      self._say(connection, 501, 'Syntax error in the address.')
+
+      return 'error'
+    }
+
+    if port == nil or port < 1 or port > 65535 {
+      self._say(connection, 501, 'Syntax error in the address.')
+
+      return 'error'
+    }
+
+    # RFC 2577: never connect anywhere but back to the client, and never
+    # to a privileged port, unless FXP is deliberately allowed.
+    if !self.allow_fxp and (address != session.peer or port < 1024) {
+      self._say(connection, 500, 'Illegal ${verb} command.')
+
+      return 'error'
+    }
+
+    self._close_data(session)
+    session.data_target = { address, port }
+    self._say(connection, 200, '${verb} command successful.')
+
+    return nil
+  }
+
+  _do_sscn(connection, session, argument: string) {
+    if !(self.allow_fxp and self._tls != nil) {
+      self._say(connection, 502, 'SSCN not allowed.')
+
+      return 'error'
+    }
+
+    var value = argument.upper()
+
+    if value == 'ON' {
+      session.client_tls = true
+    } else if value == 'OFF' {
+      session.client_tls = false
+    } else if value != '' {
+      self._say(connection, 501, 'SSCN takes ON or OFF.')
+
+      return 'error'
+    }
+
+    self._say(
+      connection,
+      200,
+      'SSCN:${session.client_tls ? 'CLIENT' : 'SERVER'} METHOD',
+    )
+
+    return nil
+  }
+
+  # Opens the data connection a transfer needs, after the 150 reply.
+  _open_data(session) {
+    var socket = nil
+    var listener = session.data_listener
+    var target = session.data_target
+
+    if listener == nil and target == nil {
+      raise RemoteError('Use PORT or PASV first.', {
+        code: 425,
+        transient: true,
+      })
+    }
+
+    if listener != nil {
+      var acceptor = net.Acceptor(listener)
+      var deadline = time() + self.data_timeout / 1000
+
+      while socket == nil and time() < deadline {
+        socket = acceptor.next()
+      }
+
+      self._close_data(session)
+
+      if socket == nil {
+        raise RemoteError('the client did not open the data connection', {
+          code: 425,
+          transient: true,
+        })
+      }
+
+      var from = socket.peer_address().ip().to_string()
+
+      # A data connection from anywhere else is someone trying to take
+      # the transfer over.
+      if from != session.peer and !self.allow_fxp {
+        socket.close()
+        raise RemoteError('the data connection came from the wrong address', {
+          code: 425,
+          transient: true,
+        })
+      }
+    } else {
+      session.data_target = nil
+      socket = net.TcpStream()
+
+      var where = target.address.contains(':')
+          ? '[${target.address}]:${target.port}'
+          : '${target.address}:${target.port}'
+
+      catch {
+        socket.connect(where, self.data_timeout)
+      } as error {
+        raise RemoteError('cannot open the data connection', {
+          code: 425,
+          transient: true,
+        })
+      }
+    }
+
+    socket.set_read_timeout(self.data_timeout)
+    socket.set_write_timeout(self.data_timeout)
+
+    if !session.data_protected {
+      if self._tls != nil and self.require_tls and !session.anonymous {
+        socket.close()
+        raise RemoteError('data connections must be encrypted (PROT P)', {
+          code: 522,
+        })
+      }
+
+      return socket
+    }
+
+    var stream = nil
+
+    catch {
+      if session.client_tls {
+        var client_config = tls.TlsConfig()
+
+        # FXP: the other end is another server, named by nothing the
+        # client sent, so its certificate can't be checked by name.
+        client_config.set_insecure(true)
+        stream = tls.TlsStream.connect(socket, client_config, 'localhost')
+      } else {
+        stream = tls.TlsStream.accept(socket, session.tls_config)
+      }
+    } as error {
+      raise RemoteError('the TLS handshake on the data connection failed', {
+        code: 522,
+      })
+    }
+
+    if self.require_tls_reuse and !session.client_tls and !stream.is_resumed() {
+      catch {
+        stream.close()
+      } as error {
+        # Closed already.
+      }
+
+      raise RemoteError(
+        'the data connection must resume the TLS session of the control connection',
+        { code: 522 },
+      )
+    }
+
+    return stream
+  }
+
+  # Sends what `source` produces over a new data connection, watching
+  # the control connection for ABOR in between. Returns the bytes sent
+  # and whether it finished.
+  _send_data(connection, session, path: string, source) {
+    var stream = self._open_data(session)
+    var ascii = session.binary ? nil : LineEndings(true)
+    var deflate = session.compress ? zlib.ZlibEncoder(6) : nil
+    var poller = net.Poller()
+    var sent = 0
+    var started = time()
+    var finished = true
+
+    poller.add(connection.transport(), 1, net.READABLE)
+
+    catch {
+      while true {
+        var piece = source.gets(_CHUNK)
+
+        if piece == nil or piece.is_empty() {
+          break
+        }
+
+        if ascii != nil {
+          piece = ascii.convert(piece)
+        }
+
+        if deflate != nil {
+          deflate.write(piece)
+          piece = deflate.flush()
+        }
+
+        stream.write_all(piece)
+        sent += piece.length()
+        self._throttle(sent, started)
+
+        if self._interrupted(connection, session, poller, path, sent) {
+          finished = false
+          break
+        }
+      }
+
+      if finished and deflate != nil {
+        stream.write_all(deflate.finish())
+      }
+    } as error {
+      finished = false
+      self._close_stream(stream)
+      raise RemoteError('the data connection failed', {
+        code: 426,
+        path,
+        transient: true,
+      })
+    }
+
+    self._close_stream(stream)
+
+    return { bytes: sent, finished }
+  }
+
+  # Receives a data connection into `sink`.
+  _receive_data(connection, session, path: string, sink, limit: ?number) {
+    var stream = self._open_data(session)
+    var ascii = session.binary ? nil : LineEndings(false)
+    var inflate = session.compress ? zlib.ZlibDecoder(bytes(0)) : nil
+    var poller = net.Poller()
+    var received = 0
+    var written = 0
+    var started = time()
+    var finished = true
+
+    poller.add(connection.transport(), 1, net.READABLE)
+
+    catch {
+      while true {
+        var piece = nil
+
+        catch {
+          piece = stream.read(_CHUNK)
+        } as error {
+          if error.message.contains('close_notify') or
+              error.message.contains('UnexpectedEof') {
+            piece = nil
+          } else {
+            raise error
+          }
+        }
+
+        if piece == nil or piece.is_empty() {
+          break
+        }
+
+        received += piece.length()
+
+        if inflate != nil {
+          piece = inflate.feed(piece, 16 * 1024 * 1024)
+        }
+
+        if ascii != nil {
+          piece = ascii.convert(piece)
+        }
+
+        if limit != nil and written + piece.length() > limit {
+          raise QuotaExceeded('the upload is larger than the server allows', {
+            path,
+          })
+        }
+
+        sink.puts(piece)
+        written += piece.length()
+        self._throttle(received, started)
+
+        if self._interrupted(connection, session, poller, path, written) {
+          finished = false
+          break
+        }
+      }
+
+      if ascii != nil {
+        var tail = ascii.finish()
+
+        if !tail.is_empty() {
+          sink.puts(tail)
+          written += tail.length()
+        }
+      }
+    } as error {
+      self._close_stream(stream)
+
+      if instance_of(error, QuotaExceeded) {
+        raise error
+      }
+
+      raise RemoteError('the data connection failed', {
+        code: 426,
+        path,
+        transient: true,
+      })
+    }
+
+    self._close_stream(stream)
+
+    return { bytes: written, finished }
+  }
+
+  _close_stream(stream) {
+    catch {
+      if instance_of(stream, tls.TlsStream) {
+        stream.shutdown()
+      }
+    } as error {
+      # The client closed first.
+    }
+
+    catch {
+      stream.close()
+    } as error {
+      # Already closed.
+    }
+  }
+
+  # Keeps a session to its share of the bandwidth.
+  _throttle(moved: number, started: number) {
+    if self.rate_limit == nil {
+      return
+    }
+
+    var due = moved / self.rate_limit - (time() - started)
+
+    if due > 0 {
+      os.sleep(due)
+    }
+  }
+
+  # Answers whatever arrived on the control connection mid-transfer.
+  # Returns true when it was ABOR.
+  _interrupted(connection, session, poller, path: string, moved: number) {
+    if !connection.has_buffered() and poller.wait(0).is_empty() {
+      return false
+    }
+
+    var line = connection.read_line().trim()
+    var verb = line.split(' ')[0].upper()
+
+    if verb == 'ABOR' {
+      return true
+    }
+
+    if verb == 'STAT' {
+      self._say(connection, 213, 'Transferring ${path}: ${moved} bytes so far.')
+    } else if verb == 'NOOP' {
+      self._say(connection, 200, 'NOOP ok.')
+    } else {
+      self._say(
+        connection,
+        450,
+        'A transfer is in progress; wait or send ABOR.',
+      )
+    }
+
+    return false
+  }
+
+  _record(session, direction: string, path: string, outcome, started: number) {
+    if self._on_transfer == nil {
+      return
+    }
+
+    catch {
+      self._call2(
+        self._on_transfer,
+        session,
+        TransferRecord({
+          direction,
+          path,
+          bytes: outcome.bytes,
+          started,
+          seconds: time() - started,
+          username: session.anonymous ? nil : session.username,
+          peer: session.peer,
+          protocol: session.secure ? 'ftps' : 'ftp',
+          binary: session.binary,
+          completed: outcome.finished,
+        }),
+      )
+    } as error {
+      self._report(error, session)
+    }
+  }
+
+  _finish(connection, outcome, success: string) {
+    if outcome.finished {
+      self._say(connection, 226, success)
+    } else {
+      self._say(connection, 426, 'Connection closed; transfer aborted.')
+      self._say(connection, 226, 'Abort successful.')
+    }
+  }
+
+  _do_retr(connection, session, path: string) {
+    if !self._allowed(connection, session, 'read') {
+      return 'error'
+    }
+
+    var offset = session.restart
+
+    session.restart = 0
+
+    var entry = session.filesystem.stat(path, true)
+
+    if entry.is_dir() {
+      self._say(connection, 550, '${path}: Is a directory.')
+
+      return 'error'
+    }
+
+    var source = session.filesystem.open_read(path, offset)
+    var started = time()
+
+    self._say(
+      connection,
+      150,
+      'Opening ${session.binary ? 'BINARY' : 'ASCII'} mode data connection for ${path} (${entry.size} bytes).',
+    )
+
+    var outcome = nil
+
+    catch {
+      outcome = self._send_data(connection, session, path, source)
+    } as error {
+      source.close()
+      self._record(session, 'download', path, {
+        bytes: 0,
+        finished: false,
+      }, started)
+      raise error
+    }
+
+    source.close()
+    self._record(session, 'download', path, outcome, started)
+    self._finish(connection, outcome, 'Transfer complete.')
+
+    return nil
+  }
+
+  _do_store(connection, session, verb: string, argument: string) {
+    var offset = session.restart
+
+    session.restart = 0
+
+    var path = nil
+
+    if verb == 'STOU' {
+      var base = argument == '' ? 'upload' : argument
+      var candidate = session.resolve(base)
+      var counter = 1
+
+      while true {
+        catch {
+          session.filesystem.stat(candidate, false)
+          candidate = session.resolve('${base}.${counter}')
+          counter++
+          continue
+        } as error {
+          if !instance_of(error, NotFound) {
+            raise error
+          }
+        }
+
+        break
+      }
+
+      path = candidate
+    } else {
+      path = session.resolve(argument)
+    }
+
+    var appending = verb == 'APPE' or offset > 0
+
+    if !self._allowed(connection, session, appending ? 'append' : 'write') {
+      return 'error'
+    }
+
+    if !appending and !session.permissions.allows('delete') {
+      # Without the right to delete, an upload may not replace a file.
+      catch {
+        session.filesystem.stat(path, false)
+        self._say(connection, 550, '${argument}: File exists.')
+
+        return 'error'
+      } as error {
+        if !instance_of(error, NotFound) {
+          raise error
+        }
+      }
+    }
+
+    var sink = session.filesystem.open_write(path, {
+      append: verb == 'APPE',
+      offset: verb == 'APPE' ? 0 : offset,
+      truncate: offset == 0,
+      exclusive: verb == 'STOU',
+    })
+    var started = time()
+
+    self._say(
+      connection,
+      150,
+      verb == 'STOU' ? 'FILE: ${parts_of(path).last()}' : 'Ok to send data.',
+    )
+
+    var outcome = nil
+    var limit = self.max_upload == nil ? nil : self.max_upload - offset
+
+    catch {
+      outcome = self._receive_data(connection, session, path, sink, limit)
+    } as error {
+      sink.close()
+      self._record(session, 'upload', path, {
+        bytes: 0,
+        finished: false,
+      }, started)
+      raise error
+    }
+
+    sink.close()
+    self._record(session, 'upload', path, outcome, started)
+    self._finish(
+      connection,
+      outcome,
+      verb == 'STOU'
+          ? 'Transfer complete (unique file name:${parts_of(path).last()}).'
+          : 'Transfer complete.',
+    )
+
+    return nil
+  }
+
+  _do_list(connection, session, verb: string, argument: string) {
+    if !self._allowed(connection, session, 'list') {
+      return 'error'
+    }
+
+    var parsed = verb == 'MLSD'
+        ? { options: '', path: argument }
+        : _list_argument(argument)
+    var path = session.resolve(parsed.path)
+    var target = session.filesystem.stat(path, true)
+    var entries = target.is_dir() ? session.filesystem.list(path) : [target]
+    var now = time()
+    var lines = []
+
+    if verb == 'MLSD' {
+      if !target.is_dir() {
+        self._say(connection, 501, '${parsed.path}: Not a directory.')
+
+        return 'error'
+      }
+
+      for entry in entries {
+        lines.append(
+          listing.format_facts(
+            self._with_perm(entry, session),
+            session.facts,
+            nil,
+          ),
+        )
+      }
+    } else if verb == 'NLST' {
+      for entry in entries {
+        if parsed.options.contains('a') or !entry.name.starts_with('.') {
+          lines.append(
+            parsed.path == '' or !target.is_dir()
+                ? entry.name
+                : '${parsed.path.rtrim()}/${entry.name}'.replace('//', '/'),
+          )
+        }
+      }
+    } else {
+      for entry in entries {
+        if parsed.options.contains('a') or !entry.name.starts_with('.') {
+          lines.append(listing.format_line(entry, now))
+        }
+      }
+    }
+
+    var text = lines.is_empty() ? '' : '\r\n'.join(lines) + '\r\n'
+    var started = time()
+
+    self._say(connection, 150, 'Here comes the directory listing.')
+
+    var binary = session.binary
+
+    # Listings always go in ASCII, whatever TYPE says.
+    session.binary = true
+
+    catch {
+      var outcome = self._send_data(
+        connection,
+        session,
+        path,
+        io.BytesIO(text.to_bytes(), 'r'),
+      )
+
+      session.binary = binary
+      self._finish(connection, outcome, 'Directory send OK.')
+    } as error {
+      session.binary = binary
+      raise error
+    }
+
+    return nil
+  }
+
+  # The `perm` fact, from what the session may do to the entry.
+  _with_perm(entry, session) {
+    var allowed = session.permissions
+    var perm = ''
+
+    if entry.is_dir() {
+      perm += allowed.allows('write') ? 'c' : ''
+      perm += allowed.allows('rmdir') ? 'd' : ''
+      perm += 'e'
+      perm += allowed.allows('rename') ? 'f' : ''
+      perm += allowed.allows('list') ? 'l' : ''
+      perm += allowed.allows('mkdir') ? 'm' : ''
+      perm += allowed.allows('delete') ? 'p' : ''
+    } else {
+      perm += allowed.allows('append') ? 'a' : ''
+      perm += allowed.allows('delete') ? 'd' : ''
+      perm += allowed.allows('rename') ? 'f' : ''
+      perm += allowed.allows('read') ? 'r' : ''
+      perm += allowed.allows('write') ? 'w' : ''
+    }
+
+    entry.facts.perm = perm
+
+    return entry
+  }
+
+  _do_mlst(connection, session, argument: string) {
+    if !self._allowed(connection, session, 'list') {
+      return 'error'
+    }
+
+    var path = session.resolve(argument)
+    var entry = self._with_perm(session.filesystem.stat(path, false), session)
+    var line = listing.format_facts(entry, session.facts, nil)
+
+    # The name in MLST is the full path.
+    line = line[0, line.index_of(' ') + 1] + path
+    self._say(connection, 250, ['Listing ${path}', ' ' + line, 'End'])
+
+    return nil
+  }
+
+  _do_stat(connection, session, argument: string) {
+    if argument == '' {
+      self._say(connection, 211, [
+        'Zuri FTP status:',
+        ' Connected to ${session.peer}',
+        ' Logged in as ${session.username or 'nobody'}',
+        ' TYPE: ${session.binary ? 'BINARY' : 'ASCII'}',
+        ' Control connection is ${session.secure ? 'encrypted' : 'plain'}',
+        ' Data connections are ${session.data_protected ? 'encrypted' : 'plain'}',
+        'End of status',
+      ])
+
+      return nil
+    }
+
+    if !session.authenticated or !self._allowed(connection, session, 'list') {
+      return 'error'
+    }
+
+    var parsed = _list_argument(argument)
+    var path = session.resolve(parsed.path)
+    var target = session.filesystem.stat(path, true)
+    var entries = target.is_dir() ? session.filesystem.list(path) : [target]
+    var lines = ['Status of ${path}:']
+
+    for entry in entries {
+      lines.append(listing.format_line(entry, time()))
+    }
+
+    lines.append('End of status')
+    self._say(connection, 213, lines)
+
+    return nil
+  }
+
+  _do_size(connection, session, path: string) {
+    var entry = session.filesystem.stat(path, true)
+
+    if !entry.is_file() {
+      self._say(connection, 550, '${path}: Not a regular file.')
+
+      return 'error'
+    }
+
+    if session.binary {
+      self._say(connection, 213, '${entry.size}')
+
+      return nil
+    }
+
+    # The size in ASCII mode is the size as sent, which means reading
+    # the file. A large file isn't read just to answer.
+    if entry.size > 1048576 {
+      self._say(
+        connection,
+        550,
+        'SIZE not allowed in ASCII mode for large files.',
+      )
+
+      return 'error'
+    }
+
+    var source = session.filesystem.open_read(path, 0)
+    var converter = LineEndings(true)
+    var total = 0
+
+    while true {
+      var piece = source.gets(_CHUNK)
+
+      if piece == nil or piece.is_empty() {
+        break
+      }
+
+      total += converter.convert(piece).length()
+    }
+
+    source.close()
+    self._say(connection, 213, '${total}')
+
+    return nil
+  }
+
+  _do_mdtm(connection, session, argument: string) {
+    # `MDTM <time> <path>` is an old way of setting the time, which some
+    # clients still use.
+    var space = argument.index_of(' ')
+
+    if space == 14 and _time.parse_timeval(argument[0, 14]) != nil {
+      return self._do_mfmt(connection, session, 'MFMT', argument)
+    }
+
+    var path = session.resolve(argument)
+    var entry = session.filesystem.stat(path, true)
+
+    if entry.modified == nil {
+      self._say(connection, 550, '${argument}: Time not available.')
+
+      return 'error'
+    }
+
+    self._say(connection, 213, _time.format_timeval(entry.modified, false))
+
+    return nil
+  }
+
+  _do_mfmt(connection, session, verb: string, argument: string) {
+    var space = argument.index_of(' ')
+    var stamp = space > -1 ? _time.parse_timeval(argument[0, space]) : nil
+
+    if stamp == nil {
+      self._say(connection, 501, 'Expected a time and a path.')
+
+      return 'error'
+    }
+
+    if verb == 'MFCT' {
+      self._say(
+        connection,
+        504,
+        'Creation times cannot be set on this filesystem.',
+      )
+
+      return 'error'
+    }
+
+    if !self._allowed(connection, session, 'set_times') {
+      return 'error'
+    }
+
+    var name = argument[space + 1, argument.length()]
+    var path = session.resolve(name)
+    var entry = session.filesystem.stat(path, true)
+
+    session.filesystem.set_times(path, entry.accessed or stamp, stamp, true)
+    self._changed(session, 'set_times', path, nil)
+    self._say(
+      connection,
+      213,
+      'Modify=${_time.format_timeval(stamp, false)}; ${name}',
+    )
+
+    return nil
+  }
+
+  _do_mff(connection, session, argument: string) {
+    var space = argument.index_of(' ')
+
+    if space < 0 {
+      self._say(connection, 501, 'Expected facts and a path.')
+
+      return 'error'
+    }
+
+    var name = argument[space + 1, argument.length()]
+    var path = session.resolve(name)
+    var applied = []
+
+    for fact in argument[0, space].split(';') {
+      var equals = fact.index_of('=')
+
+      if equals < 0 {
+        continue
+      }
+
+      var key = fact[0, equals].lower()
+      var value = fact[equals + 1, fact.length()]
+
+      if key == 'modify' {
+        if !self._allowed(connection, session, 'set_times') {
+          return 'error'
+        }
+
+        var stamp = _time.parse_timeval(value)
+
+        if stamp == nil {
+          self._say(connection, 501, 'Bad time ${value}.')
+
+          return 'error'
+        }
+
+        var entry = session.filesystem.stat(path, true)
+
+        session.filesystem.set_times(path, entry.accessed or stamp, stamp, true)
+        applied.append('modify=${value}')
+      } else if key == 'unix.mode' {
+        if !self._allowed(connection, session, 'chmod') {
+          return 'error'
+        }
+
+        session.filesystem.chmod(path, value.to_number(8))
+        applied.append('UNIX.mode=${value}')
+      } else {
+        self._say(connection, 504, 'Fact ${key} cannot be changed.')
+
+        return 'error'
+      }
+    }
+
+    self._changed(session, 'set_times', path, nil)
+    self._say(connection, 213, '${';'.join(applied)}; ${name}')
+
+    return nil
+  }
+
+  # The digest of a file, computed by reading it.
+  _digest(
+    session,
+    path: string,
+    algorithm: string,
+    start: number,
+    stop: ?number,
+  ) {
+    var crc = algorithm == 'CRC32'
+    var hasher = crc ? nil : hash.Hasher(algorithm.replace('-', '').lower())
+    var running = 0
+    var source = session.filesystem.open_read(path, start)
+    var remaining = stop == nil ? -1 : stop - start
+
+    catch {
+      while remaining != 0 {
+        var piece = source.gets(
+          remaining < 0 or remaining > _CHUNK ? _CHUNK : remaining,
+        )
+
+        if piece == nil or piece.is_empty() {
+          break
+        }
+
+        if crc {
+          running = checksum.crc32(piece, running)
+        } else {
+          hasher.update(piece)
+        }
+
+        if remaining > 0 {
+          remaining -= piece.length()
+        }
+      }
+    } as error {
+      source.close()
+      raise error
+    }
+
+    source.close()
+
+    return crc ? running.hex().lpad(8, '0') : hasher.digest()
+  }
+
+  _do_hash(connection, session, argument: string) {
+    if !self._allowed(connection, session, 'read') {
+      return 'error'
+    }
+
+    var path = session.resolve(argument)
+    var entry = session.filesystem.stat(path, true)
+
+    if !entry.is_file() {
+      self._say(connection, 550, '${argument}: Not a regular file.')
+
+      return 'error'
+    }
+
+    var digest = self._digest(session, path, session.hash, 0, nil)
+
+    self._say(
+      connection,
+      213,
+      '${session.hash} 0-${entry.size} ${digest} ${argument}',
+    )
+
+    return nil
+  }
+
+  _do_xhash(connection, session, verb: string, argument: string) {
+    if !self._allowed(connection, session, 'read') {
+      return 'error'
+    }
+
+    var algorithm = {
+      XMD5: 'MD5',
+      XSHA1: 'SHA-1',
+      XSHA256: 'SHA-256',
+      XSHA512: 'SHA-512',
+      XCRC: 'CRC32',
+    }[verb]
+
+    # `XCRC path [start [end]]`, and the same for the others on servers
+    # that allow a range.
+    var fields = argument.split(' ')
+    var start = 0
+    var stop = nil
+    var name = argument
+
+    if fields.length() >= 3 and
+        fields[fields.length() - 1].is_number() and
+        fields[fields.length() - 2].is_number() {
+      start = fields[fields.length() - 2].to_number()
+      stop = fields[fields.length() - 1].to_number()
+      name = ' '.join(fields.take(fields.length() - 2))
+    }
+
+    var path = session.resolve(name)
+
+    session.filesystem.stat(path, true)
+    self._say(
+      connection,
+      250,
+      self._digest(session, path, algorithm, start, stop),
+    )
+
+    return nil
+  }
+
+  _do_site(connection, session, argument: string) {
+    var space = argument.index_of(' ')
+    var command = (space > -1 ? argument[0, space] : argument).upper()
+    var rest = space > -1 ? argument[space + 1, argument.length()] : ''
+
+    if command == 'HELP' {
+      return self._do_help(connection, 'SITE')
+    }
+
+    if command == 'CHMOD' {
+      if !self._allowed(connection, session, 'chmod') {
+        return 'error'
+      }
+
+      var gap = rest.index_of(' ')
+
+      if gap < 0 {
+        self._say(connection, 501, 'SITE CHMOD needs a mode and a path.')
+
+        return 'error'
+      }
+
+      var path = session.resolve(rest[gap + 1, rest.length()])
+
+      session.filesystem.chmod(path, rest[0, gap].to_number(8))
+      self._changed(session, 'chmod', path, nil)
+      self._say(connection, 200, 'SITE CHMOD command ok.')
+
+      return nil
+    }
+
+    if command == 'UTIME' {
+      if !self._allowed(connection, session, 'set_times') {
+        return 'error'
+      }
+
+      # Either `UTIME <time> <path>` or `UTIME <path> <atime> <mtime>
+      # <ctime> UTC`.
+      var fields = rest.split(' ')
+      var path = nil
+      var stamp = nil
+
+      if fields.length() >= 5 and fields[fields.length() - 1].upper() == 'UTC' {
+        stamp = _time.parse_timeval(fields[fields.length() - 3])
+        path = session.resolve(' '.join(fields.take(fields.length() - 4)))
+      } else if fields.length() >= 2 {
+        stamp = _time.parse_timeval(fields[0])
+        path = session.resolve(' '.join(fields[1, fields.length()]))
+      }
+
+      if stamp == nil or path == nil {
+        self._say(connection, 501, 'SITE UTIME needs a time and a path.')
+
+        return 'error'
+      }
+
+      session.filesystem.set_times(path, stamp, stamp, true)
+      self._changed(session, 'set_times', path, nil)
+      self._say(connection, 200, 'Date/time changed okay.')
+
+      return nil
+    }
+
+    if command == 'SYMLINK' {
+      if !self._allowed(connection, session, 'link') {
+        return 'error'
+      }
+
+      var fields = rest.split(' ')
+
+      if fields.length() != 2 {
+        self._say(connection, 501, 'SITE SYMLINK needs a target and a name.')
+
+        return 'error'
+      }
+
+      var link = session.resolve(fields[1])
+
+      session.filesystem.symlink(fields[0], link)
+      self._changed(session, 'link', link, nil)
+      self._say(connection, 200, 'SITE SYMLINK command ok.')
+
+      return nil
+    }
+
+    self._say(connection, 504, 'SITE ${command} not understood.')
+
+    return 'error'
+  }
+
+  to_string() {
+    return '<FtpServer ${self.host}:${self.port}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
