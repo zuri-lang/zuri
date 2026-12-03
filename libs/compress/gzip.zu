@@ -197,6 +197,46 @@ class GzipDecoder {
   }
 
   /**
+   * Adds compressed data that continues the current stream, and
+   * returns everything that can be decompressed so far.
+   *
+   * This is for a stream that arrives in pieces, such as one read from
+   * a socket. Running out of input partway through the stream isn't an
+   * error here, as it is for `read()`, because more is expected. Start
+   * the decoder with an empty source, `bytes(0)`, and give it each
+   * piece as it arrives. The encoder on the other side has to `flush()`
+   * after each piece it sends, or some of the data stays inside it.
+   *
+   * ```zuri
+   * import compress.zlib
+   *
+   * var encoder = zlib.ZlibEncoder(6)
+   * var decoder = zlib.ZlibDecoder(bytes(0))
+   *
+   * encoder.write('first piece, ')
+   * echo decoder.feed(encoder.flush()).to_string()
+   * encoder.write('second piece')
+   * echo decoder.feed(encoder.flush()).to_string()
+   * ```
+   *
+   * ```console
+   * first piece, 
+   * second piece
+   * ```
+   *
+   * @param bytes data
+   * @param ?number limit: the most bytes this call may return. Data
+   *    that decompresses to more raises an error, which protects a
+   *    program from a small input that expands without bound.
+   * @returns bytes
+   * @throws Error if the data is corrupt, or decompresses to more than
+   *    `limit`.
+   */
+  feed(data, limit) {
+    return _compress.gzip_decoder_feed(self._ptr, data, limit)
+  }
+
+  /**
    * Closes the decoder by resetting it into an empty stream.
    */
   close() {

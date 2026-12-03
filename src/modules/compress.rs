@@ -9,7 +9,8 @@ use zlib_rs::{
 
 use crate::{
   builtins::enforce::{
-    ArgType, enforce_method_arg_count, enforce_method_arg_type, enforce_method_arg_type_any_of,
+    ArgType, enforce_method_arg_count, enforce_method_arg_range, enforce_method_arg_type,
+    enforce_method_arg_type_any_of,
   },
   enforce_arg_count, enforce_arg_range, enforce_arg_type, enforce_arg_type_any_of,
   modules::{
@@ -97,6 +98,10 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
     (
       "gzip_decoder_reset",
       native(vm, "reset", 2, false, gzip_decoder_reset),
+    ),
+    (
+      "gzip_decoder_feed",
+      native(vm, "feed", 2, true, gzip_decoder_feed),
     ),
     (
       "gzip_decoder_read",
@@ -806,6 +811,31 @@ fn gzip_decoder_reset(ctx: &mut ZuriContext) -> Result<Value, String> {
   decoder.reset(ctx.args[1].as_bytes());
 
   Ok(Value::nil())
+}
+
+fn gzip_decoder_feed(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_range!(ctx, 1, 2);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(GZIP_DECODER_NAME));
+  enforce_method_arg_type!(ctx, 1, ArgType::Bytes);
+
+  let limit = match ctx.args.get(2) {
+    Some(v) if v.is_number() => Some(v.as_number().max(0.0) as usize),
+    _ => None,
+  };
+  let data = ctx.args[1].as_bytes();
+
+  let output = {
+    let mut ptr = ctx.args[0].as_ptr_cell().borrow_mut();
+    let decoder = ptr.downcast_mut::<DeflateDecoder>().unwrap();
+    decoder.feed(&data, limit).map_err(|e| match (e, limit) {
+      (InflateError::MemError, Some(limit)) => {
+        format!("feed(): the data decompresses to more than {} bytes", limit)
+      },
+      (e, _) => parse_zlib_inflate_error(e).to_string(),
+    })?
+  };
+
+  Ok(ctx.heap().alloc_bytes(output))
 }
 
 fn gzip_decoder_read(ctx: &mut ZuriContext) -> Result<Value, String> {

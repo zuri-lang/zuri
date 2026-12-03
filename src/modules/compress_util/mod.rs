@@ -350,6 +350,54 @@ impl DeflateDecoder {
     self.finished = false;
   }
 
+  /// Adds input that continues the current stream, then decompresses
+  /// everything the input so far allows and returns it. Unlike `read()`,
+  /// running out of input before the stream ends is not an error, since
+  /// more is expected. `limit`, when given, is the most output to accept,
+  /// which is what stops a small input from expanding without bound.
+  pub fn feed(&mut self, data: &[u8], limit: Option<usize>) -> Result<Vec<u8>, InflateError> {
+    if self.input_pos > 0 {
+      self.input.drain(..self.input_pos);
+      self.input_pos = 0;
+    }
+    self.input.extend_from_slice(data);
+
+    let mut output = Vec::new();
+
+    while !self.finished {
+      let before_in = self.inflate.total_in();
+      let before_out = self.inflate.total_out();
+
+      let status = self.inflate.decompress(
+        &self.input[self.input_pos..],
+        &mut self.scratch[..SCRATCH_SIZE],
+        InflateFlush::SyncFlush,
+      )?;
+
+      let consumed = (self.inflate.total_in() - before_in) as usize;
+      let produced = (self.inflate.total_out() - before_out) as usize;
+
+      self.input_pos += consumed;
+      output.extend_from_slice(&self.scratch[..produced]);
+
+      if let Some(limit) = limit {
+        if output.len() > limit {
+          return Err(InflateError::MemError);
+        }
+      }
+
+      if status == Status::StreamEnd {
+        self.finished = true;
+      }
+
+      if consumed == 0 && produced == 0 {
+        break;
+      }
+    }
+
+    Ok(output)
+  }
+
   /// Reads at most `len` decompressed bytes and appends them to `output`.
   ///
   /// Returns the number of bytes appended.
