@@ -1,0 +1,85 @@
+/**
+ * `net.cluster`: connections served by worker isolates, a client turned
+ * away when every worker is busy, and a limit on connections from one
+ * address. The loop is driven one connection at a time with
+ * `accept_one()`, so the outcome of each step is known.
+ */
+
+import net
+import net.cluster
+import os
+import .net_proxy_helper
+
+def first_line(socket) {
+  var text = ''
+
+  while !text.contains('\n') {
+    var chunk = socket.read(64)
+
+    if chunk == nil or chunk.is_empty() {
+      break
+    }
+
+    text += chunk.to_string()
+  }
+
+  return text.trim()
+}
+
+def settle(pool, expected) {
+  iter var tries = 0; tries < 200 and pool.active() != expected; tries++ {
+    os.sleep(0.01)
+  }
+
+  return pool.active()
+}
+
+def visit(pool) {
+  var socket = net.TcpStream()
+
+  socket.connect(pool.address())
+  pool.accept_one()
+
+  return socket
+}
+
+var limited = cluster.start(net_proxy_helper.build_worker, {
+  workers: 2,
+  refuse: net_proxy_helper.refuse,
+  max_per_address: 1,
+})
+
+var first = visit(limited)
+
+echo 'first: ${first_line(first).starts_with('served by')}'
+
+var second = visit(limited)
+
+echo 'second from the same address: ${first_line(second)}'
+second.close()
+first.close()
+echo 'active after the first left: ${settle(limited, 0)}'
+
+var third = visit(limited)
+
+echo 'third: ${first_line(third).starts_with('served by')}'
+third.close()
+settle(limited, 0)
+limited.close(5000)
+
+var busy = cluster.start(net_proxy_helper.build_worker, {
+  workers: 1,
+  refuse: net_proxy_helper.refuse,
+})
+var holder = visit(busy)
+
+echo 'holder: ${first_line(holder).starts_with('served by')}'
+
+var turned_away = visit(busy)
+
+echo 'while every worker is busy: ${first_line(turned_away)}'
+turned_away.close()
+holder.close()
+settle(busy, 0)
+busy.close(5000)
+echo 'closed'

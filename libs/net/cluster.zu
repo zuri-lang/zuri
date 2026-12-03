@@ -1,0 +1,326 @@
+/**
+ * @module cluster
+ *
+ * Serves connections on a pool of isolates behind one listening socket.
+ *
+ * Protocols such as SMTP, IMAP, FTP and SSH keep a connection for as
+ * long as the client wants it, and a server for them usually handles
+ * one connection from start to finish before taking the next. That
+ * suits the protocols but serves one client at a time. `serve()` puts a
+ * pool of isolates behind a single listening socket. The main isolate
+ * accepts connections, and each worker takes one and handles it until
+ * it ends.
+ *
+ * ```zuri,ignore
+ * import net.cluster
+ * import .my_server
+ *
+ * cluster.serve(my_server.build, { host: '0.0.0.0', port: 2121, workers: 32 })
+ * ```
+ *
+ * `build` runs inside each worker and returns that worker's server: any
+ * object with a `serve_connection(socket)` method. It has to be a
+ * function in a module of its own, not a closure, because an isolate
+ * finds a module's function by name on its own side and can't be given
+ * a function that captures anything from here.
+ *
+ * The number of workers is the number of clients served at once. With
+ * a `refuse` function, a client that arrives when every worker is busy
+ * is turned away at once with whatever the protocol says for that,
+ * instead of waiting in a queue while nothing reads from it. Without
+ * one, up to 16 connections wait for a worker.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import isolate
+
+import .poll { Acceptor }
+import .tcp { TcpStream }
+
+# Connections waiting for a worker. A short queue is deliberate: a
+# connection sitting in it is one nothing is reading, and a client
+# would rather be refused than ignored.
+var _BACKLOG = 16
+
+/**
+ * What one worker isolate runs: build a server of its own, then serve
+ * whatever connections the acceptor hands it, and say when each one
+ * ends.
+ *
+ * Called by `start()`. It is public because an isolate has to be able
+ * to find it by name.
+ *
+ * @param Channel connections: `[socket, peer]` pairs arrive here.
+ * @param Channel finished: The peer of each finished connection goes
+ *    back here.
+ * @param function(0) build: Returns this worker's server.
+ */
+def worker_main(connections, finished, build) {
+  var maker = build
+  var server = maker()
+
+  while true {
+    var job = connections.recv()
+
+    if job == nil {
+      break
+    }
+
+    catch {
+      server.serve_connection(job[0])
+    } as error {
+      # A connection that fails takes itself down and nothing else.
+      # The server reports its own errors.
+    }
+
+    finished.send(job[1])
+  }
+}
+
+/**
+ * A running pool: the socket, the workers, and the loop feeding them.
+ *
+ * @printable
+ */
+class Cluster {
+
+  /**
+   * @param TcpStream listener
+   * @param list workers: The isolates serving connections.
+   * @param Channel connections
+   * @param Channel finished
+   * @param dict options: `refuse` and `max_per_address`, as `start()`
+   *    takes them.
+   */
+  @new(listener, workers: list, connections, finished, options: dict) {
+    self._listener = listener
+    self._acceptor = Acceptor(listener)
+    self._workers = workers
+    self._connections = connections
+    self._finished = finished
+    self._refuse = options.get('refuse', nil)
+    self._max_per_address = options.get('max_per_address', nil)
+    self._active = 0
+    self._by_address = {}
+    self._running = false
+  }
+
+  /**
+   * The address the pool is listening on.
+   *
+   * @returns SocketAddr
+   */
+  address() {
+    return self._listener.local_address()
+  }
+
+  /**
+   * How many connections the workers are serving now.
+   *
+   * @returns number
+   */
+  active() {
+    self._collect()
+
+    return self._active
+  }
+
+  /**
+   * Accepts connections and hands them out until `close()`.
+   *
+   * @returns Cluster itself.
+   */
+  run() {
+    self._running = true
+
+    while self._running {
+      var client = nil
+
+      catch {
+        client = self._acceptor.next()
+      } as error {
+        if !self._running {
+          break
+        }
+
+        continue
+      }
+
+      self._collect()
+
+      # Nothing arrived within the interval. Round again, which is
+      # what gives close() and a trapped signal their turn.
+      if client == nil {
+        continue
+      }
+
+      self._dispatch(client)
+    }
+
+    return self
+  }
+
+  /**
+   * Accepts exactly one connection and hands it to a worker, for a
+   * program that wants to drive the loop itself.
+   *
+   * @returns Cluster itself.
+   */
+  accept_one() {
+    var client = self._acceptor.wait_for_one()
+
+    self._collect()
+    self._dispatch(client)
+
+    return self
+  }
+
+  /**
+   * Stops accepting connections, tells the workers no more are coming,
+   * and waits for them to finish the connections they're handling.
+   *
+   * @param ?number timeout: the number of milliseconds to wait for each
+   *    worker
+   * @returns Cluster itself.
+   */
+  close(timeout: ?number) {
+    self._running = false
+
+    self._listener.close()
+    self._connections.close()
+
+    for worker in self._workers {
+      catch {
+        worker.join(timeout == nil ? 30000 : timeout)
+      } as error {
+        # A worker still holding a connection when the wait runs out
+        # goes down with the process.
+      }
+    }
+
+    return self
+  }
+
+  # Counts the connections that have ended since the last look.
+  _collect() {
+    while true {
+      var peer = self._finished.try_recv()
+
+      if peer == nil {
+        return
+      }
+
+      self._active--
+
+      var count = self._by_address.get(peer, 1) - 1
+
+      if count <= 0 {
+        self._by_address.remove(peer)
+      } else {
+        self._by_address[peer] = count
+      }
+    }
+  }
+
+  _dispatch(client) {
+    var peer = 'unknown'
+
+    catch {
+      peer = client.peer_address().ip().to_string()
+    } as error {
+      # A client that has already gone is handed on anyway, and its
+      # server finds out.
+    }
+
+    if self._refuse != nil {
+      var reason = nil
+
+      if self._active >= self._workers.length() {
+        reason = 'busy'
+      } else if self._max_per_address != nil and
+          self._by_address.get(peer, 0) >= self._max_per_address {
+        reason = 'address'
+      }
+
+      if reason != nil {
+        var refuse = self._refuse
+
+        catch {
+          refuse(client, reason)
+        } as error {
+          # A client refused while it was leaving needs nothing more.
+        }
+
+        catch {
+          client.close()
+        } as error {
+          # Already closed.
+        }
+
+        return
+      }
+    }
+
+    self._active++
+    self._by_address[peer] = self._by_address.get(peer, 0) + 1
+    self._connections.send([client, peer])
+  }
+
+  to_string() {
+    return '<Cluster ${self._workers.length()} workers>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * Starts a pool without running the accept loop, so the address is
+ * known before the first connection.
+ *
+ * | Option | Default | What it does |
+ * | - | - | - |
+ * | `host` | `127.0.0.1` | The address to listen on |
+ * | `port` | `0` | The port to listen on, `0` for any free one |
+ * | `workers` | `4` | How many connections are served at once |
+ * | `refuse` | none | A function called with a socket and the reason it is being turned away, `busy` or `address`, to send the protocol's refusal before it closes |
+ * | `max_per_address` | none | How many connections one IP address can have at once. It needs `refuse`. |
+ *
+ * @param function(0) build: A module's function returning a server.
+ * @param ?dict options
+ * @returns Cluster
+ */
+def start(build, options: ?dict) {
+  var given = options == nil ? {} : options
+  var host = given.get('host', '127.0.0.1')
+  var port = given.get('port', 0)
+  var count = given.get('workers', 4)
+  var listener = TcpStream()
+
+  listener.bind(host.contains(':') ? '[${host}]:${port}' : '${host}:${port}')
+
+  var connections = isolate.channel(_BACKLOG)
+  # Unbounded, so that a worker never waits to report a finished
+  # connection.
+  var finished = isolate.channel()
+  var workers = []
+
+  iter var index = 0; index < count; index++ {
+    workers.append(isolate.spawn(worker_main, connections, finished, build))
+  }
+
+  return Cluster(listener, workers, connections, finished, given)
+}
+
+/**
+ * Starts a pool and runs it until something closes it.
+ *
+ * @param function(0) build
+ * @param ?dict options: As `start()`.
+ * @returns Cluster
+ */
+def serve(build, options: ?dict) {
+  return start(build, options).run()
+}

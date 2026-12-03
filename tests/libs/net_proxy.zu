@@ -1,0 +1,149 @@
+/**
+ * `net.proxy` against minimal SOCKS5, SOCKS4A and HTTP CONNECT proxies
+ * in other isolates. The target speaks first, as FTP and SSH servers
+ * do, so a proxy client that reads past the end of the proxy's reply
+ * would swallow the greeting.
+ */
+
+import isolate
+import net
+import net.proxy
+import .net_proxy_helper
+
+def round_trip(socket) {
+  var greeting = ''
+
+  while !greeting.contains('\n') {
+    greeting += socket.read(64).to_string()
+  }
+
+  socket.write_all('ping')
+  socket.shutdown(net.Shutdown.WRITE)
+
+  var echoed = socket.read_all().to_string()
+
+  socket.close()
+
+  return '${greeting.trim()} / ${echoed}'
+}
+
+var targets = isolate.channel(1)
+var target_task = isolate.spawn(net_proxy_helper.target_server, targets, 5)
+var target_port = targets.recv()
+
+# SOCKS5, the proxy resolving the name.
+var socks = isolate.channel(4)
+var socks_task = isolate.spawn(
+  net_proxy_helper.socks5_proxy,
+  socks,
+  2,
+  nil,
+  nil,
+)
+var socks_port = socks.recv()
+var through = proxy.connect(
+  'socks5h://127.0.0.1:${socks_port}',
+  'localhost',
+  target_port,
+  5000,
+)
+
+echo socks.recv()
+echo 'socks5h: ${round_trip(through)}'
+
+# SOCKS5, resolving here.
+through = proxy.connect(
+  'socks5://127.0.0.1:${socks_port}',
+  '127.0.0.1',
+  target_port,
+  5000,
+)
+echo socks.recv()
+echo 'socks5: ${round_trip(through)}'
+socks_task.join()
+
+# SOCKS5 with a user name and password.
+var authed = isolate.channel(4)
+var authed_task = isolate.spawn(
+  net_proxy_helper.socks5_proxy,
+  authed,
+  2,
+  'ada',
+  'p@ss:word',
+)
+var authed_port = authed.recv()
+
+through = proxy.connect(
+  'socks5h://ada:p%40ss%3Aword@127.0.0.1:${authed_port}',
+  'localhost',
+  target_port,
+  5000,
+)
+echo authed.recv()
+echo 'socks5 with credentials: ${round_trip(through)}'
+
+var refusal = nil
+
+catch {
+  proxy.connect(
+    'socks5h://ada:wrong@127.0.0.1:${authed_port}',
+    'localhost',
+    target_port,
+    5000,
+  )
+} as error {
+  refusal = error
+}
+
+echo authed.recv()
+echo 'wrong password: ${instance_of(refusal, proxy.ProxyError)} ${refusal.message}'
+authed_task.join()
+
+# SOCKS4A.
+var four = isolate.channel(2)
+var four_task = isolate.spawn(net_proxy_helper.socks4_proxy, four)
+var four_port = four.recv()
+
+through = proxy.connect(
+  'socks4a://grace@127.0.0.1:${four_port}',
+  'localhost',
+  target_port,
+  5000,
+)
+echo four.recv()
+echo 'socks4a: ${round_trip(through)}'
+four_task.join()
+
+# HTTP CONNECT with Basic credentials.
+var http = isolate.channel(2)
+var http_task = isolate.spawn(
+  net_proxy_helper.http_proxy,
+  http,
+  'YWRhOnNlY3JldA==',
+)
+var http_port = http.recv()
+
+through = proxy.connect(
+  'http://ada:secret@127.0.0.1:${http_port}',
+  'localhost',
+  target_port,
+  5000,
+)
+echo http.recv()
+echo 'http connect: ${round_trip(through)}'
+http_task.join()
+target_task.join()
+
+var parsed = proxy.Proxy('socks5h://[::1]:9050')
+
+echo 'parsed: ${parsed.scheme} ${parsed.host} ${parsed.port} ${parsed.username}'
+
+var bad = false
+
+catch {
+  proxy.Proxy('ftp://proxy:21')
+} as error {
+  bad = instance_of(error, ValueError)
+}
+
+echo 'unknown scheme refused: ${bad}'

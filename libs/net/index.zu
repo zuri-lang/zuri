@@ -14,6 +14,8 @@
  * - `net.dtls` provides Datagram Transport Layer Security over UDP.
  * - `net.poll` waits on many sockets at once.
  * - `net.resolver` sends its own queries to the Domain Name System.
+ * - `net.proxy` connects through a SOCKS or HTTP proxy.
+ * - `net.cluster` serves connections on a pool of isolates.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
@@ -27,3 +29,4 @@ import @.poll { * }
 import @.tls
 import @.dtls
 import @.resolver
+import @.proxy
