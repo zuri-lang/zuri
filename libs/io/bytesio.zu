@@ -29,6 +29,8 @@ class BytesIO {
   var _number = 0
   var _max_length = 0
   var _position = 0
+  # Where the next write goes, once `seek()` has chosen; -1 means the end.
+  var _write_at = -1
 
   /**
    * Creates a `BytesIO`.
@@ -47,7 +49,9 @@ class BytesIO {
       raise ValueError('invalid I/O mode')
     }
 
-    self.source = source
+    # One that can be written to works on its own copy, so writing never
+    # changes the bytes it was given.
+    self.source = mode == 'r' ? source : source.clone()
     self._mode = mode
     self._number = rand(0, 65535)
     self._max_length = self.source.length()
@@ -144,14 +148,14 @@ class BytesIO {
   }
 
   /**
-   * Writes a string or bytes to an opened BytesIO at the current
-   * insertion point. When the BytesIO is opened with the a mode
-   * enabled, write will always start from the end of the
-   * BytesIO.
+   * Writes a string or bytes to an opened BytesIO, at the end of
+   * what it holds. After a `seek()`, writing starts at that position
+   * instead, overwriting what is there, and carries on from where it
+   * stopped, until the BytesIO is opened again. Opened with the `a`
+   * mode, it always writes at the end.
    *
-   * If the seek() method has been previously called, write will
-   * begin from the seeked position, otherwise it will start at
-   * the beginning of the BytesIO.
+   * Reading keeps its own position, so what was written can be read
+   * back from the start.
    *
    * @param bytes|string
    * @returns number
@@ -421,6 +425,8 @@ class BytesIO {
         self._position = self.source.length() - position
       }
     }
+
+    self._write_at = self._position
   }
 
   /**
@@ -469,6 +475,7 @@ class BytesIO {
     self._open = true
     self._max_length = self.source.length()
     self._position = 0
+    self._write_at = -1
   }
 
   _do_close() {
@@ -505,13 +512,36 @@ class BytesIO {
       raise Error('I/O not open for writing')
     }
 
-    if self._max_length - self._position < 0 {
-      raise Error('cannot write beyond I/O offsets')
+    var length = self.source.length()
+
+    # Writes go to the end unless `seek()` chose a place, and always to
+    # the end when opened for appending, as a file opened that way does.
+    var at = self._write_at < 0 or self._mode.contains('a')
+        ? length
+        : self._write_at
+
+    if at > length {
+      # Writing past the end leaves a gap of zero bytes, as a file does.
+      self.source.extend(bytes(at - length))
     }
 
-    self.source += data
+    if at >= length {
+      # Growing the buffer in place, rather than building a new one on
+      # every write, keeps writing a large buffer in pieces linear.
+      self.source.extend(data)
+    } else {
+      var stop = at + data.length()
 
-    self._max_length += data.length()
+      self.source = self.source[0, at] +
+          data +
+          (stop < length ? self.source[stop, length] : bytes(0))
+    }
+
+    if self._write_at >= 0 {
+      self._write_at = at + data.length()
+    }
+
+    self._max_length += self.source.length() - length
     self._mtime = time()
 
     return data.length()
