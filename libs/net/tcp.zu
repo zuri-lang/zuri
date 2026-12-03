@@ -409,6 +409,54 @@ class TcpStream {
   }
 
   /**
+   * Turns TCP keepalive on or off.
+   *
+   * With keepalive on, the operating system sends a probe after
+   * `interval` milliseconds without traffic, and again at the same
+   * interval, until the peer answers or the connection is declared
+   * dead. A connection that sits idle for a long time, such as an FTP
+   * control connection during a large transfer, needs this, because a
+   * NAT router or firewall forgets an idle connection after a few
+   * minutes and the next command then never arrives.
+   *
+   * @param ?number interval: milliseconds, at least 1000, or `nil` to
+   *    turn keepalive off
+   * @throws Error on an underlying I/O error
+   */
+  set_keepalive(interval) {
+    _net_tcp.tcp_set_keepalive(self._ptr, interval)
+  }
+
+  /**
+   * Sends data as TCP urgent data, which the receiver can see before
+   * anything still queued ahead of it.
+   *
+   * Telnet and FTP use it to interrupt the other side: an FTP client
+   * sends the Telnet Synch this way so that the server notices `ABOR`
+   * while it's busy sending a file. Send a single byte. Platforms
+   * disagree about how longer urgent data is delivered.
+   *
+   * @param bytes|string data
+   * @returns number the number of bytes sent
+   * @throws Error on an underlying I/O error
+   */
+  send_urgent(data) {
+    return _net_tcp.tcp_send_urgent(self._ptr, data)
+  }
+
+  /**
+   * Chooses whether urgent data arrives in the ordinary stream, in
+   * order with everything else. A server that reads urgent data as
+   * part of its command stream turns this on.
+   *
+   * @param bool inline
+   * @throws Error on an underlying I/O error
+   */
+  set_urgent_inline(inline) {
+    _net_tcp.tcp_set_urgent_inline(self._ptr, inline)
+  }
+
+  /**
    * Reads and clears the socket's `SO_ERROR` option, which is any error
    * that the operating system has recorded for this socket but hasn't
    * yet reported through a failed read, write or `accept()`.

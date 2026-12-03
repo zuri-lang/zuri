@@ -62,6 +62,18 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
       native(vm, "get_nodelay", 1, false, tcp_get_nodelay),
     ),
     ("tcp_set_ttl", native(vm, "set_ttl", 2, false, tcp_set_ttl)),
+    (
+      "tcp_set_keepalive",
+      native(vm, "set_keepalive", 2, false, tcp_set_keepalive),
+    ),
+    (
+      "tcp_send_urgent",
+      native(vm, "send_urgent", 2, false, tcp_send_urgent),
+    ),
+    (
+      "tcp_set_urgent_inline",
+      native(vm, "set_urgent_inline", 2, false, tcp_set_urgent_inline),
+    ),
     ("tcp_get_ttl", native(vm, "get_ttl", 1, false, tcp_get_ttl)),
     (
       "tcp_get_error",
@@ -601,6 +613,95 @@ fn tcp_get_write_timeout(ctx: &mut ZuriContext) -> Result<Value, String> {
   } else {
     Ok(Value::number(-1.0))
   }
+}
+
+/// `set_keepalive(stream, interval)`: turns TCP keepalive on, sending the
+/// first probe after `interval` milliseconds of silence and repeating at
+/// the same interval, or turns it off for `nil` or `false`.
+fn tcp_set_keepalive(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 1);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TCP_STREAM));
+
+  let setting = ctx.args[1];
+  let interval = if setting.is_nil() || (setting.is_bool() && !setting.as_bool()) {
+    None
+  } else if setting.is_number() && setting.as_number() >= 1000.0 {
+    Some(Duration::from_millis(setting.as_number() as u64))
+  } else {
+    return Err(
+      "set_keepalive(): the interval must be a number of milliseconds, at least 1000, or nil"
+        .to_string(),
+    );
+  };
+
+  let ptr = ctx.args[0].as_ptr_cell().borrow();
+  let tcp = ptr.downcast_ref::<ZuriTcp>().unwrap();
+  let stream = tcp
+    .stream
+    .as_ref()
+    .ok_or_else(|| INVALID_STREAM_ERR.to_string())?;
+  let socket = socket2::SockRef::from(stream);
+
+  match interval {
+    None => socket.set_keepalive(false).map_err(|e| e.to_string())?,
+    Some(interval) => {
+      let keepalive = socket2::TcpKeepalive::new()
+        .with_time(interval)
+        .with_interval(interval);
+      socket
+        .set_tcp_keepalive(&keepalive)
+        .map_err(|e| e.to_string())?;
+    },
+  }
+
+  Ok(Value::nil())
+}
+
+/// `send_urgent(stream, data)`: sends `data` as TCP urgent data, which
+/// RFC 959 uses to interrupt a transfer. Returns the number of bytes sent.
+fn tcp_send_urgent(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 1);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TCP_STREAM));
+  enforce_method_arg_type_any_of!(ctx, 1, [ArgType::Bytes, ArgType::String]);
+
+  let data = if ctx.args[1].is_string() {
+    ctx.args[1].as_str().as_bytes().to_vec()
+  } else {
+    ctx.args[1].as_bytes()
+  };
+
+  let ptr = ctx.args[0].as_ptr_cell().borrow();
+  let tcp = ptr.downcast_ref::<ZuriTcp>().unwrap();
+  let stream = tcp
+    .stream
+    .as_ref()
+    .ok_or_else(|| INVALID_STREAM_ERR.to_string())?;
+  let sent = socket2::SockRef::from(stream)
+    .send_out_of_band(&data)
+    .map_err(|e| e.to_string())?;
+
+  Ok(Value::number(sent as f64))
+}
+
+/// `set_urgent_inline(stream, inline)`: whether urgent data arrives in
+/// the ordinary stream, where a reader sees it in order, instead of
+/// being kept apart.
+fn tcp_set_urgent_inline(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 1);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TCP_STREAM));
+  enforce_method_arg_type!(ctx, 1, ArgType::Bool);
+
+  let ptr = ctx.args[0].as_ptr_cell().borrow();
+  let tcp = ptr.downcast_ref::<ZuriTcp>().unwrap();
+  let stream = tcp
+    .stream
+    .as_ref()
+    .ok_or_else(|| INVALID_STREAM_ERR.to_string())?;
+  socket2::SockRef::from(stream)
+    .set_out_of_band_inline(ctx.args[1].as_bool())
+    .map_err(|e| e.to_string())?;
+
+  Ok(Value::nil())
 }
 
 fn tcp_set_nodelay(ctx: &mut ZuriContext) -> Result<Value, String> {

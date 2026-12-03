@@ -134,6 +134,18 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
       native(vm, "alpn_protocol", 1, false, tls_alpn_protocol),
     ),
     (
+      "tls_is_resumed",
+      native(vm, "is_resumed", 1, false, tls_is_resumed),
+    ),
+    (
+      "tls_config_add_cert_for",
+      native(vm, "add_cert_for", 4, false, tls_config_add_cert_for),
+    ),
+    (
+      "tls_config_fork",
+      native(vm, "fork", 1, false, tls_config_fork),
+    ),
+    (
       "tls_peer_certificate_der",
       native(
         vm,
@@ -255,6 +267,9 @@ struct ZuriTlsConfig {
   extra_ca_pems: Vec<String>,
   cert_chain_pem: Option<String>,
   key_pem: Option<String>,
+  /// Certificates chosen by the name the client asks for (SNI), as
+  /// (name, chain, key). A name may start with `*.` to cover one label.
+  sni_certs: Vec<(String, String, String)>,
   require_client_cert: bool,
   alpn: Vec<Vec<u8>>,
   min_version: Option<u16>,
@@ -271,6 +286,7 @@ impl ZuriTlsConfig {
       extra_ca_pems: Vec::new(),
       cert_chain_pem: None,
       key_pem: None,
+      sni_certs: Vec::new(),
       require_client_cert: false,
       alpn: Vec::new(),
       min_version: None,
@@ -372,15 +388,11 @@ impl ZuriTlsConfig {
       return Ok(config.clone());
     }
 
-    let (chain_pem, key_pem) = self
-      .cert_chain_pem
-      .as_ref()
-      .zip(self.key_pem.as_ref())
-      .ok_or_else(|| {
-        "tls: a server needs set_cert_chain() called before it can accept connections".to_string()
-      })?;
-    let chain = parse_cert_chain_pem(chain_pem)?;
-    let key = parse_private_key_pem(key_pem)?;
+    if self.cert_chain_pem.is_none() && self.sni_certs.is_empty() {
+      return Err(
+        "tls: a server needs set_cert_chain() called before it can accept connections".to_string(),
+      );
+    }
 
     let versions = self.protocol_versions();
     let builder = ServerConfig::builder_with_protocol_versions(&versions);
@@ -395,15 +407,88 @@ impl ZuriTlsConfig {
       builder.with_no_client_auth()
     };
 
-    let mut config = builder
-      .with_single_cert(chain, key)
-      .map_err(|e| format!("tls: invalid server certificate/key: {e}"))?;
+    let mut config = if self.sni_certs.is_empty() {
+      let (chain_pem, key_pem) = self
+        .cert_chain_pem
+        .as_ref()
+        .zip(self.key_pem.as_ref())
+        .ok_or_else(|| {
+          "tls: a server needs set_cert_chain() called before it can accept connections".to_string()
+        })?;
+      let chain = parse_cert_chain_pem(chain_pem)?;
+      let key = parse_private_key_pem(key_pem)?;
+      builder
+        .with_single_cert(chain, key)
+        .map_err(|e| format!("tls: invalid server certificate/key: {e}"))?
+    } else {
+      let mut resolver = SniResolver {
+        by_name: std::collections::HashMap::new(),
+        fallback: None,
+      };
+      if let (Some(chain_pem), Some(key_pem)) = (&self.cert_chain_pem, &self.key_pem) {
+        resolver.fallback = Some(certified_key(chain_pem, key_pem)?);
+      }
+      for (name, chain_pem, key_pem) in &self.sni_certs {
+        resolver.by_name.insert(
+          name.to_ascii_lowercase(),
+          certified_key(chain_pem, key_pem)?,
+        );
+      }
+      builder.with_cert_resolver(Arc::new(resolver))
+    };
     config.alpn_protocols = self.alpn.clone();
 
     let config = Arc::new(config);
     self.server_config = Some(config.clone());
     Ok(config)
   }
+}
+
+/// Picks a server certificate by the name the client asked for, falling
+/// back to the one set with `set_cert_chain()`.
+#[derive(Debug)]
+struct SniResolver {
+  by_name: std::collections::HashMap<String, Arc<rustls::sign::CertifiedKey>>,
+  fallback: Option<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl rustls::server::ResolvesServerCert for SniResolver {
+  fn resolve(
+    &self,
+    hello: rustls::server::ClientHello<'_>,
+  ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+    if let Some(name) = hello.server_name() {
+      let name = name.to_ascii_lowercase();
+      if let Some(found) = self.by_name.get(&name) {
+        return Some(found.clone());
+      }
+      if let Some(dot) = name.find('.') {
+        if let Some(found) = self.by_name.get(&format!("*{}", &name[dot..])) {
+          return Some(found.clone());
+        }
+      }
+    }
+    self.fallback.clone()
+  }
+}
+
+fn certified_key(
+  chain_pem: &str,
+  key_pem: &str,
+) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+  let chain = parse_cert_chain_pem(chain_pem)?;
+  let key = parse_private_key_pem(key_pem)?;
+  let provider = CryptoProvider::get_default()
+    .cloned()
+    .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+  let signing_key = provider
+    .key_provider
+    .load_private_key(key)
+    .map_err(|e| format!("tls: invalid server key: {e}"))?;
+  Ok(Arc::new(rustls::sign::CertifiedKey::new(
+    chain,
+    signing_key,
+  )))
 }
 
 pub(crate) fn parse_cert_chain_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
@@ -1308,6 +1393,82 @@ fn tls_close_now(ctx: &mut ZuriContext) -> Result<Value, String> {
   ptr.type_name = TLS_STREAM_CLOSED;
 
   Ok(Value::nil())
+}
+
+fn tls_is_resumed(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 0);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TLS_STREAM));
+
+  let kind = with_stream(ctx, |s| {
+    Ok(match s {
+      ZuriTlsStream::Client(stream) => stream.conn.handshake_kind(),
+      ZuriTlsStream::Server(stream) => stream.conn.handshake_kind(),
+      ZuriTlsStream::Closed => None,
+    })
+  })?;
+
+  Ok(Value::bool(matches!(
+    kind,
+    Some(rustls::HandshakeKind::Resumed)
+  )))
+}
+
+fn tls_config_add_cert_for(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 3);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TLS_CONFIG));
+  enforce_method_arg_type!(ctx, 1, ArgType::String);
+  enforce_method_arg_type!(ctx, 2, ArgType::String);
+  enforce_method_arg_type!(ctx, 3, ArgType::String);
+
+  let name = ctx.args[1].as_str().trim_end_matches('.').to_string();
+  let chain = ctx.args[2].as_str().to_string();
+  let key = ctx.args[3].as_str().to_string();
+
+  // Parsing here reports a bad certificate where it was added, not at
+  // the first handshake.
+  certified_key(&chain, &key)?;
+
+  with_config_at(ctx, 0, |config| {
+    config.sni_certs.push((name, chain, key));
+    config.invalidate();
+    Ok(Value::nil())
+  })
+}
+
+fn tls_config_fork(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 0);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TLS_CONFIG));
+
+  let copy = with_config_at(ctx, 0, |config| {
+    // Building first, when there is a certificate to build with, means
+    // every fork shares the parsed certificate and only the session
+    // cache is new.
+    let server_config = if config.cert_chain_pem.is_some() || !config.sni_certs.is_empty() {
+      let built = config.build_server_config()?;
+      let mut fresh = (*built).clone();
+      fresh.session_storage = rustls::server::ServerSessionMemoryCache::new(64);
+      Some(Arc::new(fresh))
+    } else {
+      None
+    };
+
+    Ok(ZuriTlsConfig {
+      root_store_mode: config.root_store_mode,
+      extra_ca_pems: config.extra_ca_pems.clone(),
+      cert_chain_pem: config.cert_chain_pem.clone(),
+      key_pem: config.key_pem.clone(),
+      sni_certs: config.sni_certs.clone(),
+      require_client_cert: config.require_client_cert,
+      alpn: config.alpn.clone(),
+      min_version: config.min_version,
+      max_version: config.max_version,
+      insecure: config.insecure,
+      client_config: None,
+      server_config,
+    })
+  })?;
+
+  Ok(ctx.heap().alloc_ptr(TLS_CONFIG, copy))
 }
 
 fn tls_alpn_protocol(ctx: &mut ZuriContext) -> Result<Value, String> {

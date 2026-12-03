@@ -115,6 +115,12 @@ bzip2 = "0.6.1"
 # brotli is pure Rust top to bottom, no backend choice needed.
 brotli = "8.0.4"
 
+# --- net::tcp (src/modules/net_tcp.rs) ------------------------------------------
+
+# Socket options the standard library leaves out: keepalive timing and
+# TCP urgent data.
+socket2 = { version = "0.5", features = ["all"] }
+
 # --- net::tls / net::dtls (src/modules/net_tls.rs, src/modules/net_dtls.rs) ----
 
 # rustls picks aws-lc-rs as its crypto provider by default (the "aws_lc_rs"

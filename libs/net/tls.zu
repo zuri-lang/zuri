@@ -86,8 +86,8 @@ class TlsConfig {
    * certificate, no ALPN protocols, and both TLS 1.2 and TLS 1.3
    * enabled.
    */
-  @new() {
-    self._ptr = _net_tls.tls_config_new()
+  @new(_ptr) {
+    self._ptr = _ptr == nil ? _net_tls.tls_config_new() : _ptr
   }
 
   /**
@@ -211,6 +211,48 @@ class TlsConfig {
    */
   set_insecure(insecure) {
     _net_tls.tls_config_set_insecure(self._ptr, insecure)
+  }
+
+  /**
+   * Adds a server certificate for one host name, chosen when a client
+   * asks for that name during the handshake (SNI). This is how one
+   * listening socket serves several sites, each with its own
+   * certificate.
+   *
+   * A name that starts with `*.` matches any single label in its
+   * place, so `*.example.com` covers `ftp.example.com` but not
+   * `example.com` itself. A client that asks for no name, or for a
+   * name with no certificate of its own, gets the one from
+   * `set_cert_chain()`, if there is one.
+   *
+   * @param string name: the host name
+   * @param string cert_chain: the certificate chain, in PEM
+   * @param string private_key: the matching private key, in PEM
+   * @throws Error if the certificate or key can't be read
+   */
+  add_cert_for(name, cert_chain, private_key) {
+    _net_tls.tls_config_add_cert_for(self._ptr, name, cert_chain, private_key)
+  }
+
+  /**
+   * Returns a copy of this configuration with a TLS session cache of
+   * its own.
+   *
+   * A client that comes back with a session it started on a connection
+   * using the copy can resume it, and a session from anywhere else is
+   * negotiated in full. An FTPS server makes one copy for each control
+   * connection and uses it for that session's data connections too, so
+   * `TlsStream.is_resumed()` on a data connection proves the client is
+   * the one that opened the control connection.
+   *
+   * The copy shares everything else, including certificates that have
+   * already been loaded, so making one is cheap.
+   *
+   * @returns TlsConfig
+   * @throws Error if the server certificate can't be read
+   */
+  fork() {
+    return TlsConfig(_net_tls.tls_config_fork(self._ptr))
   }
 }
 
@@ -595,6 +637,16 @@ class TlsStream {
    */
   alpn_protocol() {
     return _net_tls.tls_alpn_protocol(self._ptr)
+  }
+
+  /**
+   * Whether the handshake resumed an earlier session instead of
+   * negotiating a new one.
+   *
+   * @returns bool
+   */
+  is_resumed() {
+    return _net_tls.tls_is_resumed(self._ptr)
   }
 
   /**

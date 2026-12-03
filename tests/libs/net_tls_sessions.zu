@@ -1,0 +1,122 @@
+/**
+ * TLS session reuse scoped by `TlsConfig.fork()`, certificates chosen by
+ * the name the client asks for, and the TCP options an FTP control
+ * connection needs: keepalive and urgent data delivered inline.
+ */
+
+import isolate
+import net
+import net.tls
+import .net_tls_sessions_server
+
+var ca_cert = '-----BEGIN CERTIFICATE-----
+MIIBnDCCAUOgAwIBAgIUeWaA1kIpfHmP8pCrmYnl7E501IUwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRWnVyaSBUZXN0IFJvb3QgQ0EwHhcNMjYwODI4MDE1MjE1WhcN
+MzYwODI1MDE1MjE1WjAcMRowGAYDVQQDDBFadXJpIFRlc3QgUm9vdCBDQTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABFAaDC18AhIebjzRZpFvvbvzcuboDHU5lMqS
+ikGzkBAJSpBvmNiilC6S87CtECJcSyUH99BGoXW1V7ZKPyY8fJijYzBhMB0GA1Ud
+DgQWBBQ3dj3HS36c++2sfxUEXvzdETg99zAfBgNVHSMEGDAWgBQ3dj3HS36c++2s
+fxUEXvzdETg99zAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggq
+hkjOPQQDAgNHADBEAiB9+2A7FyeRsuGsGYMK8doy3Il6VM9aaoeg44Z+VhpdogIg
+O/OaIrLQfEgEqK/tBQDGYtaFpM2SiUwNlGYCpDYL2OM=
+-----END CERTIFICATE-----
+'
+
+var server_cert = '-----BEGIN CERTIFICATE-----
+MIIBxjCCAWugAwIBAgIUKY6KD8+UhDTVfnuwbeg/aqGZjEUwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRWnVyaSBUZXN0IFJvb3QgQ0EwHhcNMjYwODI4MDE1MjE1WhcN
+MzYwODI1MDE1MjE1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAQktM0xvAHGLQrfkjDG9GgqlkQ7Jp/M3J5nouQxtkO2DRbN
+8wTgShvkOwPLtTn4QsZzNvNcfYd5yVw3QEbWUygko4GSMIGPMAwGA1UdEwEB/wQC
+MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQT
+MBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQUYWdSTBIeJ8/+kYIfmzI1jQtz
+t3owHwYDVR0jBBgwFoAUN3Y9x0t+nPvtrH8VBF783RE4PfcwCgYIKoZIzj0EAwID
+SQAwRgIhAKyTEhmIrP+F4HYULeh1NlzYB+Fn8xgSY3OHQEemXM0eAiEA+zIv/TKY
+ygqPPVtOmV8uMme4Jp3vxdZJhkGY4OPTTUQ=
+-----END CERTIFICATE-----
+'
+
+var server_key = '-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIKCvr/d71GiDa9QHie6zXXMk+h/PJ6j2mc2dr31IL/xIoAoGCCqGSM49
+AwEHoUQDQgAEJLTNMbwBxi0K35IwxvRoKpZEOyafzNyeZ6LkMbZDtg0WzfME4Eob
+5DsDy7U5+ELGczbzXH2HeclcN0BG1lMoJA==
+-----END EC PRIVATE KEY-----
+'
+
+var client_config = tls.TlsConfig()
+
+client_config.add_ca_pem(ca_cert)
+
+def visit(address, name) {
+  var socket = net.TcpStream()
+
+  socket.connect(address)
+
+  var stream = tls.TlsStream.connect(socket, client_config, name)
+  var greeting = stream.read(16)
+
+  stream.shutdown()
+  stream.read_all()
+  stream.close()
+
+  return greeting.to_string()
+}
+
+# One client configuration for all three connections, as an FTPS client
+# uses for its control and data connections.
+var channel = isolate.channel(2)
+var task = isolate.spawn(
+  net_tls_sessions_server.resumption_server,
+  channel,
+  server_cert,
+  server_key,
+)
+var address = channel.recv()
+
+for index in [1, 2, 3] {
+  visit(address, 'localhost')
+}
+
+echo 'resumed: ${channel.recv()}'
+task.join()
+
+var sni_channel = isolate.channel(1)
+var sni_task = isolate.spawn(
+  net_tls_sessions_server.sni_server,
+  sni_channel,
+  server_cert,
+  server_key,
+)
+var sni_address = sni_channel.recv()
+
+echo 'sni localhost: ${visit(sni_address, 'localhost')}'
+
+var refused = false
+
+catch {
+  visit(sni_address, 'example.org')
+} as error {
+  refused = true
+}
+
+echo 'sni unknown name refused: ${refused}'
+sni_task.join()
+
+var urgent_channel = isolate.channel(2)
+var urgent_task = isolate.spawn(
+  net_tls_sessions_server.urgent_server,
+  urgent_channel,
+)
+var urgent_address = urgent_channel.recv()
+var sender = net.TcpStream()
+
+sender.connect(urgent_address)
+sender.set_keepalive(30000)
+sender.set_keepalive(nil)
+sender.write_all('AB')
+echo 'urgent sent: ${sender.send_urgent('!')}'
+sender.write_all('CD')
+sender.shutdown(net.Shutdown.WRITE)
+echo 'urgent inline: ${urgent_channel.recv()}'
+sender.close()
+urgent_task.join()
