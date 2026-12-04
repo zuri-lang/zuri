@@ -55,10 +55,12 @@ def summary() {
 # Returns true if an error was raised, false if fn completed normally.
 def raises(fn) {
   catch {
+    fn()
+
+    return false
+  } as e {
     return true
-  } as e
-  fn()
-  return false
+  }
 }
 
 # Asserts that two byte strings have identical content.
@@ -357,6 +359,21 @@ ok('result contains public_pem')
 assert rsa2k['private_pem'].starts_with('-----BEGIN'),
     'private_pem must be PEM-encoded'
 ok('private_pem is valid PEM')
+
+var rsa3k = crypto.rsa.generate(3072)
+
+var rsa3k_message = 'signed with 3072 bits'.to_bytes()
+
+assert crypto.rsa.verify(
+  rsa3k.public_pem,
+  rsa3k_message,
+  crypto.rsa.sign(rsa3k.private_pem, rsa3k_message, nil),
+  nil,
+),
+    'a 3072-bit key must sign and verify'
+assert raises(@() => crypto.rsa.generate(1024)),
+    'rsa.generate() must refuse sizes other than 2048, 3072 and 4096'
+ok('3072-bit keys, and other sizes refused')
 
 assert rsa2k['public_pem'].starts_with('-----BEGIN'),
     'public_pem must be PEM-encoded'
@@ -928,21 +945,15 @@ ok('chacha20.encrypt() rejects bad nonce size')
 assert raises(@() {
   crypto.rsa.generate(1024)
 }),
-    'rsa.generate() must reject bit counts other than 2048/4096'
+    'rsa.generate() must reject bit counts other than 2048, 3072 and 4096'
 ok('rsa.generate(1024) raises')
-
-assert raises(@() {
-  crypto.rsa.generate(3072)
-}),
-    'rsa.generate(3072) must raise'
-ok('rsa.generate(3072) raises')
 
 # ECDSA: unknown curve
 assert raises(@() {
-  crypto.ecdsa.generate('P-521')
+  crypto.ecdsa.generate('P-192')
 }),
     'ecdsa.generate() must reject unknown curves'
-ok('ecdsa.generate("P-521") raises')
+ok('ecdsa.generate("P-192") raises')
 
 # Argon2: salt too short
 assert raises(@() {

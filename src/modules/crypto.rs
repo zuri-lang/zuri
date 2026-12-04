@@ -680,8 +680,8 @@ fn rsa_generate_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_arg_type!(ctx, 0, ArgType::Number);
 
   let bits = ctx.args[0].as_number() as i64;
-  if bits != 2048 && bits != 4096 {
-    return Err("rsa_generate(): bits must be 2048 or 4096".to_string());
+  if bits != 2048 && bits != 3072 && bits != 4096 {
+    return Err("rsa_generate(): bits must be 2048, 3072 or 4096".to_string());
   }
 
   let priv_key = RsaPrivateKey::new(&mut OsRng, bits as usize)
