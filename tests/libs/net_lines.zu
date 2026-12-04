@@ -1,10 +1,9 @@
 /**
- * A connection read and written in lines, over a socket pair, with the
- * errors a protocol on top can choose for itself.
+ * A connection read and written in lines, over two loopback sockets,
+ * with the errors a protocol on top can choose for itself.
  */
 
 import net
-import net.unix
 import net.lines { LineStream }
 
 class Strict < LineStream {
@@ -17,7 +16,17 @@ class Strict < LineStream {
   }
 }
 
-var pair = unix.pair()
+var listener = net.TcpStream()
+
+listener.bind('127.0.0.1:0')
+
+var client = net.TcpStream()
+
+client.connect('127.0.0.1:${listener.local_address().port()}', 2000)
+
+var pair = [client, listener.accept()]
+
+listener.close()
 var near = LineStream(pair[0], false)
 var far = LineStream(pair[1], false)
 
