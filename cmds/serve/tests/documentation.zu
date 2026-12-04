@@ -67,12 +67,20 @@ var RADAR = '/**
 def sweep() {}
 '
 
+# Generous, as the harness is with a server starting: a debug build on
+# a machine running every suite at once can take far longer over one
+# page than the client's default allows.
+var REQUEST_TIMEOUT = 120000
+
 def page(path: string) {
-  return http.get(world.url + path).as_text()
+  return http.get(world.url + path, { timeout: REQUEST_TIMEOUT }).as_text()
 }
 
 def unfollowed(path: string) {
-  return http.get(world.url + path, { follow_redirects: false })
+  return http.get(world.url + path, {
+    follow_redirects: false,
+    timeout: REQUEST_TIMEOUT,
+  })
 }
 
 before_all(@{
@@ -269,9 +277,8 @@ describe('the Source tab', @{
   })
 
   it('goes straight to a file a filter names in full', @{
-    var answer = http.get(
-      world.url + '/packages/weather-kit?tab=source&find=project.toml',
-      { follow_redirects: false },
+    var answer = unfollowed(
+      '/packages/weather-kit?tab=source&find=project.toml',
     )
 
     expect(answer.status).to_equal(302)
