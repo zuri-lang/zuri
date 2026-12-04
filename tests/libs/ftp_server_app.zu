@@ -73,10 +73,15 @@ def plain_server(channel) {
 
 /**
  * FTPS with TLS required on every connection and every data connection
- * resuming the control connection's session, over a directory on disk.
+ * resuming the control connection's session, over a directory on disk,
+ * with its password kept as an Argon2id hash.
  */
 def tls_server(channel, certificate, key, root) {
-  var server = ftp.FtpServer({ port: 0, login_delay: 0 })
+  var server = ftp.FtpServer({
+    port: 0,
+    login_delay: 0,
+    password_hash: 'argon2',
+  })
   var seen = { transfers: [], changes: [], errors: [] }
 
   server.use_tls(certificate, key)

@@ -36,7 +36,6 @@
 
 #! part of the ftp module
 
-import bcrypt
 import compress.checksum
 import compress.zlib
 import crypto
@@ -46,6 +45,7 @@ import net
 import net.tls
 import os
 
+import ._password
 import ._text { LineEndings }
 import ._time
 import .control { ControlConnection }
@@ -278,6 +278,7 @@ class FtpServer {
    * | `max_upload` | none | The largest upload, in bytes |
    * | `rate_limit` | none | Bytes per second for each session's transfers |
    * | `compression` | `true` | Offer `MODE Z` |
+   * | `password_hash` | `bcrypt` | How `add_user()` stores passwords: `bcrypt`, or `argon2` for Argon2id |
    *
    * @param ?dict options
    */
@@ -307,6 +308,13 @@ class FtpServer {
     self.max_upload = given.get('max_upload', nil)
     self.rate_limit = given.get('rate_limit', nil)
     self.compression = given.get('compression', true)
+    self.password_hash = given.get('password_hash', 'bcrypt')
+
+    if self.password_hash != 'bcrypt' and self.password_hash != 'argon2' {
+      raise ValueError(
+        'password_hash must be bcrypt or argon2, not ${self.password_hash}',
+      )
+    }
 
     self._users = {}
     self._tls = nil
@@ -443,7 +451,8 @@ class FtpServer {
 
   /**
    * Adds an account, for servers with a handful of users. The password
-   * is kept as a bcrypt hash.
+   * is kept only as a hash: bcrypt by default, or Argon2id when the
+   * server was created with `password_hash: 'argon2'`.
    *
    * @param string username
    * @param string password
@@ -457,7 +466,7 @@ class FtpServer {
     }
 
     self._users[username] = {
-      hash: bcrypt.hash(password, nil),
+      hash: _password.hash(password, self.password_hash),
       filesystem: options.filesystem,
       home: options.get('home', '/'),
       permissions: options.get('permissions', Permissions(nil)),
@@ -1498,7 +1507,7 @@ class FtpServer {
     } else if self._users.contains(session.username) {
       var user = self._users[session.username]
 
-      accepted = bcrypt.compare(argument, user.hash)
+      accepted = _password.matches(argument, user.hash)
 
       if accepted {
         session.filesystem = user.filesystem
