@@ -575,7 +575,8 @@ impl Process {
   #[cfg(windows)]
   pub fn kill(&mut self, signal: Option<i32>) -> Result<(), String> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
 
     match windows_action(signal.unwrap_or(DEFAULT_SIGNAL))? {
       // Holding a `Child` is itself the answer: its handle keeps the
@@ -588,10 +589,16 @@ impl Process {
         // handle we are holding cannot.
         let handle = self.child.as_raw_handle() as _;
         if unsafe { TerminateProcess(handle, status) } == 0 {
-          return Err(format!(
-            "could not terminate the process: {}",
-            std::io::Error::last_os_error()
-          ));
+          let error = std::io::Error::last_os_error();
+
+          // Windows refuses to terminate a process that has already
+          // exited, with "access denied". It ended, which is what was
+          // asked for, as `Child::kill` treats it too.
+          if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            return Ok(());
+          }
+
+          return Err(format!("could not terminate the process: {}", error));
         }
         Ok(())
       },
