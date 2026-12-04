@@ -108,7 +108,7 @@ modules = ["mail"]
 [[reference.groups]]
 title = "Remote Access and File Transfer"
 description = "Logging in to other machines, running commands and tunnels there, and moving files to and from them."
-modules = ["ftp"]
+modules = ["ssh", "ftp"]
 
 [[reference.groups]]
 title = "Interoperability"
