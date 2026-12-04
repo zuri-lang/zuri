@@ -1,0 +1,252 @@
+/**
+ * @module ssh
+ *
+ * The `ssh` module implements SSH, the protocol for logging in to other
+ * machines and running commands on them over an encrypted connection.
+ *
+ * The client logs in to a server the way OpenSSH's `ssh` does, reading
+ * the same `~/.ssh/config`, `known_hosts` and key files, and using the
+ * same agent. Over the connection it runs commands, opens shells on a
+ * terminal, starts subsystems and carries tunnels. The server is the
+ * other side: it checks passwords and keys through your handlers,
+ * reads `authorized_keys` with its options, and runs commands, shells
+ * and tunnels as those handlers and its options allow. Both work with
+ * OpenSSH, and are written in Zuri on top of `crypto`.
+ *
+ * SFTP and SCP, file transfer over SSH, are in the `ftp` module, which
+ * builds on this one.
+ *
+ * ```zuri,ignore
+ * import ssh
+ *
+ * var client = ssh.connect('ada@build.example.com', { keys: [file('/home/ada/.ssh/id_ed25519').read()] })
+ * var result = client.exec('make test', nil)
+ *
+ * echo result.exit_status
+ * echo result.stdout.to_string()
+ *
+ * client.close()
+ * ```
+ *
+ * ### Contents
+ *
+ * | | |
+ * | - | - |
+ * | `connect()` | connects to a server and logs in |
+ * | `SshClient` | a connection to a server |
+ * | `ExecResult` | what a command printed, and how it ended |
+ * | `Channel` | one stream of a connection: a command, a shell or a tunnel |
+ * | `SshServer` | the receiving side of SSH |
+ * | `SshSession` | one connection to the server, and who logged in |
+ * | `PublicKey`, `PrivateKey` | keys, read, written, made and used to sign |
+ * | `Certificate` | an OpenSSH certificate, a key signed by another |
+ * | `load_private()`, `parse_public()`, `generate()` | reading keys from text, and making new ones |
+ * | `KnownHosts` | the host keys a client has seen before |
+ * | `AgentClient` | a connection to an agent such as `ssh-agent` |
+ * | `KeyAgent` | an agent of your own, holding keys in memory |
+ * | `ssh.authorized_keys` | the keys an account accepts, with their options |
+ * | `ssh.config` | OpenSSH's client configuration |
+ * | `SshError` | the base class of every error raised here |
+ *
+ * ### Running commands
+ *
+ * `exec()` runs a command to the end and returns its output and exit
+ * status. `open_exec()` returns the command's `Channel` instead, to
+ * read output as it arrives or feed it input, and `shell()` starts a
+ * shell on a terminal.
+ *
+ * ```zuri,ignore
+ * var build = client.open_exec('tail -f /var/log/build.log', nil)
+ *
+ * while true {
+ *   var piece = build.read(nil)
+ *
+ *   if piece.is_empty() {
+ *     break
+ *   }
+ *
+ *   echo piece.to_string()
+ * }
+ * ```
+ *
+ * `open_tunnel()` reaches another host from the server, as `ssh -L`
+ * does for each connection, and `forward_remote()` has the server
+ * listen on a port and send each connection back, as `ssh -R` does.
+ * A `Channel` reads and writes like a socket, so a tunnel can carry
+ * any protocol, such as a database's.
+ *
+ * ### Checking the server
+ *
+ * A client refuses a server whose host key it has no record of, as
+ * `ssh` does with `StrictHostKeyChecking yes`, and a server whose key
+ * differs from the one recorded. `host_key_check: 'accept-new'` records
+ * a new host's key on first use, `host_key` accepts one key or
+ * fingerprint and nothing else, and `on_host_key` lets a program
+ * decide. A key marked `@revoked` is refused even with checking off.
+ *
+ * ### Logging in
+ *
+ * The client tries what the server accepts in the order OpenSSH does:
+ * keys from the agent, then the keys it was given or finds in
+ * `~/.ssh`, then keyboard-interactive, then a password. RSA keys sign
+ * with SHA-512 or SHA-256 when the server says it takes them. A key
+ * can carry an OpenSSH certificate, and with `forward_agent` the
+ * server may use the agent too, for logging in somewhere further on.
+ *
+ * Servers that are only reachable through another are reached with
+ * `proxy_jump`, as `ssh -J` does, `proxy_command`, or a SOCKS or HTTP
+ * proxy.
+ *
+ * ### Running a server
+ *
+ * ```zuri,ignore
+ * import ssh
+ * import ssh.authorized_keys
+ *
+ * var server = ssh.SshServer({ host: '0.0.0.0', port: 2222 })
+ *
+ * server.add_host_key(ssh.load_private(file('/etc/myapp/host_ed25519').read(), nil))
+ * server.on_publickey(@(session, key) {
+ *   var entries = authorized_keys.load('/etc/myapp/keys/${session.username}')
+ *
+ *   return authorized_keys.find(entries, key, session.username, session.peer)
+ * })
+ * server.on_exec(@(session, channel, command) {
+ *   channel.write('you asked for ${command}\n')
+ *   channel.exit(0)
+ * })
+ *
+ * server.listen()
+ * ```
+ *
+ * Handlers decide who logs in with a password, a key or
+ * keyboard-interactive, what an `exec` or `shell` request does, and
+ * which tunnels are allowed. Subsystems are added by name, which is how
+ * `ftp.SftpServer` serves SFTP. With `run_commands` set, commands and
+ * shells run as real processes, on a terminal when the client asks for
+ * one, as the user the server runs as.
+ *
+ * ### Keys
+ *
+ * ```zuri
+ * import ssh
+ *
+ * var key = ssh.parse_public('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl backup@vault')
+ *
+ * echo key.type
+ * echo key.fingerprint(nil)
+ * echo key.comment
+ * ```
+ *
+ * ```console
+ * ssh-ed25519
+ * SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+ * backup@vault
+ * ```
+ *
+ * Private keys are read in the OpenSSH format `ssh-keygen` writes,
+ * encrypted with a passphrase or not, in PEM (PKCS#1, SEC1 and PKCS#8,
+ * including keys encrypted with AES the way OpenSSL does it), and in
+ * PuTTY's `.ppk` format, versions 2 and 3. Public keys are read as `authorized_keys` and `known_hosts`
+ * write them, and in the RFC 4716 format. `generate()` makes Ed25519,
+ * ECDSA and RSA keys, which can be written out in the OpenSSH format
+ * and read by `ssh-keygen`.
+ *
+ * ### Algorithms
+ *
+ * The defaults, most preferred first:
+ *
+ * | | Defaults |
+ * | - | - |
+ * | Key exchange | `mlkem768x25519-sha256`, `curve25519-sha256` (also as `curve25519-sha256@libssh.org`), `ecdh-sha2-nistp256`, `-nistp384`, `-nistp521`, `diffie-hellman-group-exchange-sha256`, `diffie-hellman-group16-sha512`, `-group18-sha512`, `-group14-sha256` |
+ * | Host keys and signatures | `ssh-ed25519`, `ecdsa-sha2-nistp256`, `-nistp384`, `-nistp521`, `rsa-sha2-512`, `rsa-sha2-256`; for logging in, the certificate form of each too |
+ * | Ciphers | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`, `aes256-ctr`, `aes192-ctr`, `aes128-ctr` |
+ * | MACs | `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `hmac-sha2-256`, `hmac-sha2-512` |
+ * | Compression | none, or `zlib@openssh.com` and `zlib` when asked for |
+ *
+ * `mlkem768x25519-sha256` combines ML-KEM with X25519, so a recording
+ * of the connection should stay secret even from someone who later
+ * has a large quantum computer.
+ *
+ * For servers too old to offer anything better, these work when a
+ * connection is given them by name: `diffie-hellman-group14-sha1`, RSA
+ * signatures with SHA-1 (`ssh-rsa`), the CBC ciphers `aes256-cbc`,
+ * `aes192-cbc` and `aes128-cbc`, and the MACs `hmac-sha1-etm@openssh.com`
+ * and `hmac-sha1`.
+ * Keys are exchanged again after 1 GiB or an hour, whichever comes
+ * first.
+ *
+ * ### Standards
+ *
+ * | Specification | What it covers |
+ * | - | - |
+ * | RFC 4251 | The architecture and the data types on the wire |
+ * | RFC 4252 | Authentication: `none`, `publickey`, `password`, including password changes |
+ * | RFC 4253 | The transport: version exchange, algorithm negotiation, key exchange, packets |
+ * | RFC 4254 | Connections: channels, commands, shells, terminals, signals, tunnels and remote forwarding |
+ * | RFC 4256 | Keyboard-interactive authentication |
+ * | RFC 4344 | AES in CTR mode |
+ * | RFC 4419 | Diffie-Hellman group exchange |
+ * | RFC 4716 | The public key file format, read only |
+ * | RFC 5647 | AES-GCM, in the form OpenSSH uses |
+ * | RFC 5656 | ECDH key exchange and ECDSA keys on NIST curves |
+ * | RFC 6668 | HMAC with SHA-256 and SHA-512 |
+ * | RFC 8268 | The larger MODP groups for Diffie-Hellman with SHA-2 |
+ * | RFC 8308 | Extension negotiation, and `server-sig-algs` |
+ * | RFC 8332 | RSA signatures with SHA-256 and SHA-512 |
+ * | RFC 8709 | Ed25519 keys |
+ * | RFC 8731 | `curve25519-sha256` |
+ * | RFC 9987 | The agent protocol |
+ * | draft-ietf-sshm-mlkem-hybrid-kex | `mlkem768x25519-sha256` |
+ * | draft-ietf-sshm-strict-kex | Strict key exchange, against the Terrapin attack (CVE-2023-48795) |
+ *
+ * It also follows OpenSSH's own extensions, as its `PROTOCOL` files
+ * describe them: `chacha20-poly1305@openssh.com`, encrypt-then-MAC,
+ * delayed `zlib@openssh.com` compression, certificates, the private
+ * key format, host-bound public key authentication, agent forwarding,
+ * `ping@openssh.com`, `keepalive@openssh.com` and tunnels to Unix
+ * sockets. Security keys (`sk-` key types) are verified, and a client
+ * signs with one through an agent.
+ *
+ * ### Limits
+ *
+ * There is no X11 forwarding, and no GSSAPI, so Kerberos logins
+ * (RFC 4462) are not available. Host keys are not looked up in DNS
+ * (SSHFP records), because the resolver does not validate DNSSEC. The
+ * `sntrup761x25519-sha512` key exchange, Ed448 keys, UMAC, and the
+ * 3DES, Blowfish and arcfour ciphers are not implemented.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import @.errors { * }
+import @.keys {
+  PublicKey,
+  PrivateKey,
+  Certificate,
+  load_private,
+  parse_public,
+  generate,
+}
+import @.client { SshClient, ExecResult }
+import @.connection { Channel }
+import @.known_hosts { KnownHosts }
+import @.agent { AgentClient, KeyAgent }
+import @.server { SshServer, SshSession }
+import @.authorized_keys
+import @.keys
+import @.known_hosts
+import @.config
+import @.agent
+
+/**
+ * Connects to a server and logs in. The options are those of
+ * `SshClient.connect()`.
+ *
+ * @param string target
+ * @param ?dict options
+ * @returns SshClient
+ */
+def connect(target: string, options: ?dict) {
+  return SshClient.connect(target, options)
+}

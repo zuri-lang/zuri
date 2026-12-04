@@ -1,0 +1,483 @@
+/**
+ * @module config
+ *
+ * Reads OpenSSH's client configuration, `~/.ssh/config`, so a program
+ * connects to `ssh.connect('build')` the way `ssh build` would.
+ *
+ * ```zuri,ignore
+ * import ssh.config
+ *
+ * var settings = config.load(nil).resolve('build', nil)
+ *
+ * echo settings.hostname
+ * echo settings.port
+ * echo settings.identityfile
+ * ```
+ *
+ * As in OpenSSH, the first value given for a setting is the one used,
+ * so specific `Host` blocks go before general ones. Keywords are read
+ * without regard to case and come back in lowercase. `Match` takes
+ * `host`, `originalhost`, `user`, `localuser`, `tagged`, `exec`, `all`,
+ * `canonical` and `final`. As in OpenSSH, `Match exec` runs its command
+ * through the shell, with the `%` tokens expanded, and matches when the
+ * command exits with status 0. A command only runs when the criteria
+ * before it on the line have matched.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import hash
+import os
+
+import .known_hosts { match_patterns }
+
+# Settings that can be given more than once, each adding to a list.
+var _MULTIPLE = [
+  'identityfile',
+  'certificatefile',
+  'localforward',
+  'remoteforward',
+  'dynamicforward',
+  'sendenv',
+  'setenv',
+]
+
+# Settings that are lists of algorithms, which `+`, `-` and `^` modify.
+var _ALGORITHMS = [
+  'ciphers',
+  'kexalgorithms',
+  'macs',
+  'hostkeyalgorithms',
+  'pubkeyacceptedalgorithms',
+  'casignaturealgorithms',
+]
+
+# Splits a line into its keyword and its arguments, honouring double
+# quotes, with `keyword=value` allowed as well as a space.
+def _split(line: string) {
+  var words = []
+  var current = ''
+  var quoted = false
+  var started = false
+
+  iter var at = 0; at < line.length(); at++ {
+    var ch = line[at]
+
+    if ch == '"' {
+      quoted = !quoted
+      started = true
+    } else if !quoted and
+        (ch == ' ' or ch == '\t' or (ch == '=' and words.is_empty())) {
+      if started {
+        words.append(current)
+        current = ''
+        started = false
+      }
+    } else {
+      current += ch
+      started = true
+    }
+  }
+
+  if started {
+    words.append(current)
+  }
+
+  return words
+}
+
+# Replaces the `%` tokens in `value` in one pass, so the `%` that `%%`
+# leaves is not read as the start of another token.
+def _expand(value: string, tokens: dict) {
+  var out = ''
+  var at = 0
+
+  while at < value.length() {
+    var token = value[at, at + 2 > value.length() ? value.length() : at + 2]
+
+    if token.length() == 2 and value[at] == '%' and tokens.contains(token) {
+      out += tokens[token]
+      at += 2
+    } else {
+      out += value[at]
+      at++
+    }
+  }
+
+  return out
+}
+
+# The `%` tokens OpenSSH expands in `Match exec` and in file paths.
+def _tokens(
+  host: string,
+  original: string,
+  port,
+  user: ?string,
+  alias: ?string,
+) {
+  var local = os.get_env('USER', nil) or os.get_env('USERNAME', nil) or ''
+  var full = ''
+
+  catch {
+    full = os.hostname()
+  } as error {
+    full = ''
+  }
+
+  var short = full.contains('.') ? full[0, full.index_of('.')] : full
+
+  return {
+    '%%': '%',
+    '%C': hash.sha1(full + host + '${port}' + (user or ''), false),
+    '%d': os.home_dir(),
+    '%h': host,
+    '%k': alias or original,
+    '%L': short,
+    '%l': full,
+    '%n': original,
+    '%p': '${port}',
+    '%r': user or '',
+    '%u': local,
+  }
+}
+
+/**
+ * The configuration of one or more files.
+ *
+ * @printable
+ */
+class SshConfig {
+
+  @new() {
+    self.blocks = []
+  }
+
+  /**
+   * Reads configuration text, with `Include` read relative to `folder`.
+   *
+   * @param string text
+   * @param ?string folder
+   * @returns SshConfig itself.
+   */
+  read(text: string, folder: ?string) {
+    var current = { kind: 'host', patterns: '*', settings: [] }
+
+    self.blocks.append(current)
+
+    for raw in text.replace('\r', '').split('\n') {
+      var line = raw.trim()
+
+      if line == '' or line.starts_with('#') {
+        continue
+      }
+
+      var words = _split(line)
+
+      if words.is_empty() {
+        continue
+      }
+
+      var keyword = words[0].lower()
+      var values = words[1, words.length()]
+
+      if keyword == 'host' {
+        current = { kind: 'host', patterns: ','.join(values), settings: [] }
+        self.blocks.append(current)
+      } else if keyword == 'match' {
+        current = { kind: 'match', criteria: values, settings: [] }
+        self.blocks.append(current)
+      } else if keyword == 'include' {
+        for pattern in values {
+          self._include(os.expand_user(pattern), folder, current)
+        }
+      } else {
+        current.settings.append([keyword, values])
+      }
+    }
+
+    return self
+  }
+
+  _include(pattern: string, folder: ?string, current) {
+    var path = pattern
+
+    if !os.is_absolute(path) {
+      path = os.join_paths(folder or os.join_paths(os.home_dir(), '.ssh'), path)
+    }
+
+    var paths = []
+
+    if path.contains('*') or path.contains('?') {
+      var directory = os.dir_name(path)
+      var name = os.base_name(path)
+
+      if os.dir_exists(directory) {
+        for entry in os.read_dir(directory).sort() {
+          if match_patterns(entry, name) {
+            paths.append(os.join_paths(directory, entry))
+          }
+        }
+      }
+    } else if file(path).exists() {
+      paths.append(path)
+    }
+
+    # Settings in an included file belong to the block that includes it,
+    # until the file starts a block of its own.
+    for included in paths {
+      var nested = SshConfig().read(
+        file(included).read(),
+        os.dir_name(included),
+      )
+
+      if !nested.blocks.is_empty() {
+        for setting in nested.blocks[0].settings {
+          current.settings.append(setting)
+        }
+
+        for block in nested.blocks[1, nested.blocks.length()] {
+          self.blocks.append(block)
+        }
+      }
+    }
+  }
+
+  _applies(
+    block,
+    host: string,
+    original: string,
+    user: ?string,
+    final: bool,
+    found: dict,
+  ) {
+    if block.kind == 'host' {
+      return match_patterns(original, block.patterns) or
+          match_patterns(host, block.patterns)
+    }
+
+    var criteria = block.criteria
+    var at = 0
+
+    while at < criteria.length() {
+      var name = criteria[at].lower()
+      var negate = name.starts_with('!')
+
+      if negate {
+        name = name[1, name.length()]
+      }
+
+      var result = false
+
+      if name == 'all' {
+        result = true
+        at++
+      } else if name == 'final' or name == 'canonical' {
+        result = final
+        at++
+      } else {
+        var argument = at + 1 < criteria.length() ? criteria[at + 1] : ''
+
+        if name == 'host' {
+          result = match_patterns(host, argument)
+        } else if name == 'originalhost' {
+          result = match_patterns(original, argument)
+        } else if name == 'user' {
+          result = user != nil and match_patterns(user, argument)
+        } else if name == 'localuser' {
+          result = match_patterns(
+            os.get_env('USER', nil) or os.get_env('USERNAME', nil) or '',
+            argument,
+          )
+        } else if name == 'tagged' {
+          result = match_patterns(found.get('tag', ''), argument)
+        } else if name == 'exec' {
+          var tokens = _tokens(
+            host,
+            original,
+            found.get('port', 22),
+            user,
+            found.get('hostkeyalias', nil),
+          )
+
+          result = os.exec(_expand(argument, tokens)).exit_code == 0
+        } else {
+          result = false
+        }
+
+        at += 2
+      }
+
+      if result == negate {
+        return false
+      }
+    }
+
+    return true
+  }
+
+  /**
+   * The settings for connecting to `host`, as `ssh -G` would print
+   * them: a dict keyed by lowercase keyword. Settings that can repeat,
+   * such as `identityfile`, are lists. `hostname`, `port` and `user`
+   * are always set.
+   *
+   * @param string host: the name as given to `ssh`.
+   * @param ?string user: a user given apart from the host, as with
+   *    `ssh -l`.
+   * @returns dict
+   */
+  resolve(host: string, user: ?string) {
+    var found = {}
+    var name = host
+
+    # Two passes, as OpenSSH makes: the second sees the host name the
+    # first chose, and is the one `Match final` applies to.
+    for pass in [false, true] {
+      for block in self.blocks {
+        if !self._applies(
+          block,
+          name,
+          host,
+          found.get('user', user),
+          pass,
+          found,
+        ) {
+          continue
+        }
+
+        for setting in block.settings {
+          var keyword = setting[0]
+          var values = setting[1]
+
+          if _MULTIPLE.contains(keyword) {
+            var list = found.get(keyword, [])
+
+            if !list.contains(' '.join(values)) {
+              list.append(' '.join(values))
+            }
+
+            found[keyword] = list
+          } else if !found.contains(keyword) {
+            found[keyword] = ' '.join(values)
+          }
+        }
+      }
+
+      if found.contains('hostname') {
+        name = found.hostname.replace('%h', host, false)
+      }
+    }
+
+    found.hostname = name
+    found.port = found.contains('port') ? found.port.to_number() : 22
+    found.user = user or
+        found.get('user', nil) or
+        os.get_env('USER', nil) or
+        os.get_env('USERNAME', nil)
+
+    var tokens = _tokens(
+      found.hostname,
+      host,
+      found.port,
+      found.user,
+      found.get('hostkeyalias', nil),
+    )
+
+    for keyword in [
+      'identityfile',
+      'certificatefile',
+      'userknownhostsfile',
+      'proxycommand',
+      'identityagent',
+      'controlpath',
+    ] {
+      if !found.contains(keyword) {
+        continue
+      }
+
+      var expand = @(value) => os.expand_user(_expand(value, tokens))
+
+      found[keyword] = is_list(found[keyword])
+          ? found[keyword].map(expand)
+          : expand(found[keyword])
+    }
+
+    return found
+  }
+
+  to_string() {
+    return '<SshConfig ${self.blocks.length()} blocks>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * Reads a configuration file: `~/.ssh/config` when no path is given. A
+ * missing file reads as empty.
+ *
+ * @param ?string path
+ * @returns SshConfig
+ */
+def load(path: ?string) {
+  var where = path or os.join_paths(os.home_dir(), '.ssh', 'config')
+  var config = SshConfig()
+
+  if file(where).exists() {
+    config.read(file(where).read(), os.dir_name(where))
+  }
+
+  return config
+}
+
+/**
+ * Applies OpenSSH's modifiers to a default list of algorithms: `+`
+ * adds to the end, `-` removes, `^` puts first, and a plain list
+ * replaces.
+ *
+ * ```zuri
+ * import ssh.config
+ *
+ * echo config.algorithms(['a', 'b', 'c'], '+d,e')
+ * echo config.algorithms(['a', 'b', 'c'], '-b')
+ * echo config.algorithms(['a', 'b', 'c'], '^c')
+ * ```
+ *
+ * ```console
+ * [a, b, c, d, e]
+ * [a, c]
+ * [c, a, b]
+ * ```
+ *
+ * @param list defaults
+ * @param ?string setting
+ * @returns list
+ */
+def algorithms(defaults: list, setting: ?string) {
+  if setting == nil or setting == '' {
+    return defaults
+  }
+
+  var named = setting[1, setting.length()].split(',')
+
+  if setting.starts_with('+') {
+    return defaults + named.filter(@(name) => !defaults.contains(name))
+  }
+
+  if setting.starts_with('-') {
+    return defaults.filter(
+      @(name) => !named.contains(name) and
+          !named.some(@(pattern) => match_patterns(name, pattern)),
+    )
+  }
+
+  if setting.starts_with('^') {
+    return named + defaults.filter(@(name) => !named.contains(name))
+  }
+
+  return setting.split(',')
+}

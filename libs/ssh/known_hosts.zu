@@ -1,0 +1,374 @@
+/**
+ * @module known_hosts
+ *
+ * The `known_hosts` file: the host keys a client has seen before, so it
+ * can tell the server it reached is the one it reached last time.
+ *
+ * It reads everything OpenSSH writes: host name patterns with `*`, `?`
+ * and `!`, ports other than 22 written `[host]:port`, names hashed so
+ * the file does not list where its owner goes, and the `@cert-authority`
+ * and `@revoked` markers.
+ *
+ * ```zuri,ignore
+ * import ssh.known_hosts { KnownHosts }
+ *
+ * var hosts = KnownHosts.load('/home/ada/.ssh/known_hosts')
+ *
+ * echo hosts.check('github.com', 22, key)
+ * ```
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import base64
+import crypto
+import os
+
+import .keys { parse_public }
+
+# Whether `name` matches one pattern, with `*` for any run of characters
+# and `?` for any one, compared without regard to case.
+def _matches(name: string, pattern: string) {
+  return _glob(name.lower(), 0, pattern.lower(), 0)
+}
+
+def _glob(text: string, at: number, pattern: string, from: number) {
+  var t = at
+  var p = from
+  var star = -1
+  var resume = 0
+
+  while t < text.length() {
+    if p < pattern.length() and (pattern[p] == '?' or pattern[p] == text[t]) {
+      t++
+      p++
+    } else if p < pattern.length() and pattern[p] == '*' {
+      star = p
+      resume = t
+      p++
+    } else if star > -1 {
+      p = star + 1
+      resume++
+      t = resume
+    } else {
+      return false
+    }
+  }
+
+  while p < pattern.length() and pattern[p] == '*' {
+    p++
+  }
+
+  return p == pattern.length()
+}
+
+/**
+ * Whether a host name matches a comma-separated list of patterns, as
+ * `known_hosts` and `ssh_config` write them. A pattern that starts with
+ * `!` excludes what it matches, whatever else matches.
+ *
+ * ```zuri
+ * import ssh.known_hosts
+ *
+ * echo known_hosts.match_patterns('db.example.com', '*.example.com,!build.example.com')
+ * echo known_hosts.match_patterns('build.example.com', '*.example.com,!build.example.com')
+ * ```
+ *
+ * ```console
+ * true
+ * false
+ * ```
+ *
+ * @param string name
+ * @param string patterns
+ * @returns bool
+ */
+def match_patterns(name: string, patterns: string) {
+  var matched = false
+
+  for pattern in patterns.split(',') {
+    var trimmed = pattern.trim()
+
+    if trimmed.starts_with('!') {
+      if _matches(name, trimmed[1, trimmed.length()]) {
+        return false
+      }
+    } else if trimmed != '' and _matches(name, trimmed) {
+      matched = true
+    }
+  }
+
+  return matched
+}
+
+# How a host and port are written in the file.
+def _host_entry(host: string, port: ?number) {
+  return port == nil or port == 22 ? host : '[${host}]:${port}'
+}
+
+def _hash_host(name: string, salt: bytes) {
+  return crypto.hmac('sha1', salt, name)
+}
+
+/**
+ * One line of the file.
+ *
+ * @printable
+ */
+class HostEntry {
+
+  /**
+   * @param ?string marker: `cert-authority`, `revoked` or `nil`.
+   * @param string hosts: the host patterns, or a hashed name.
+   * @param PublicKey key
+   * @param number line: the line number in the file, from 1.
+   */
+  @new(marker: ?string, hosts: string, key, line: number) {
+    self.marker = marker
+    self.hosts = hosts
+    self.key = key
+    self.line = line
+  }
+
+  /**
+   * Whether the line names `host` on `port`.
+   *
+   * @param string host
+   * @param ?number port
+   * @returns bool
+   */
+  names(host: string, port: ?number) {
+    var written = _host_entry(host, port)
+
+    if self.hosts.starts_with('|1|') {
+      var fields = self.hosts.split('|')
+
+      if fields.length() != 4 {
+        return false
+      }
+
+      catch {
+        return crypto.secure_equals(_hash_host(written, base64.decode(fields[2])), base64.decode(fields[3]))
+      } as error {
+        return false
+      }
+    }
+
+    return match_patterns(written, self.hosts)
+  }
+
+  to_line() {
+    var line = '${self.hosts} ${self.key.to_openssh()}'
+
+    return self.marker != nil ? '@${self.marker} ${line}' : line
+  }
+
+  to_string() {
+    return '<HostEntry ${self.hosts} ${self.key.type}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * The known hosts of one file, or of none.
+ *
+ * @printable
+ */
+class KnownHosts {
+
+  /**
+   * @param ?string path: where `save()` writes.
+   */
+  @new(path: ?string) {
+    self.path = path
+    self.entries = []
+    self._lines = []
+  }
+
+  /**
+   * Reads a file. A file that does not exist reads as empty.
+   *
+   * @param string path
+   * @returns KnownHosts
+   */
+  static load(path: string) {
+    var hosts = KnownHosts(path)
+
+    if file(path).exists() {
+      hosts.read(file(path).read())
+    }
+
+    return hosts
+  }
+
+  /**
+   * Reads the text of a file, adding its lines to these.
+   *
+   * @param string text
+   * @returns KnownHosts itself.
+   */
+  read(text: string) {
+    var number = 0
+
+    for raw in text.replace('\r', '').split('\n') {
+      number++
+      self._lines.append(raw)
+
+      var line = raw.trim()
+
+      if line == '' or line.starts_with('#') {
+        continue
+      }
+
+      var marker = nil
+
+      if line.starts_with('@') {
+        var space = line.index_of(' ')
+
+        if space < 0 {
+          continue
+        }
+
+        marker = line[1, space]
+        line = line[space + 1, line.length()].trim()
+      }
+
+      var space = line.index_of(' ')
+
+      if space < 0 {
+        continue
+      }
+
+      catch {
+        self.entries.append(HostEntry(marker, line[0, space], parse_public(line[space + 1, line.length()]), number))
+      } as error {
+        # A line with a key this module does not read is kept in the
+        # file and not used.
+      }
+    }
+
+    return self
+  }
+
+  /**
+   * Checks the key a server offered.
+   *
+   * | Result | Meaning |
+   * | - | - |
+   * | `known` | The key is listed for this host |
+   * | `changed` | Other keys are listed for this host, and not this one |
+   * | `unknown` | Nothing is listed for this host |
+   * | `revoked` | The key is marked `@revoked` |
+   *
+   * A host certificate counts as known when it is signed by a key
+   * marked `@cert-authority` for the host, names the host and is valid
+   * now.
+   *
+   * @param string host
+   * @param ?number port
+   * @param PublicKey key
+   * @returns string
+   */
+  check(host: string, port: ?number, key) {
+    var listed = false
+
+    for entry in self.entries {
+      if entry.marker == 'revoked' and (entry.key.equals(key, false) or
+          (key.certificate != nil and entry.key.equals(key.certificate.signature_key, true))) {
+        return 'revoked'
+      }
+    }
+
+    for entry in self.entries {
+      if entry.marker == 'revoked' or !entry.names(host, port) {
+        continue
+      }
+
+      if entry.marker == 'cert-authority' {
+        var certificate = key.certificate
+
+        if certificate != nil and certificate.kind == 'host' and certificate.signature_key.equals(entry.key, true) and
+            certificate.is_signed() and certificate.is_current(nil) and
+            (certificate.principals.contains(host) or certificate.principals.is_empty()) {
+          return 'known'
+        }
+
+        continue
+      }
+
+      listed = true
+
+      if entry.key.equals(key, false) {
+        return 'known'
+      }
+    }
+
+    return listed ? 'changed' : 'unknown'
+  }
+
+  /**
+   * Adds a host's key, with the name hashed unless `hashed` is false.
+   *
+   * @param string host
+   * @param ?number port
+   * @param PublicKey key
+   * @param ?bool hashed
+   * @returns KnownHosts itself.
+   */
+  add(host: string, port: ?number, key, hashed: ?bool) {
+    var name = _host_entry(host, port)
+
+    if hashed != false {
+      var salt = crypto.random_bytes(20)
+
+      name = '|1|${base64.encode(salt)}|${base64.encode(_hash_host(name, salt))}'
+    }
+
+    var entry = HostEntry(nil, name, key, self._lines.length() + 1)
+
+    self.entries.append(entry)
+    self._lines.append(entry.to_line())
+
+    return self
+  }
+
+  /**
+   * Writes the file back, with every line it had and the ones added.
+   *
+   * @returns KnownHosts itself.
+   */
+  save() {
+    if self.path == nil {
+      raise ValueError('these known hosts came from no file')
+    }
+
+    var lines = self._lines
+
+    while !lines.is_empty() and lines.last().trim() == '' {
+      lines = lines[0, lines.length() - 1]
+    }
+
+    var folder = os.dir_name(self.path)
+
+    if folder != '' and !os.dir_exists(folder) {
+      os.create_dir(folder, 0c700, true)
+    }
+
+    file(self.path, 'w').write('\n'.join(lines) + '\n')
+
+    return self
+  }
+
+  to_string() {
+    return '<KnownHosts ${self.path or 'in memory'} ${self.entries.length()} keys>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

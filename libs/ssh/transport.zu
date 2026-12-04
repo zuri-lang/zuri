@@ -1,0 +1,1055 @@
+/**
+ * @module transport
+ *
+ * The SSH transport layer of RFC 4253: the version exchange, the
+ * negotiation of algorithms, key exchange and re-exchange, and packets
+ * protected with the keys that come out of it.
+ *
+ * `Transport` works over anything with `read()`, `write_all()` and
+ * `close()`: a `TcpStream`, a socket through a proxy, a channel of
+ * another SSH connection for a jump host, or a command's standard input
+ * and output.
+ *
+ * Both sides take part in OpenSSH's strict key exchange, which defeats
+ * the prefix truncation attack known as Terrapin (CVE-2023-48795) when
+ * the other side does too.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import compress.zlib
+import crypto
+
+import .ciphers {
+  CIPHERS,
+  MACS,
+  PacketCipher,
+  SUPPORTED_CIPHERS,
+  SUPPORTED_MACS,
+  is_aead,
+  sizes,
+}
+import .errors {
+  ConnectionClosed,
+  DisconnectError,
+  HostKeyError,
+  KeyExchangeError,
+  ProtocolError,
+  SshError,
+}
+import .kex { METHODS, SUPPORTED, Exchange, derive }
+import .keys { SIGNATURE_ALGORITHMS, from_blob }
+import .wire { Reader, Writer }
+
+/**
+ * The message numbers of the transport layer.
+ *
+ * @type dict
+ */
+var MESSAGES = {
+  disconnect: 1,
+  ignore: 2,
+  unimplemented: 3,
+  debug: 4,
+  service_request: 5,
+  service_accept: 6,
+  ext_info: 7,
+  kexinit: 20,
+  newkeys: 21,
+  ping: 192,
+  pong: 193,
+}
+
+/**
+ * What this end says it is in the version exchange.
+ *
+ * @type string
+ */
+var VERSION = 'SSH-2.0-Zuri_SSH_1.0'
+
+var _STRICT_CLIENT = 'kex-strict-c-v00@openssh.com'
+var _STRICT_SERVER = 'kex-strict-s-v00@openssh.com'
+
+# Rekey after this many bytes in either direction, as RFC 4253 advises,
+# or this many seconds.
+var _REKEY_BYTES = 1073741824
+var _REKEY_SECONDS = 3600
+
+# A server can send lines before its version; this many is plenty.
+var _MAX_BANNER_LINES = 1024
+
+def _first_common(ours: list, theirs: list, what: string) {
+  for name in ours {
+    if theirs.contains(name) {
+      return name
+    }
+  }
+
+  raise KeyExchangeError(
+    'no ${what} in common; the other side offers ${', '.join(theirs)}',
+    3,
+  )
+}
+
+/**
+ * One SSH connection's transport layer.
+ *
+ * | Option | Default | What it does |
+ * | - | - | - |
+ * | `kex` | `kex.METHODS` | Key exchange methods, in order of preference |
+ * | `ciphers` | `ciphers.CIPHERS` | Ciphers, from `ciphers.SUPPORTED_CIPHERS` |
+ * | `macs` | `ciphers.MACS` | MACs for ciphers without one of their own, from `ciphers.SUPPORTED_MACS` |
+ * | `host_key_algorithms` | every one a key can use | On a client, the host key types to accept |
+ * | `compression` | `false` | `true` offers `zlib@openssh.com`, which starts once the client has logged in, and `zlib`, which starts at once; a list offers those named |
+ * | `rekey_bytes` | 1 GiB | Exchange new keys after this many bytes either way |
+ * | `rekey_seconds` | 3600 | Or after this long |
+ * | `version` | `VERSION` | The version line to send |
+ *
+ * @printable
+ */
+class Transport {
+
+  /**
+   * @param any stream: what the connection runs over.
+   * @param string role: `client` or `server`.
+   * @param ?dict options
+   */
+  @new(stream, role: string, options: ?dict) {
+    var given = options == nil ? {} : options
+
+    self.role = role
+    self.stream = stream
+    self.local_version = given.get('version', VERSION)
+    self.remote_version = nil
+    self.session_id = nil
+    self.algorithms = {}
+    self.extensions = {}
+    self.strict = false
+    self.host_key = nil
+
+    self._kex_methods = given.get('kex', METHODS)
+    self._ciphers = given
+        .get('ciphers', CIPHERS)
+        .filter(@(name) => SUPPORTED_CIPHERS.contains(name))
+    self._macs = given
+        .get('macs', MACS)
+        .filter(@(name) => SUPPORTED_MACS.contains(name))
+    self._host_key_algorithms = given.get(
+      'host_key_algorithms',
+      SIGNATURE_ALGORITHMS,
+    )
+    self._compression = given.get('compression', false)
+    self._rekey_bytes = given.get('rekey_bytes', _REKEY_BYTES)
+    self._rekey_seconds = given.get('rekey_seconds', _REKEY_SECONDS)
+
+    # Server only: the host keys, and how to check a client's.
+    self._host_keys = given.get('host_keys', [])
+
+    # Client only: decides whether to trust the server's key.
+    self._verify_host_key = given.get('verify_host_key', nil)
+
+    self._buffer = bytes(0)
+    self._at = 0
+    self._closed = false
+
+    self._send_cipher = PacketCipher('none', nil, bytes(0), bytes(0), bytes(0))
+    self._receive_cipher = PacketCipher(
+      'none',
+      nil,
+      bytes(0),
+      bytes(0),
+      bytes(0),
+    )
+    self._send_sequence = 0
+    self._receive_sequence = 0
+    self._sent_bytes = 0
+    self._received_bytes = 0
+    self._keyed_at = time()
+
+    self._deflate = nil
+    self._compress_out = nil
+    self._compress_in = nil
+
+    self._local_init = nil
+    self._remote_init = nil
+    self._exchange = nil
+    self._result = nil
+    self._skip_guess = false
+    self._new_keys_sent = false
+    self._new_keys_received = false
+    self._exchanging = false
+    self._initial = true
+    self._queued = []
+  }
+
+  # -- reading the stream -------------------------------------------------
+
+  _fill() {
+    var chunk = nil
+
+    catch {
+      chunk = self.stream.read(65536)
+    } as error {
+      raise ConnectionClosed('the connection failed: ${error.message}', 10)
+    }
+
+    if chunk == nil or chunk.is_empty() {
+      raise ConnectionClosed('the other side closed the connection', 10)
+    }
+
+    if self._at > 0 {
+      self._buffer = self._buffer[self._at, self._buffer.length()]
+      self._at = 0
+    }
+
+    self._buffer.extend(chunk)
+  }
+
+  _take(count: number) {
+    while self._buffer.length() - self._at < count {
+      self._fill()
+    }
+
+    var out = self._buffer[self._at, self._at + count]
+
+    self._at += count
+
+    return out
+  }
+
+  _line() {
+    while true {
+      var index = self._buffer.index_of(0x0a, self._at)
+
+      if index > -1 {
+        var stop = index > self._at and self._buffer[index - 1] == 0x0d
+            ? index - 1
+            : index
+        var line = self._buffer[self._at, stop]
+
+        self._at = index + 1
+
+        return line.to_string()
+      }
+
+      if self._buffer.length() - self._at > 8192 {
+        raise ProtocolError(
+          'the other side sent a line too long for a version',
+          8,
+        )
+      }
+
+      self._fill()
+    }
+  }
+
+  # -- starting ---------------------------------------------------------------
+
+  /**
+   * Exchanges versions and runs the first key exchange. The connection
+   * is encrypted when this returns.
+   *
+   * @returns Transport itself.
+   * @throws ProtocolError if the other side does not speak SSH 2.
+   * @throws KeyExchangeError if no algorithms are in common.
+   * @throws HostKeyError on a client, if the server's key is refused.
+   */
+  start() {
+    self._write('${self.local_version}\r\n'.to_bytes())
+
+    var lines = 0
+
+    while true {
+      var line = self._line()
+
+      if line.starts_with('SSH-') {
+        if !line.starts_with('SSH-2.0-') and !line.starts_with('SSH-1.99-') {
+          raise ProtocolError('the other side speaks ${line}, not SSH 2', 8)
+        }
+
+        self.remote_version = line
+        break
+      }
+
+      # Only a server may send lines before its version.
+      lines++
+
+      if self.role == 'server' or lines > _MAX_BANNER_LINES {
+        raise ProtocolError('the other side did not send an SSH version', 8)
+      }
+    }
+
+    self._send_kexinit()
+    self._finish_exchange()
+
+    return self
+  }
+
+  # Reads until the key exchange under way is over, keeping any message
+  # for the layers above that arrives meanwhile.
+  _finish_exchange() {
+    while self._exchanging {
+      var payload = self._read_packet()
+
+      if self._handle(payload) {
+        self._queued.append(payload)
+      }
+    }
+  }
+
+  # -- packets ------------------------------------------------------------------
+
+  _write(data: bytes) {
+    catch {
+      self.stream.write_all(data)
+    } as error {
+      raise ConnectionClosed('the connection failed: ${error.message}', 10)
+    }
+  }
+
+  _write_packet(payload: bytes) {
+    var body = payload
+
+    if self._compress_out != nil {
+      self._compress_out.write(body)
+      body = self._compress_out.flush()
+    }
+
+    var packet = self._send_cipher.seal(self._send_sequence, body)
+
+    self._send_sequence = (self._send_sequence + 1) % 4294967296
+    self._sent_bytes += packet.length()
+    self._write(packet)
+  }
+
+  _read_packet() {
+    var cipher = self._receive_cipher
+    var header = self._take(cipher.header_size())
+    var rest = self._take(cipher.packet_length(self._receive_sequence, header))
+    var payload = cipher.open(self._receive_sequence, header + rest)
+
+    self._receive_sequence = (self._receive_sequence + 1) % 4294967296
+    self._received_bytes += header.length() + rest.length()
+
+    if self._compress_in != nil {
+      payload = self._compress_in.feed(payload, 4 * 262144)
+    }
+
+    if payload.is_empty() {
+      raise ProtocolError('an empty packet', 2)
+    }
+
+    return payload
+  }
+
+  /**
+   * Sends a message, exchanging new keys first when the current ones
+   * have been used long enough.
+   *
+   * @param bytes payload
+   * @returns Transport itself.
+   */
+  send(payload: bytes) {
+    if self._closed {
+      raise ConnectionClosed('the connection is closed', 10)
+    }
+
+    if !self._exchanging and self._due_for_keys() {
+      self._send_kexinit()
+    }
+
+    self._finish_exchange()
+    self._write_packet(payload)
+
+    return self
+  }
+
+  /**
+   * Reads the next message for the layers above: anything but the
+   * transport's own messages, which are handled here.
+   *
+   * @returns bytes
+   * @throws ConnectionClosed if the other side disconnects.
+   */
+  receive() {
+    while true {
+      if !self._queued.is_empty() and !self._exchanging {
+        return self._queued.remove_at(0)
+      }
+
+      var payload = self._read_packet()
+
+      if self._handle(payload) {
+        if !self._exchanging {
+          return payload
+        }
+
+        self._queued.append(payload)
+      }
+    }
+  }
+
+  /**
+   * Whether a message is waiting to be read without blocking: already
+   * received, or already in the buffer.
+   *
+   * @returns bool
+   */
+  has_pending() {
+    return !self._queued.is_empty() or self._at < self._buffer.length()
+  }
+
+  # Handles a transport message. Returns true when the payload is for
+  # the layers above.
+  _handle(payload: bytes) {
+    var type = payload[0]
+    var reader = Reader(payload, 1)
+
+    if self._initial and
+        self.strict and
+        type != MESSAGES.kexinit and
+        type != MESSAGES.newkeys and
+        (type < 30 or type > 49) {
+      raise ProtocolError('message ${type} during a strict key exchange', 2)
+    }
+
+    if type == MESSAGES.disconnect {
+      var reason = reader.uint32()
+      var text = reader.text()
+
+      self._closed = true
+      raise DisconnectError(
+        'the other side disconnected: ${text}',
+        reason,
+        text,
+      )
+    }
+
+    if type == MESSAGES.ignore or
+        type == MESSAGES.debug or
+        type == MESSAGES.unimplemented {
+      return false
+    }
+
+    if type == MESSAGES.kexinit {
+      self._on_kexinit(payload)
+
+      return false
+    }
+
+    if type == MESSAGES.newkeys or (type >= 30 and type <= 49) {
+      self._on_kex_message(type, reader)
+
+      return false
+    }
+
+    if type == MESSAGES.ext_info {
+      var count = reader.uint32()
+
+      iter var index = 0; index < count; index++ {
+        var name = reader.text()
+
+        self.extensions[name] = reader.string()
+      }
+
+      return false
+    }
+
+    if type == MESSAGES.ping {
+      self._write_packet(
+        Writer().byte(MESSAGES.pong).string(reader.string()).to_bytes(),
+      )
+
+      return false
+    }
+
+    if type == MESSAGES.pong {
+      return false
+    }
+
+    if self._exchanging and (type < 50 or type > 127) and type < 192 {
+      raise ProtocolError('message ${type} in the middle of a key exchange', 2)
+    }
+
+    return true
+  }
+
+  # -- key exchange -------------------------------------------------------------
+
+  _due_for_keys() {
+    return self._sent_bytes >= self._rekey_bytes or
+        self._received_bytes >= self._rekey_bytes or
+        time() - self._keyed_at >= self._rekey_seconds or
+        self._send_sequence > 2147483648
+  }
+
+  /**
+   * Starts a fresh key exchange, as either side may at any time.
+   *
+   * @returns Transport itself.
+   */
+  rekey() {
+    if !self._exchanging {
+      self._send_kexinit()
+    }
+
+    self._finish_exchange()
+
+    return self
+  }
+
+  _host_algorithms() {
+    if self.role == 'client' {
+      return self._host_key_algorithms
+    }
+
+    var names = []
+
+    for key in self._host_keys {
+      for name in key.public().algorithms() {
+        if !names.contains(name) and
+            (name != 'ssh-rsa' or
+                self._host_key_algorithms.contains('ssh-rsa')) {
+          names.append(name)
+        }
+      }
+    }
+
+    return names
+  }
+
+  _send_kexinit() {
+    var methods = self._kex_methods.filter(@(name) => SUPPORTED.contains(name))
+
+    if self.session_id == nil {
+      methods = methods + [self.role == 'client' ? 'ext-info-c' : 'ext-info-s']
+      methods = methods +
+          [self.role == 'client' ? _STRICT_CLIENT : _STRICT_SERVER]
+    }
+
+    var compression = self._compression == true
+        ? ['zlib@openssh.com', 'zlib', 'none']
+        : is_list(self._compression)
+        ? self._compression.filter(
+                @(name) => name == 'zlib@openssh.com' or name == 'zlib',
+              ) +
+              ['none']
+        : ['none']
+    var macs = self._macs
+
+    self._local_init = Writer()
+        .byte(MESSAGES.kexinit)
+        .raw(crypto.random_bytes(16))
+        .name_list(methods)
+        .name_list(self._host_algorithms())
+        .name_list(self._ciphers)
+        .name_list(self._ciphers)
+        .name_list(macs)
+        .name_list(macs)
+        .name_list(compression)
+        .name_list(compression)
+        .name_list([])
+        .name_list([])
+        .boolean(false)
+        .uint32(0)
+        .to_bytes()
+
+    self._exchanging = true
+    self._write_packet(self._local_init)
+
+    if self._remote_init != nil {
+      self._begin_exchange()
+    }
+  }
+
+  _on_kexinit(payload: bytes) {
+    if self._remote_init != nil {
+      raise ProtocolError('a second KEXINIT before the first exchange ended', 2)
+    }
+
+    self._remote_init = payload
+
+    if self._local_init == nil {
+      self._send_kexinit()
+    } else {
+      self._begin_exchange()
+    }
+  }
+
+  _begin_exchange() {
+    var theirs = Reader(self._remote_init, 17)
+    # Each list comes twice, client to server first, whoever sent it.
+    var offered = {
+      kex: theirs.name_list(),
+      host_key: theirs.name_list(),
+      cipher_cs: theirs.name_list(),
+      cipher_sc: theirs.name_list(),
+      mac_cs: theirs.name_list(),
+      mac_sc: theirs.name_list(),
+      compression_cs: theirs.name_list(),
+      compression_sc: theirs.name_list(),
+    }
+
+    theirs.name_list()
+    theirs.name_list()
+
+    var guessed = theirs.boolean()
+    var mine = Reader(self._local_init, 17)
+    var local = {
+      kex: mine.name_list(),
+      host_key: mine.name_list(),
+      cipher: mine.name_list(),
+    }
+
+    mine.name_list()
+
+    var local_macs = mine.name_list()
+
+    mine.name_list()
+
+    var local_compression = mine.name_list()
+    var client = self.role == 'client'
+
+    # The client's preference decides each choice.
+    var pick = @(our_list, their_list, what) {
+      return client
+          ? _first_common(our_list, their_list, what)
+          : _first_common(their_list, our_list, what)
+    }
+
+    if self.session_id == nil {
+      self.strict = client
+          ? offered.kex.contains(_STRICT_SERVER)
+          : offered.kex.contains(_STRICT_CLIENT)
+
+      if self.strict and self._receive_sequence != 1 {
+        raise ProtocolError(
+          'KEXINIT was not the first message of a strict key exchange',
+          2,
+        )
+      }
+    }
+
+    var method = pick(
+      local.kex.filter(@(name) => SUPPORTED.contains(name)),
+      offered.kex,
+      'key exchange method',
+    )
+    var host_key = pick(local.host_key, offered.host_key, 'host key algorithm')
+
+    var cipher_cs = pick(local.cipher, offered.cipher_cs, 'cipher')
+    var cipher_sc = pick(local.cipher, offered.cipher_sc, 'cipher')
+    var mac_cs = is_aead(cipher_cs)
+        ? nil
+        : pick(local_macs, offered.mac_cs, 'MAC')
+    var mac_sc = is_aead(cipher_sc)
+        ? nil
+        : pick(local_macs, offered.mac_sc, 'MAC')
+    var compression_cs = pick(
+      local_compression,
+      offered.compression_cs,
+      'compression',
+    )
+    var compression_sc = pick(
+      local_compression,
+      offered.compression_sc,
+      'compression',
+    )
+
+    self.algorithms = {
+      kex: method,
+      host_key,
+      cipher_client_to_server: cipher_cs,
+      cipher_server_to_client: cipher_sc,
+      mac_client_to_server: mac_cs,
+      mac_server_to_client: mac_sc,
+      compression_client_to_server: compression_cs,
+      compression_server_to_client: compression_sc,
+    }
+
+    # A wrong guess means the other side's first key exchange packet is
+    # thrown away.
+    self._skip_guess = guessed and offered.kex[0] != method
+
+    self._exchange = Exchange(method, {
+      client_version: client ? self.local_version : self.remote_version,
+      server_version: client ? self.remote_version : self.local_version,
+      client_init: client ? self._local_init : self._remote_init,
+      server_init: client ? self._remote_init : self._local_init,
+    })
+    self._result = nil
+    self._new_keys_sent = false
+    self._new_keys_received = false
+
+    if client {
+      self._write_packet(self._exchange.client_start())
+    }
+  }
+
+  _on_kex_message(type: number, reader) {
+    if self._remote_init == nil or self._exchange == nil {
+      raise ProtocolError('message ${type} outside a key exchange', 2)
+    }
+
+    if type == MESSAGES.newkeys {
+      if self._result == nil {
+        raise ProtocolError('NEWKEYS before the key exchange finished', 2)
+      }
+
+      self._switch_receiving()
+
+      return
+    }
+
+    if self._skip_guess {
+      self._skip_guess = false
+
+      return
+    }
+
+    if self._result != nil {
+      raise ProtocolError('message ${type} after the key exchange finished', 2)
+    }
+
+    var step = nil
+
+    if self.role == 'client' {
+      step = self._exchange.client_next(type, reader)
+    } else {
+      step = self._exchange.server_next(
+        type,
+        reader,
+        @(digest) => self._sign(digest),
+        self._host_key().public().blob(),
+      )
+    }
+
+    if step.contains('send') {
+      self._write_packet(step.send)
+    }
+
+    if !step.contains('hash') {
+      return
+    }
+
+    if self.role == 'client' {
+      self._check_host_key(step)
+    }
+
+    self._result = step
+
+    if self.session_id == nil {
+      self.session_id = step.hash
+    }
+
+    self._write_packet(bytes([MESSAGES.newkeys]))
+    self._switch_sending()
+  }
+
+  _host_key() {
+    var wanted = self.algorithms.host_key
+
+    for key in self._host_keys {
+      if key.public().algorithms().contains(wanted) {
+        return key
+      }
+    }
+
+    raise KeyExchangeError('no host key for ${wanted}', 3)
+  }
+
+  /**
+   * On a server, the blob of the host key this connection proved itself
+   * with.
+   *
+   * @returns bytes
+   */
+  host_key_blob() {
+    return self._host_key().public().blob()
+  }
+
+  _sign(digest: bytes) {
+    return self._host_key().sign(digest, self.algorithms.host_key)
+  }
+
+  _check_host_key(step: dict) {
+    var key = nil
+
+    catch {
+      key = from_blob(step.host_key, nil)
+    } as error {
+      raise HostKeyError(
+        'the server sent a host key that cannot be read: ${error.message}',
+        nil,
+      )
+    }
+
+    if !key.algorithms().contains(self.algorithms.host_key) {
+      raise HostKeyError(
+        'the server sent a ${key.type} key for ${self.algorithms.host_key}',
+        key,
+      )
+    }
+
+    if !key.verify(step.hash, step.signature, [
+      self.algorithms.host_key.replace('-cert-v01@openssh.com', '', false),
+    ]) {
+      raise HostKeyError(
+        'the server could not prove it holds its host key',
+        key,
+      )
+    }
+
+    # A re-exchange must use the key the session started with.
+    if self.host_key != nil {
+      if !self.host_key.equals(key, true) {
+        raise HostKeyError(
+          'the server changed its host key during the session',
+          key,
+        )
+      }
+
+      return
+    }
+
+    if self._verify_host_key != nil {
+      var verify = self._verify_host_key
+      var answer = verify(key)
+
+      if answer != true {
+        raise HostKeyError(
+          is_string(answer) ? answer : 'the server\'s host key is not trusted',
+          key,
+        )
+      }
+    }
+
+    self.host_key = key
+  }
+
+  _keys_for(direction: string) {
+    var client_to_server = direction == 'cs'
+    var cipher_name = self
+        .algorithms[client_to_server
+            ? 'cipher_client_to_server'
+            : 'cipher_server_to_client']
+    var mac_name = self
+        .algorithms[client_to_server
+            ? 'mac_client_to_server'
+            : 'mac_server_to_client']
+    var size = sizes(cipher_name, mac_name)
+    var hash_name = self._exchange.hash
+    var secret = self._result.secret
+    var exchange_hash = self._result.hash
+    var letters = client_to_server ? ['A', 'C', 'E'] : ['B', 'D', 'F']
+
+    return PacketCipher(
+      cipher_name,
+      mac_name,
+      derive(
+        hash_name,
+        secret,
+        exchange_hash,
+        letters[1],
+        self.session_id,
+        size.key,
+      ),
+      derive(
+        hash_name,
+        secret,
+        exchange_hash,
+        letters[0],
+        self.session_id,
+        size.iv,
+      ),
+      derive(
+        hash_name,
+        secret,
+        exchange_hash,
+        letters[2],
+        self.session_id,
+        size.mac,
+      ),
+    )
+  }
+
+  _switch_sending() {
+    self._send_cipher = self._keys_for(self.role == 'client' ? 'cs' : 'sc')
+    self._new_keys_sent = true
+
+    if self.strict {
+      self._send_sequence = 0
+    }
+
+    self._sent_bytes = 0
+
+    var compression = self
+        .algorithms[self.role == 'client'
+            ? 'compression_client_to_server'
+            : 'compression_server_to_client']
+
+    if compression == 'none' {
+      self._compress_out = nil
+    } else if compression == 'zlib' and self._compress_out == nil {
+      self._compress_out = zlib.ZlibEncoder(6)
+    }
+
+    # A server tells the client which signature algorithms it accepts,
+    # after its first NEWKEYS, so the client can sign with RSA and
+    # SHA-2.
+    if self.role == 'server' and
+        self._initial and
+        self._remote_init != nil and
+        Reader(self._remote_init, 17).name_list().contains('ext-info-c') {
+      self._write_packet(
+        Writer()
+            .byte(MESSAGES.ext_info)
+            .uint32(3)
+            .string('server-sig-algs')
+            .name_list(SIGNATURE_ALGORITHMS + ['ssh-rsa'])
+            .string('publickey-hostbound@openssh.com')
+            .string('0')
+            .string('ping@openssh.com')
+            .string('0')
+            .to_bytes(),
+      )
+    }
+
+    self._maybe_finish()
+  }
+
+  _switch_receiving() {
+    self._receive_cipher = self._keys_for(self.role == 'client' ? 'sc' : 'cs')
+
+    if self.strict {
+      self._receive_sequence = 0
+    }
+
+    self._received_bytes = 0
+
+    var compression = self
+        .algorithms[self.role == 'client'
+            ? 'compression_server_to_client'
+            : 'compression_client_to_server']
+
+    if compression == 'none' {
+      self._compress_in = nil
+    } else if compression == 'zlib' and self._compress_in == nil {
+      self._compress_in = zlib.ZlibDecoder(bytes(0))
+    }
+
+    self._new_keys_received = true
+    self._maybe_finish()
+  }
+
+  _maybe_finish() {
+    if !self._new_keys_sent or !self._new_keys_received {
+      return
+    }
+
+    self._exchanging = false
+    self._initial = false
+    self._local_init = nil
+    self._remote_init = nil
+    self._exchange = nil
+    self._new_keys_received = false
+    self._new_keys_sent = false
+    self._keyed_at = time()
+  }
+
+  /**
+   * Turns on `zlib@openssh.com` compression, if it was negotiated. Both
+   * sides do this once authentication has succeeded: the server after
+   * sending its success, the client after reading it.
+   *
+   * @returns Transport itself.
+   */
+  start_compression() {
+    if self.algorithms.get('compression_client_to_server', 'none') ==
+        'zlib@openssh.com' {
+      if self.role == 'client' {
+        self._compress_out = zlib.ZlibEncoder(6)
+      } else {
+        self._compress_in = zlib.ZlibDecoder(bytes(0))
+      }
+    }
+
+    if self.algorithms.get('compression_server_to_client', 'none') ==
+        'zlib@openssh.com' {
+      if self.role == 'client' {
+        self._compress_in = zlib.ZlibDecoder(bytes(0))
+      } else {
+        self._compress_out = zlib.ZlibEncoder(6)
+      }
+    }
+
+    return self
+  }
+
+  /**
+   * Tells the other side why the connection is ending, and closes it.
+   *
+   * @param ?number reason: a code from `errors.REASONS`; 11, "by
+   *    application", when not given.
+   * @param ?string description
+   * @returns Transport itself.
+   */
+  disconnect(reason: ?number, description: ?string) {
+    if !self._closed {
+      catch {
+        self._write_packet(
+          Writer()
+              .byte(MESSAGES.disconnect)
+              .uint32(reason or 11)
+              .string(description or 'goodbye')
+              .string('')
+              .to_bytes(),
+        )
+      } as error {
+        # The other side is already gone.
+      }
+    }
+
+    return self.close()
+  }
+
+  /**
+   * Closes the connection without a word.
+   *
+   * @returns Transport itself.
+   */
+  close() {
+    if self._closed {
+      return self
+    }
+
+    self._closed = true
+
+    catch {
+      self.stream.close()
+    } as error {
+      # Closed already.
+    }
+
+    return self
+  }
+
+  /**
+   * Whether the connection has been closed.
+   *
+   * @returns bool
+   */
+  is_closed() {
+    return self._closed
+  }
+
+  to_string() {
+    return '<Transport ${self.role} ${self.remote_version or 'unconnected'}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

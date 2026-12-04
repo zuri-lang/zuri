@@ -1,0 +1,355 @@
+/**
+ * @module ppk
+ *
+ * Reads PuTTY's private key files and the encrypted PEM keys that
+ * OpenSSL and older versions of `ssh-keygen` write.
+ *
+ * You don't normally call this module yourself: `keys.load_private()`
+ * recognizes both formats and comes here for them. It reads `.ppk`
+ * files in versions 2 and 3, with or without a passphrase, for
+ * Ed25519, ECDSA and RSA keys. A version 3 file protects its key with
+ * Argon2, in whichever of its three variants the file names, and both
+ * versions check the file's MAC, so a wrong passphrase or a damaged
+ * file is reported as such.
+ *
+ * Encrypted PEM keys are the ones with a `Proc-Type: 4,ENCRYPTED`
+ * header, as `ssh-keygen -m PEM` and `openssl genrsa -aes256` write
+ * them. They are read when they use AES in CBC mode. Keys encrypted
+ * with DES or 3DES are not supported.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import base64
+import convert
+import crypto
+import hash
+
+import .errors { KeyFormatError, PassphraseError }
+import .keys { PrivateKey }
+import .wire { Reader, Writer }
+
+var _CURVES = {
+  'ecdsa-sha2-nistp256': 'nistp256',
+  'ecdsa-sha2-nistp384': 'nistp384',
+  'ecdsa-sha2-nistp521': 'nistp521',
+}
+
+var _KDFS = { Argon2id: 'argon2id', Argon2i: 'argon2i', Argon2d: 'argon2d' }
+
+# The AES key sizes of the PEM ciphers read here.
+var _PEM_CIPHERS = { 'AES-128-CBC': 16, 'AES-192-CBC': 24, 'AES-256-CBC': 32 }
+
+# Reads the `Name: value` headers and the base64 blocks of a PPK file.
+def _fields(text: string) {
+  var lines = text.replace('\r', '').split('\n')
+  var fields = {}
+  var at = 0
+
+  while at < lines.length() {
+    var line = lines[at]
+
+    at++
+
+    var colon = line.index_of(': ')
+
+    if colon < 0 {
+      continue
+    }
+
+    var name = line[0, colon]
+    var value = line[colon + 2, line.length()]
+
+    if name == 'Public-Lines' or name == 'Private-Lines' {
+      if !value.is_number() or at + value.to_number() > lines.length() {
+        raise KeyFormatError('a damaged PuTTY key file: ${name}')
+      }
+
+      var count = value.to_number()
+
+      value = ''.join(lines[at, at + count].map(@(part) => part.trim()))
+      at += count
+    }
+
+    fields[name] = value
+  }
+
+  return fields
+}
+
+# The cipher key, IV and MAC key for a file, from its passphrase.
+def _secrets(version: number, fields: dict, passphrase: string) {
+  if version == 2 {
+    var key = hash.sha1(bytes([0, 0, 0, 0]) + passphrase.to_bytes(), true) +
+        hash.sha1(bytes([0, 0, 0, 1]) + passphrase.to_bytes(), true)
+
+    return {
+      key: key[0, 32],
+      iv: bytes(16),
+      mac_key: hash.sha1('putty-private-key-file-mac-key' + passphrase, true),
+    }
+  }
+
+  if fields.Encryption == 'none' {
+    return { key: nil, iv: nil, mac_key: bytes(0) }
+  }
+
+  var kdf = _KDFS.get(fields.get('Key-Derivation', ''), nil)
+
+  if kdf == nil {
+    raise KeyFormatError(
+      'a PuTTY key derived with ${fields.get('Key-Derivation', 'nothing')}, which is not supported',
+    )
+  }
+
+  for name in [
+    'Argon2-Memory',
+    'Argon2-Passes',
+    'Argon2-Parallelism',
+    'Argon2-Salt',
+  ] {
+    if !fields.contains(name) {
+      raise KeyFormatError('a damaged PuTTY key file: no ${name}')
+    }
+  }
+
+  var derived = crypto.argon2.hash(
+    passphrase,
+    convert.hex_to_bytes(fields['Argon2-Salt']),
+    {
+      m_cost: fields['Argon2-Memory'].to_number(),
+      t_cost: fields['Argon2-Passes'].to_number(),
+      threads: fields['Argon2-Parallelism'].to_number(),
+      hash_len: 80,
+      variant: kdf,
+    },
+    true,
+  )
+
+  return { key: derived[0, 32], iv: derived[32, 48], mac_key: derived[48, 80] }
+}
+
+/**
+ * Reads a PuTTY private key file.
+ *
+ * @param string text
+ * @param ?string passphrase
+ * @returns PrivateKey
+ * @throws KeyLoadError if the file can't be read, is encrypted and no
+ *    passphrase was given, or the passphrase is wrong.
+ */
+def load(text: string, passphrase: ?string) {
+  var first = text.trim().split('\n')[0].trim()
+  var version = first.starts_with('PuTTY-User-Key-File-3:')
+      ? 3
+      : first.starts_with('PuTTY-User-Key-File-2:')
+      ? 2
+      : nil
+
+  if version == nil {
+    raise KeyFormatError('PuTTY key files before version 2 are not supported')
+  }
+
+  var fields = _fields(text)
+  var type = first[first.index_of(':') + 1, first.length()].trim()
+  var encryption = fields.get('Encryption', '')
+
+  for name in [
+    'Encryption',
+    'Comment',
+    'Public-Lines',
+    'Private-Lines',
+    'Private-MAC',
+  ] {
+    if !fields.contains(name) {
+      raise KeyFormatError('a damaged PuTTY key file: no ${name}')
+    }
+  }
+
+  if encryption != 'none' and encryption != 'aes256-cbc' {
+    raise KeyFormatError(
+      'a PuTTY key encrypted with ${encryption}, which is not supported',
+    )
+  }
+
+  if encryption != 'none' and (passphrase == nil or passphrase == '') {
+    raise PassphraseError('the key is encrypted and needs a passphrase')
+  }
+
+  var secret = encryption == 'none' ? '' : passphrase
+  var public_blob = nil
+  var private_blob = nil
+
+  catch {
+    public_blob = base64.decode(fields['Public-Lines'])
+    private_blob = base64.decode(fields['Private-Lines'])
+  } as error {
+    raise KeyFormatError('a damaged PuTTY key file: its base64 does not decode')
+  }
+
+  var secrets = _secrets(version, fields, secret)
+
+  if encryption != 'none' {
+    if private_blob.length() % 16 != 0 {
+      raise KeyFormatError(
+        'a damaged PuTTY key file: the private part is not whole blocks',
+      )
+    }
+
+    private_blob = crypto.aes_cbc.decrypt(
+      secrets.key,
+      secrets.iv,
+      private_blob,
+      false,
+    )
+  }
+
+  var signed = Writer()
+      .string(type)
+      .string(encryption)
+      .string(fields.Comment)
+      .string(public_blob)
+      .string(private_blob)
+      .to_bytes()
+  var mac = crypto.hmac(
+    version == 3 ? 'sha256' : 'sha1',
+    secrets.mac_key,
+    signed,
+  )
+
+  if !crypto.secure_equals(
+    mac,
+    convert.hex_to_bytes(fields['Private-MAC'].lower()),
+  ) {
+    if encryption == 'none' {
+      raise KeyFormatError('the key file is damaged')
+    }
+
+    raise PassphraseError('the passphrase is wrong')
+  }
+
+  return PrivateKey(
+    type,
+    _parts(type, Reader(public_blob), Reader(private_blob)),
+    fields.Comment,
+  )
+}
+
+# The fields `PrivateKey` takes, from the public and private halves
+# PuTTY keeps apart.
+def _parts(type: string, shown, hidden) {
+  if shown.text() != type {
+    raise KeyFormatError('a PuTTY key file whose public half is not ${type}')
+  }
+
+  if type == 'ssh-ed25519' {
+    return { public_key: shown.string(), private_key: hidden.string() }
+  }
+
+  if type == 'ssh-rsa' {
+    var e = shown.mpint()
+    var n = shown.mpint()
+
+    return {
+      n,
+      e,
+      d: hidden.mpint(),
+      p: hidden.mpint(),
+      q: hidden.mpint(),
+      iqmp: hidden.mpint(),
+    }
+  }
+
+  if _CURVES.contains(type) {
+    var curve = shown.text()
+
+    return { curve, public_key: shown.string(), private_key: hidden.mpint() }
+  }
+
+  raise KeyFormatError('PuTTY ${type} keys are not supported')
+}
+
+/**
+ * Decrypts a PEM key with a `Proc-Type: 4,ENCRYPTED` header, returning
+ * the same key as unencrypted PEM.
+ *
+ * The key is derived from the passphrase as OpenSSL's
+ * `EVP_BytesToKey()` derives it, with MD5 and the first eight bytes of
+ * the IV as the salt.
+ *
+ * @param string text
+ * @param ?string passphrase
+ * @returns string
+ * @throws KeyLoadError if no passphrase was given, the passphrase is
+ *    wrong, or the cipher is not AES in CBC mode.
+ */
+def decrypt_legacy_pem(text: string, passphrase: ?string) {
+  var lines = text.replace('\r', '').split('\n').map(@(line) => line.trim())
+  var begin = lines.filter(@(line) => line.starts_with('-----BEGIN '))
+  var info = lines.filter(@(line) => line.starts_with('DEK-Info:'))
+
+  if begin.is_empty() or info.is_empty() {
+    raise KeyFormatError('an encrypted PEM key without a DEK-Info header')
+  }
+
+  var settings = info[0][9, info[0].length()].trim().split(',')
+  var cipher = settings[0].upper()
+  var size = _PEM_CIPHERS.get(cipher, nil)
+
+  if size == nil {
+    raise KeyFormatError('PEM keys encrypted with ${cipher} are not supported')
+  }
+
+  if passphrase == nil or passphrase == '' {
+    raise PassphraseError('the key is encrypted and needs a passphrase')
+  }
+
+  if settings.length() != 2 or settings[1].length() != 32 {
+    raise KeyFormatError(
+      'an encrypted PEM key with a malformed DEK-Info header',
+    )
+  }
+
+  var iv = convert.hex_to_bytes(settings[1])
+  var key = bytes(0)
+  var block = bytes(0)
+
+  while key.length() < size {
+    block = hash.md5(block + passphrase.to_bytes() + iv[0, 8], true)
+    key.extend(block)
+  }
+
+  var body = lines.filter(
+    @(line) => line != '' and
+        !line.starts_with('-----') and
+        !line.contains(':'),
+  )
+  var plain = nil
+
+  catch {
+    plain = crypto.aes_cbc.decrypt(
+      key[0, size],
+      iv,
+      base64.decode(''.join(body)),
+    )
+  } as error {
+    raise PassphraseError('the passphrase is wrong')
+  }
+
+  var label = begin[0]
+  var encoded = base64.encode(plain)
+  var out = label + '\n'
+  var at = 0
+
+  while at < encoded.length() {
+    out += encoded[at, at + 64 > encoded.length()
+            ? encoded.length()
+            : at + 64] +
+        '\n'
+    at += 64
+  }
+
+  return out + '-----END ' + label[11, label.length()]
+}

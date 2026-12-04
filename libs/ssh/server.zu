@@ -1,0 +1,1383 @@
+/**
+ * @module server
+ *
+ * The SSH server.
+ *
+ * `SshServer` runs the protocol: key exchange, authentication and
+ * channels. What an account may log in with, and what its sessions do,
+ * is up to its handlers and options.
+ *
+ * ```zuri,ignore
+ * import ssh { SshServer, load_private }
+ * import ssh.authorized_keys
+ *
+ * var server = SshServer({ host: '0.0.0.0', port: 2222 })
+ *
+ * server.add_host_key(load_private(file('/etc/myapp/host_ed25519').read(), nil))
+ * server.on_publickey(@(session, key) {
+ *   return authorized_keys.find(authorized_keys.load('/etc/myapp/keys/${session.username}'), key, session.username, session.peer)
+ * })
+ * server.on_exec(@(session, channel, command) {
+ *   channel.write('you asked for ${command}\n')
+ *   channel.exit(0)
+ * })
+ *
+ * server.listen()
+ * ```
+ *
+ * With `run_commands` set, `exec` and `shell` requests run real
+ * processes on a terminal when one is asked for. They run as the user
+ * the server runs as, whoever logged in, so the option suits a server
+ * that acts for one account, such as a deployment target or a test
+ * fixture, not one that serves many system users.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import net
+import os
+
+import .authorized_keys { AuthorizedKey }
+import .ciphers { CIPHERS, MACS }
+import .connection { Channel, Connection, OPEN_FAILURES }
+import .errors { AuthenticationError, ConnectionClosed, ProtocolError, SshError }
+import .kex { METHODS }
+import .keys { SIGNATURE_ALGORITHMS, from_blob }
+import .known_hosts { match_patterns }
+import .transport { Transport }
+import .wire { Reader, Writer }
+
+var _MAX_AUTH_TRIES = 6
+
+# The signals SSH's `signal` request names, by number. Only USR1 and
+# USR2 differ between Linux and the BSDs.
+var _SIGNALS = {
+  HUP: 1,
+  INT: 2,
+  QUIT: 3,
+  ILL: 4,
+  ABRT: 6,
+  FPE: 8,
+  KILL: 9,
+  SEGV: 11,
+  PIPE: 13,
+  ALRM: 14,
+  TERM: 15,
+  USR1: os.platform == 'linux' ? 10 : 30,
+  USR2: os.platform == 'linux' ? 12 : 31,
+}
+
+/**
+ * One connection, and what is known about it.
+ *
+ * @printable
+ */
+class SshSession {
+
+  /**
+   * @param string peer: the client's IP address.
+   * @param number port: the client's port.
+   */
+  @new(peer: string, port: number) {
+    /**
+     * @type string
+     */
+    self.peer = peer
+    self.peer_port = port
+    self.username = nil
+    self.authenticated = false
+    self.method = nil
+    self.key = nil
+    self.authorized = nil
+    self.client_version = nil
+    self.transport = nil
+    self.connection = nil
+    self.state = {}
+  }
+
+  /**
+   * Whether the session may use `pty`, `port-forwarding` or
+   * `agent-forwarding`, by the key's `authorized_keys` options.
+   *
+   * @param string what
+   * @returns bool
+   */
+  allows(what: string) {
+    return self.authorized == nil or self.authorized.allows(what)
+  }
+
+  to_string() {
+    return '<SshSession ${self.username or '-'}@${self.peer}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * What a session channel carries: a command, a shell or a subsystem,
+ * with the terminal and variables asked for before it started.
+ *
+ * Handlers get the `Channel` itself; this is on `channel.state.session`.
+ *
+ * @internal
+ */
+class _SessionState {
+  @new() {
+    self.pty = nil
+    self.env = {}
+    self.process = nil
+    self.started = false
+  }
+}
+
+/**
+ * The receiving side of SSH.
+ *
+ * | Option | Default | What it does |
+ * | - | - | - |
+ * | `host` | `127.0.0.1` | The address to bind to |
+ * | `port` | `22` | The port to bind to |
+ * | `host_keys` | none | `PrivateKey` objects to prove the server's identity with |
+ * | `banner` | none | Text shown to clients before they log in |
+ * | `login_grace` | `120000` | Milliseconds a client has to log in |
+ * | `idle_timeout` | none | Milliseconds a logged-in connection may stay silent |
+ * | `max_auth_tries` | `6` | Failed attempts before the connection is dropped |
+ * | `run_commands` | `false` | Run `exec` and `shell` requests as processes, as the server's own user |
+ * | `shell` | `$SHELL` or `/bin/sh` | The shell for `run_commands` |
+ * | `accept_env` | `LANG`, `LC_*` | Variables a client may set |
+ * | `allow_tcp_forwarding` | `false` | Allow `direct-tcpip` tunnels and remote forwards |
+ * | `kex`, `ciphers`, `macs` | the defaults | Algorithms, in order |
+ * | `compression` | `false` | Offer compression |
+ *
+ * @printable
+ */
+class SshServer {
+
+  /**
+   * @param ?dict options
+   */
+  @new(options: ?dict) {
+    var given = options == nil ? {} : options
+
+    self.host = given.get('host', '127.0.0.1')
+    self.port = given.get('port', 22)
+    self.banner = given.get('banner', nil)
+    self.login_grace = given.get('login_grace', 120000)
+    self.idle_timeout = given.get('idle_timeout', nil)
+    self.max_auth_tries = given.get('max_auth_tries', _MAX_AUTH_TRIES)
+    self.run_commands = given.get('run_commands', false)
+    self.shell = given.get('shell', nil) or os.get_env('SHELL', nil) or '/bin/sh'
+    self.accept_env = given.get('accept_env', ['LANG', 'LC_*'])
+    self.allow_tcp_forwarding = given.get('allow_tcp_forwarding', false)
+
+    self._host_keys = given.get('host_keys', []).clone()
+    self._transport_options = {
+      kex: given.get('kex', METHODS),
+      ciphers: given.get('ciphers', CIPHERS),
+      macs: given.get('macs', MACS),
+      compression: given.get('compression', false),
+    }
+    self._subsystems = {}
+    self._listener = nil
+    self._acceptor = nil
+    self._running = false
+
+    self._on_connect = nil
+    self._on_password = nil
+    self._on_publickey = nil
+    self._on_keyboard = nil
+    self._on_exec = nil
+    self._on_shell = nil
+    self._on_tunnel = nil
+    self._on_close = nil
+    self._on_error = nil
+  }
+
+  /**
+   * Adds a host key.
+   *
+   * @param PrivateKey key
+   * @returns SshServer itself.
+   */
+  add_host_key(key) {
+    self._host_keys.append(key)
+
+    return self
+  }
+
+  /**
+   * Called with the session when a connection opens. Returning `false`
+   * closes it at once.
+   *
+   * @param function(1) handler
+   * @returns SshServer itself.
+   */
+  on_connect(handler) {
+    self._on_connect = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session and a password. Returning `true` lets the
+   * client in. Without this handler, passwords are not accepted.
+   *
+   * @param function(2) handler
+   * @returns SshServer itself.
+   */
+  on_password(handler) {
+    self._on_password = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session and a `PublicKey` the client offers, first
+   * to ask whether it would be accepted and again once the client has
+   * proved it holds the key. Returning `true` or an `AuthorizedKey`
+   * accepts it; an `AuthorizedKey`'s options then limit the session.
+   *
+   * @param function(2) handler
+   * @returns SshServer itself.
+   */
+  on_publickey(handler) {
+    self._on_publickey = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session for a keyboard-interactive login. It
+   * returns a dict of `prompts`, each `{ text, visible }`, with optional
+   * `name` and `instruction`, and `check`, a function given the
+   * answers that returns `true`, `false`, or another such dict for a
+   * further round.
+   *
+   * @param function(1) handler
+   * @returns SshServer itself.
+   */
+  on_keyboard(handler) {
+    self._on_keyboard = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session, the channel and the command for each
+   * `exec` request. The handler writes the output to the channel and
+   * calls `channel.exit()`.
+   *
+   * @param function(3) handler
+   * @returns SshServer itself.
+   */
+  on_exec(handler) {
+    self._on_exec = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session and the channel for a `shell` request.
+   *
+   * @param function(2) handler
+   * @returns SshServer itself.
+   */
+  on_shell(handler) {
+    self._on_shell = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session, the host and the port of a tunnel a client
+   * asks for. Returning `true` allows it. Without this handler,
+   * `allow_tcp_forwarding` decides.
+   *
+   * @param function(3) handler
+   * @returns SshServer itself.
+   */
+  on_tunnel(handler) {
+    self._on_tunnel = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session when its connection ends.
+   *
+   * @param function(1) handler
+   * @returns SshServer itself.
+   */
+  on_close(handler) {
+    self._on_close = handler
+
+    return self
+  }
+
+  /**
+   * Called with an error and the session when something fails inside
+   * the server.
+   *
+   * @param function(2) handler
+   * @returns SshServer itself.
+   */
+  on_error(handler) {
+    self._on_error = handler
+
+    return self
+  }
+
+  /**
+   * Adds a subsystem, such as `sftp`: called with the session and the
+   * channel when a client asks for it by name.
+   *
+   * @param string name
+   * @param function(2) handler
+   * @returns SshServer itself.
+   */
+  add_subsystem(name: string, handler) {
+    self._subsystems[name] = handler
+
+    return self
+  }
+
+  _report(error, session) {
+    if self._on_error == nil {
+      return
+    }
+
+    var callback = self._on_error
+
+    catch {
+      callback(error, session)
+    } as failure {
+      # An error handler that fails has nowhere left to report to.
+    }
+  }
+
+  /**
+   * Binds the listening socket without accepting anything yet.
+   *
+   * @returns SshServer itself.
+   */
+  bind() {
+    if self._listener == nil {
+      self._listener = net.TcpStream()
+      self._listener.bind(self.host.contains(':') ? '[${self.host}]:${self.port}' : '${self.host}:${self.port}')
+      self._acceptor = net.Acceptor(self._listener)
+    }
+
+    return self
+  }
+
+  /**
+   * The address the server listens on.
+   *
+   * @returns SocketAddr
+   */
+  address() {
+    self.bind()
+
+    return self._listener.local_address()
+  }
+
+  /**
+   * Accepts one connection and serves it to the end.
+   *
+   * @returns SshServer itself.
+   */
+  accept() {
+    self.bind()
+    self.serve_connection(self._acceptor.wait_for_one())
+
+    return self
+  }
+
+  /**
+   * Serves connections one after another until `close()`. To serve
+   * several at once, use `ssh.pool`.
+   *
+   * @returns SshServer itself.
+   */
+  listen() {
+    self.bind()
+    self._running = true
+
+    while self._running {
+      var client = nil
+
+      catch {
+        client = self._acceptor.next()
+      } as error {
+        if !self._running {
+          break
+        }
+
+        self._report(error, nil)
+        continue
+      }
+
+      if client != nil {
+        self.serve_connection(client)
+      }
+    }
+
+    return self
+  }
+
+  /**
+   * Stops listening.
+   *
+   * @returns SshServer itself.
+   */
+  close() {
+    self._running = false
+
+    if self._listener != nil {
+      self._listener.close()
+      self._listener = nil
+      self._acceptor = nil
+    }
+
+    return self
+  }
+
+  /**
+   * What `ssh.pool` sends a client it has no room for, before closing:
+   * SSH lets a server say something before its version line.
+   *
+   * @param TcpStream socket
+   * @param string reason: `busy` or `address`.
+   */
+  static refuse(socket, reason: string) {
+    socket.write_all(reason == 'busy' ? 'Too many connections; try again later.\r\n' : 'Too many connections from your address.\r\n')
+  }
+
+  /**
+   * Serves one accepted connection to the end, then closes it.
+   *
+   * @param TcpStream socket
+   * @returns SshServer itself.
+   */
+  serve_connection(socket) {
+    var session = SshSession('unknown', 0)
+
+    catch {
+      var peer = socket.peer_address()
+
+      session = SshSession(peer.ip().to_string(), peer.port())
+      socket.set_read_timeout(self.login_grace)
+      socket.set_write_timeout(self.login_grace)
+      socket.set_nodelay(true)
+    } as error {
+      # A client that has already gone fails at the first read.
+    }
+
+    if self._host_keys.is_empty() {
+      self._report(SshError('the server has no host key', nil), session)
+      socket.close()
+
+      return self
+    }
+
+    if self._on_connect != nil {
+      var check = self._on_connect
+
+      if check(session) == false {
+        socket.close()
+
+        return self
+      }
+    }
+
+    var options = self._transport_options.clone()
+
+    options.host_keys = self._host_keys
+
+    var transport = Transport(socket, 'server', options)
+
+    session.transport = transport
+
+    catch {
+      transport.start()
+      session.client_version = transport.remote_version
+
+      if self._authenticate(session) {
+        socket.set_read_timeout(-1)
+        self._serve(session)
+      }
+    } as error {
+      if !instance_of(error, ConnectionClosed) {
+        self._report(error, session)
+      }
+    }
+
+    self._cleanup(session)
+    transport.close()
+
+    if self._on_close != nil {
+      var closed = self._on_close
+
+      catch {
+        closed(session)
+      } as error {
+        self._report(error, session)
+      }
+    }
+
+    return self
+  }
+
+  # -- authentication -------------------------------------------------------------
+
+  _methods() {
+    var methods = []
+
+    if self._on_publickey != nil {
+      methods.append('publickey')
+    }
+
+    if self._on_keyboard != nil {
+      methods.append('keyboard-interactive')
+    }
+
+    if self._on_password != nil {
+      methods.append('password')
+    }
+
+    return methods
+  }
+
+  _fail(session, partial: bool) {
+    session.transport.send(Writer().byte(51).name_list(self._methods()).boolean(partial).to_bytes())
+  }
+
+  _authenticate(session) {
+    var transport = session.transport
+    var request = transport.receive()
+
+    if request[0] != 5 or Reader(request, 1).text() != 'ssh-userauth' {
+      transport.disconnect(7, 'the ssh-userauth service comes first')
+
+      return false
+    }
+
+    transport.send(Writer().byte(6).string('ssh-userauth').to_bytes())
+
+    var failures = 0
+    var banner_sent = false
+    var user = nil
+
+    while true {
+      var payload = transport.receive()
+
+      if payload[0] != 50 {
+        raise ProtocolError('message ${payload[0]} during authentication', 2)
+      }
+
+      var reader = Reader(payload, 1)
+      var username = reader.text()
+      var service = reader.text()
+      var method = reader.text()
+
+      if service != 'ssh-connection' {
+        transport.disconnect(7, 'only ssh-connection is offered')
+
+        return false
+      }
+
+      # A client may not change the user part way through.
+      if user != nil and username != user {
+        transport.disconnect(15, 'the user changed during authentication')
+
+        return false
+      }
+
+      user = username
+      session.username = username
+
+      if !banner_sent and self.banner != nil {
+        banner_sent = true
+        transport.send(Writer().byte(53).string(self.banner).string('').to_bytes())
+      }
+
+      var outcome = false
+
+      catch {
+        if (method == 'publickey' or method == 'publickey-hostbound-v00@openssh.com') and self._on_publickey != nil {
+          outcome = self._publickey(session, reader, payload, method != 'publickey')
+        } else if method == 'password' and self._on_password != nil {
+          outcome = self._password(session, reader)
+        } else if method == 'keyboard-interactive' and self._on_keyboard != nil {
+          outcome = self._keyboard(session)
+        } else if method == 'none' {
+          outcome = false
+        }
+      } as error {
+        if instance_of(error, ConnectionClosed) {
+          raise error
+        }
+
+        self._report(error, session)
+        outcome = false
+      }
+
+      if outcome == 'answered' {
+        continue
+      }
+
+      if outcome == true {
+        session.authenticated = true
+        session.method = method
+        transport.send(bytes([52]))
+        transport.start_compression()
+
+        return true
+      }
+
+      if method != 'none' {
+        failures++
+      }
+
+      if failures >= self.max_auth_tries {
+        transport.disconnect(14, 'too many authentication failures')
+
+        return false
+      }
+
+      self._fail(session, false)
+    }
+  }
+
+  # `publickey-hostbound-v00@openssh.com` is the same, with the server's
+  # host key in the signed request, so a signature made for one server
+  # can't be replayed to another; OpenSSH relies on it to limit where a
+  # forwarded agent's keys can be used.
+  _publickey(session, reader, payload: bytes, hostbound: bool) {
+    var signed = reader.boolean()
+    var algorithm = reader.text()
+    var blob = reader.string()
+    var key = nil
+
+    if hostbound and reader.string() != session.transport.host_key_blob() {
+      return false
+    }
+
+    catch {
+      key = from_blob(blob, nil)
+    } as error {
+      return false
+    }
+
+    if !key.algorithms().contains(algorithm) {
+      return false
+    }
+
+    var decide = self._on_publickey
+    var verdict = decide(session, key)
+    var allowed = verdict == true or instance_of(verdict, AuthorizedKey)
+
+    if !allowed {
+      return false
+    }
+
+    if !signed {
+      session.transport.send(Writer().byte(60).string(algorithm).string(blob).to_bytes())
+
+      return 'answered'
+    }
+
+    var signature = reader.string()
+    var data = Writer().string(session.transport.session_id).raw(payload[0, payload.length() - 4 - signature.length()]).to_bytes()
+
+    if !key.verify(data, signature, [algorithm.replace('-cert-v01@openssh.com', '', false)]) {
+      return false
+    }
+
+    session.key = key
+
+    if instance_of(verdict, AuthorizedKey) {
+      session.authorized = verdict
+    }
+
+    return true
+  }
+
+  _password(session, reader) {
+    var changing = reader.boolean()
+    var password = reader.text()
+
+    if changing {
+      return false
+    }
+
+    var check = self._on_password
+
+    return check(session, password) == true
+  }
+
+  _keyboard(session) {
+    var begin = self._on_keyboard
+    var round = begin(session)
+
+    while is_dict(round) {
+      var prompts = round.get('prompts', [])
+      var message = Writer()
+          .byte(60)
+          .string(round.get('name', ''))
+          .string(round.get('instruction', ''))
+          .string('')
+          .uint32(prompts.length())
+
+      for prompt in prompts {
+        message.string(prompt.text).boolean(prompt.get('visible', false))
+      }
+
+      session.transport.send(message.to_bytes())
+
+      var response = session.transport.receive()
+
+      if response[0] != 61 {
+        raise ProtocolError('message ${response[0]} instead of answers', 2)
+      }
+
+      var reader = Reader(response, 1)
+      var count = reader.uint32()
+
+      if count != prompts.length() {
+        return false
+      }
+
+      var answers = []
+
+      iter var index = 0; index < count; index++ {
+        answers.append(reader.text())
+      }
+
+      var check = round.check
+
+      round = check(answers)
+    }
+
+    return round == true
+  }
+
+  # -- the connection -----------------------------------------------------------
+
+  _serve(session) {
+    var connection = Connection(session.transport)
+    var loop = _Loop(self, session, connection)
+
+    session.connection = connection
+    session.state.loop = loop
+    connection.on_open(@(conn, type, channel, reader) => self._open(session, type, channel, reader))
+    connection.on_global_request(@(name, want_reply, reader) => self._global(session, name, reader))
+    loop.run()
+  }
+
+  _global(session, name: string, reader) {
+    if name == 'tcpip-forward' {
+      if !self.allow_tcp_forwarding or !session.allows('port-forwarding') {
+        return false
+      }
+
+      var address = reader.text()
+      var port = reader.uint32()
+
+      return session.state.loop.listen(address, port)
+    }
+
+    if name == 'cancel-tcpip-forward' {
+      var address = reader.text()
+      var port = reader.uint32()
+
+      return session.state.loop.unlisten(address, port)
+    }
+
+    return false
+  }
+
+  _open(session, type: string, channel, reader) {
+    if type == 'session' {
+      channel.state.session = _SessionState()
+      channel.on_request(@(opened, name, want_reply, request) {
+        catch {
+          return self._request(session, opened, name, request)
+        } as error {
+          self._report(error, session)
+
+          return false
+        }
+      })
+
+      return true
+    }
+
+    if type == 'direct-tcpip' {
+      var host = reader.text()
+      var port = reader.uint32()
+      var allowed = self.allow_tcp_forwarding and session.allows('port-forwarding')
+
+      if session.authorized != nil and !session.authorized.permits_open(host, port) {
+        allowed = false
+      }
+
+      if self._on_tunnel != nil {
+        var decide = self._on_tunnel
+
+        allowed = decide(session, host, port) == true
+      }
+
+      if !allowed {
+        return { reason: OPEN_FAILURES.administratively_prohibited, message: 'tunnels are not allowed' }
+      }
+
+      var socket = net.TcpStream()
+
+      catch {
+        socket.connect(host.contains(':') ? '[${host}]:${port}' : '${host}:${port}', 10000)
+      } as error {
+        return { reason: OPEN_FAILURES.connect_failed, message: 'cannot connect to ${host}:${port}' }
+      }
+
+      session.state.loop.splice(socket, channel)
+
+      return true
+    }
+
+    return { reason: OPEN_FAILURES.unknown_channel_type, message: '${type} channels are not offered' }
+  }
+
+  _request(session, channel, name: string, reader) {
+    var state = channel.state.session
+
+    if name == 'pty-req' {
+      if !session.allows('pty') {
+        return false
+      }
+
+      state.pty = {
+        term: reader.text(),
+        cols: reader.uint32(),
+        rows: reader.uint32(),
+      }
+
+      return true
+    }
+
+    if name == 'env' {
+      var variable = reader.text()
+      var value = reader.text()
+
+      for pattern in self.accept_env {
+        if match_patterns(variable, pattern) {
+          state.env[variable] = value
+
+          return true
+        }
+      }
+
+      return false
+    }
+
+    if name == 'window-change' {
+      var cols = reader.uint32()
+      var rows = reader.uint32()
+
+      if state.pty != nil {
+        state.pty.cols = cols
+        state.pty.rows = rows
+      }
+
+      if state.process != nil and state.process.has_pty() and cols > 0 and rows > 0 {
+        state.process.resize(cols, rows)
+      }
+
+      return true
+    }
+
+    if name == 'signal' {
+      var signal = reader.text()
+
+      if state.process != nil and _SIGNALS.contains(signal) {
+        state.process.kill(_SIGNALS[signal])
+      }
+
+      return true
+    }
+
+    if state.started {
+      return false
+    }
+
+    var forced = session.authorized != nil ? session.authorized.command : nil
+
+    if name == 'exec' {
+      var command = reader.text()
+
+      state.started = true
+
+      if forced != nil {
+        state.env.SSH_ORIGINAL_COMMAND = command
+
+        return self._start(session, channel, forced)
+      }
+
+      if self._on_exec != nil {
+        self._defer(session, channel, @() {
+          var handler = self._on_exec
+
+          handler(session, channel, command)
+        })
+
+        return true
+      }
+
+      return self.run_commands and self._start(session, channel, command)
+    }
+
+    if name == 'shell' {
+      state.started = true
+
+      if forced != nil {
+        return self._start(session, channel, forced)
+      }
+
+      if self._on_shell != nil {
+        self._defer(session, channel, @() {
+          var handler = self._on_shell
+
+          handler(session, channel)
+        })
+
+        return true
+      }
+
+      return self.run_commands and self._start(session, channel, nil)
+    }
+
+    if name == 'subsystem' {
+      var subsystem = reader.text()
+
+      if forced != nil {
+        state.started = true
+        state.env.SSH_ORIGINAL_COMMAND = subsystem
+
+        return self._start(session, channel, forced)
+      }
+
+      if !self._subsystems.contains(subsystem) {
+        return false
+      }
+
+      state.started = true
+
+      var handler = self._subsystems[subsystem]
+
+      self._defer(session, channel, @() => handler(session, channel))
+
+      return true
+    }
+
+    return false
+  }
+
+  # A handler runs after the request's reply has gone out, so the client
+  # sees its request accepted before any output.
+  _defer(session, channel, work) {
+    session.state.loop.later(@() {
+      catch {
+        work()
+      } as error {
+        self._report(error, session)
+
+        catch {
+          channel.exit(1)
+        } as ignored {
+          # The channel has gone.
+        }
+      }
+    })
+  }
+
+  # Runs a command, or the shell, as a process, on a terminal when one
+  # was asked for.
+  _start(session, channel, command: ?string) {
+    if !self.run_commands and command == nil {
+      return false
+    }
+
+    var state = channel.state.session
+    var arguments = command == nil ? ['-l'] : ['-c', command]
+    var environment = state.env.clone()
+
+    environment.SSH_CLIENT = '${session.peer} ${session.peer_port} ${self.port}'
+
+    if session.authorized != nil {
+      for name, value in session.authorized.environment() {
+        environment[name] = value
+      }
+    }
+
+    var options = { env: environment, notify: true, stdin: 'pipe' }
+
+    if state.pty != nil {
+      # A client with no terminal of its own, such as `ssh -tt` in a
+      # script, asks for one of no size.
+      options.pty = {
+        cols: state.pty.cols > 0 ? state.pty.cols : 80,
+        rows: state.pty.rows > 0 ? state.pty.rows : 24,
+      }
+      environment.TERM = state.pty.term
+    }
+
+    catch {
+      state.process = os.spawn(self.shell, arguments, options)
+    } as error {
+      self._report(error, session)
+
+      return false
+    }
+
+    session.state.loop.attach(state.process, channel)
+
+    return true
+  }
+
+  _cleanup(session) {
+    var loop = session.state.get('loop', nil)
+
+    if loop != nil {
+      loop.stop()
+    }
+  }
+
+  to_string() {
+    return '<SshServer ${self.host}:${self.port}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# The event loop of one logged-in connection: the client's socket, the
+# processes its sessions run, the sockets its tunnels splice, and the
+# ports it asked the server to listen on.
+class _Loop {
+  @new(server, session, connection) {
+    self._server = server
+    self._session = session
+    self._connection = connection
+    self._poller = net.Poller()
+    self._sources = {}
+    self._next = 1
+    self._pending = []
+    self._listeners = {}
+    self._done = false
+
+    self._poller.add(session.transport.stream, 0, net.READABLE)
+  }
+
+  later(work) {
+    self._pending.append(work)
+  }
+
+  _add(socket, source) {
+    var token = self._next
+
+    self._next++
+    self._sources[token] = source
+    self._poller.add(socket, token, net.READABLE)
+
+    return token
+  }
+
+  _remove(token: number) {
+    if self._sources.contains(token) {
+      self._sources.remove(token)
+
+      catch {
+        self._poller.remove(token)
+      } as error {
+        # Gone already.
+      }
+    }
+  }
+
+  # A process's output goes to its channel, and the channel's data to
+  # the process's input.
+  attach(process, channel) {
+    var notifier = process.notifier()
+
+    # Its bytes only say "look again", and reading them must never wait.
+    notifier.set_non_blocking(true)
+    var token = self._add(notifier, { kind: 'process', process, channel, notifier, stdout_done: false, stderr_done: process.has_pty() })
+
+    channel.state.on_data = @(opened) {
+      var data = opened.take_available(false)
+
+      if !data.is_empty() {
+        catch {
+          process.write_stdin(data)
+        } as error {
+          # The process has stopped reading.
+        }
+      }
+    }
+
+    channel.state.on_eof = @(opened) {
+      catch {
+        process.close_stdin()
+      } as error {
+        # Already closed.
+      }
+    }
+
+    self._drain(token)
+  }
+
+  # A socket and a channel, each one's data going to the other.
+  splice(socket, channel) {
+    var token = self._add(socket, { kind: 'socket', socket, channel })
+
+    channel.state.on_data = @(opened) {
+      var data = opened.take_available(false)
+
+      if !data.is_empty() {
+        catch {
+          socket.write_all(data)
+        } as error {
+          opened.close_quietly()
+        }
+      }
+    }
+
+    channel.state.on_eof = @(opened) {
+      catch {
+        socket.shutdown(net.Shutdown.WRITE)
+      } as error {
+        # The socket is already closed.
+      }
+    }
+
+    channel.state.on_close = @(opened) {
+      self._remove(token)
+
+      catch {
+        socket.close()
+      } as error {
+        # Already closed.
+      }
+    }
+  }
+
+  listen(address: string, port: number) {
+    var listener = net.TcpStream()
+    var bind_host = address == '' or address == '0.0.0.0' or address == 'localhost' ? (address == 'localhost' ? '127.0.0.1' : '0.0.0.0') : address
+
+    catch {
+      listener.bind(bind_host.contains(':') ? '[${bind_host}]:${port}' : '${bind_host}:${port}')
+      listener.set_non_blocking(true)
+    } as error {
+      return false
+    }
+
+    var bound = listener.local_address().port()
+    var token = self._add(listener, { kind: 'listener', listener, address, port: bound })
+
+    self._listeners['${address}:${bound}'] = token
+
+    return port == 0 ? Writer().uint32(bound).to_bytes() : true
+  }
+
+  unlisten(address: string, port: number) {
+    var key = '${address}:${port}'
+
+    if !self._listeners.contains(key) {
+      return false
+    }
+
+    var token = self._listeners[key]
+    var source = self._sources[token]
+
+    self._listeners.remove(key)
+    self._remove(token)
+    source.listener.close()
+
+    return true
+  }
+
+  stop() {
+    self._done = true
+
+    for token, source in self._sources.clone() {
+      if source.kind == 'process' {
+        catch {
+          source.process.kill(nil)
+        } as error {
+          # Exited already.
+        }
+      } else if source.kind == 'socket' {
+        catch {
+          source.socket.close()
+        } as error {
+          # Closed already.
+        }
+      } else if source.kind == 'listener' {
+        source.listener.close()
+      }
+    }
+
+    self._sources = {}
+  }
+
+  run() {
+    var transport = self._session.transport
+    var idle = self._server.idle_timeout
+    var quiet_since = time()
+
+    while !self._done and !self._connection.is_closed() {
+      while !self._pending.is_empty() {
+        var work = self._pending.remove_at(0)
+
+        work()
+      }
+
+      if transport.has_pending() {
+        self._connection.pump()
+        continue
+      }
+
+      var events = self._poller.wait(1000)
+
+      if events.is_empty() {
+        if idle != nil and (time() - quiet_since) * 1000 > idle {
+          transport.disconnect(11, 'idle for too long')
+
+          return
+        }
+
+        continue
+      }
+
+      quiet_since = time()
+
+      for event in events {
+        var token = event[0]
+
+        if token == 0 {
+          self._connection.pump()
+        } else if self._sources.contains(token) {
+          self._ready(token)
+        }
+      }
+    }
+  }
+
+  _ready(token: number) {
+    var source = self._sources[token]
+
+    if source.kind == 'process' {
+      self._drain(token)
+    } else if source.kind == 'socket' {
+      var data = nil
+
+      catch {
+        data = source.socket.read(32768)
+      } as error {
+        data = nil
+      }
+
+      if data == nil or data.is_empty() {
+        self._remove(token)
+        source.channel.send_eof()
+        source.channel.close_quietly()
+      } else {
+        source.channel.write(data)
+      }
+    } else if source.kind == 'listener' {
+      var client = source.listener.accept()
+
+      if client == nil {
+        return
+      }
+
+      client.set_non_blocking(false)
+
+      var peer = client.peer_address()
+
+      catch {
+        var channel = self._connection.open_channel(
+          'forwarded-tcpip',
+          Writer().string(source.address).uint32(source.port).string(peer.ip().to_string()).uint32(peer.port()).to_bytes(),
+        )
+
+        self.splice(client, channel)
+      } as error {
+        client.close()
+      }
+    }
+  }
+
+  # Moves whatever a process has written to its channel, and ends the
+  # channel with the exit status once the process has finished.
+  _drain(token: number) {
+    var source = self._sources[token]
+    var process = source.process
+    var channel = source.channel
+
+    catch {
+      while true {
+        var noise = source.notifier.read(4096)
+
+        if noise == nil or noise.is_empty() {
+          break
+        }
+      }
+    } as error {
+      # Nothing left to discard.
+    }
+
+    while !source.stdout_done {
+      var out = process.try_read_stdout(32768)
+
+      if out == nil {
+        source.stdout_done = true
+      } else if out.is_empty() {
+        break
+      } else {
+        channel.write(out)
+      }
+    }
+
+    while !source.stderr_done {
+      var err = process.try_read_stderr(32768)
+
+      if err == nil {
+        source.stderr_done = true
+      } else if err.is_empty() {
+        break
+      } else {
+        channel.write_stderr(err)
+      }
+    }
+
+    if !source.stdout_done or !source.stderr_done {
+      return
+    }
+
+    var status = process.try_wait()
+
+    if status == nil {
+      status = process.wait(nil)
+    }
+
+    self._remove(token)
+    channel.exit(status == nil ? 255 : status)
+  }
+}

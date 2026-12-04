@@ -1,0 +1,363 @@
+/**
+ * @module auth
+ *
+ * Client authentication, as RFC 4252 and RFC 4256 define it.
+ *
+ * `authenticate()` asks the server which methods it accepts, then tries
+ * them in the order OpenSSH does: public keys, from an agent and from
+ * the keys a program gives, then keyboard-interactive, then a password.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import .errors { AuthenticationError, ProtocolError }
+import .keys { PrivateKey, load_private }
+import .wire { Reader, Writer }
+
+/**
+ * The message numbers of user authentication.
+ *
+ * @type dict
+ */
+var MESSAGES = {
+  request: 50,
+  failure: 51,
+  success: 52,
+  banner: 53,
+  pk_ok: 60,
+  info_request: 60,
+  passwd_changereq: 60,
+  info_response: 61,
+}
+
+var _SERVICE = 'ssh-connection'
+
+def _rsa_algorithm(key, transport) {
+  var accepted = transport.extensions.get('server-sig-algs', nil)
+  var names = accepted == nil ? [] : accepted.to_string().split(',')
+  var base = key.base_type()
+
+  if base != 'ssh-rsa' {
+    return key.type
+  }
+
+  var suffix = key.certificate != nil ? '-cert-v01@openssh.com' : ''
+
+  # Without the server's list, SHA-2 is still the right guess: every
+  # server that predates the list also predates turning SHA-1 off.
+  for name in ['rsa-sha2-512', 'rsa-sha2-256'] {
+    if accepted == nil or names.contains(name) {
+      return name + suffix
+    }
+  }
+
+  return 'ssh-rsa' + suffix
+}
+
+/**
+ * Authenticates a client.
+ *
+ * | Option | What it does |
+ * | - | - |
+ * | `username` | The account |
+ * | `password` | Tried with `password` and, for one-prompt challenges, `keyboard-interactive` |
+ * | `keys` | `PrivateKey` objects, or the text of key files |
+ * | `passphrase` | For key files given as text |
+ * | `agent` | An `AgentClient` whose keys are tried first |
+ * | `certificates` | `PublicKey` certificates, each used with the key it certifies |
+ * | `on_prompt` | Called as `(name, instruction, prompts)` for keyboard-interactive, each prompt a dict of `text` and `visible`, whether what is typed may be shown; returns the answers |
+ * | `on_banner` | Called with the text a server shows before login |
+ * | `on_password_change` | Called with the server's message when the password has expired; returns a new password |
+ * | `methods` | The methods to try, in order |
+ *
+ * @param Transport transport: started, but not yet authenticated.
+ * @param dict options
+ * @returns string the method that succeeded.
+ * @throws AuthenticationError when every method has been refused.
+ */
+def authenticate(transport, options: dict) {
+  transport.send(Writer().byte(5).string('ssh-userauth').to_bytes())
+
+  var accepted = transport.receive()
+
+  if accepted[0] != 6 {
+    raise ProtocolError('the server did not accept the ssh-userauth service', 2)
+  }
+
+  return Authenticator(transport, options).run()
+}
+
+/**
+ * The state of one authentication attempt.
+ *
+ * @internal
+ */
+class Authenticator {
+
+  @new(transport, options: dict) {
+    self._transport = transport
+    self._options = options
+    self._username = options.get('username', nil)
+    self._allowed = nil
+    self._tried = []
+
+    if self._username == nil {
+      raise AuthenticationError('no username to log in as', nil)
+    }
+  }
+
+  # Sends a request and reads until a verdict. Returns `success`,
+  # `failure`, or the message number of anything else for the caller.
+  _send(request: bytes) {
+    self._transport.send(request)
+
+    return self._reply()
+  }
+
+  _reply() {
+    while true {
+      var payload = self._transport.receive()
+      var type = payload[0]
+      var reader = Reader(payload, 1)
+
+      if type == MESSAGES.banner {
+        var on_banner = self._options.get('on_banner', nil)
+        var text = reader.text()
+
+        if on_banner != nil {
+          on_banner(text)
+        }
+
+        continue
+      }
+
+      if type == MESSAGES.success {
+        self._transport.start_compression()
+
+        return { verdict: 'success' }
+      }
+
+      if type == MESSAGES.failure {
+        self._allowed = reader.name_list()
+
+        return { verdict: 'failure', partial: reader.boolean() }
+      }
+
+      return { verdict: 'other', type, reader }
+    }
+  }
+
+  _header(method: string) {
+    return Writer().byte(MESSAGES.request).string(self._username).string(_SERVICE).string(method)
+  }
+
+  /**
+   * @internal
+   */
+  run() {
+    var first = self._send(self._header('none').to_bytes())
+
+    if first.verdict == 'success' {
+      return 'none'
+    }
+
+    var order = self._options.get('methods', ['publickey', 'keyboard-interactive', 'password'])
+
+    while true {
+      var progressed = false
+
+      for method in order {
+        if self._tried.contains(method) or !self._allowed.contains(method) {
+          continue
+        }
+
+        self._tried.append(method)
+
+        var outcome = nil
+
+        if method == 'publickey' {
+          outcome = self._publickey()
+        } else if method == 'password' {
+          outcome = self._password()
+        } else if method == 'keyboard-interactive' {
+          outcome = self._keyboard()
+        }
+
+        if outcome == 'success' {
+          return method
+        }
+
+        # A partial success means another method is still wanted, which
+        # can be one tried already, as with two keys.
+        if outcome == 'partial' {
+          self._tried = []
+          progressed = true
+          break
+        }
+      }
+
+      if !progressed {
+        raise AuthenticationError('the server accepted none of the credentials offered', self._allowed)
+      }
+    }
+  }
+
+  _candidates() {
+    var found = []
+    var agent = self._options.get('agent', nil)
+
+    if agent != nil {
+      catch {
+        for key in agent.identities() {
+          found.append({ public: key, agent })
+        }
+      } as error {
+        # An agent that has gone away has no keys to offer.
+      }
+    }
+
+    var certificates = self._options.get('certificates', [])
+
+    for given in self._options.get('keys', []) {
+      var key = is_string(given) ? load_private(given, self._options.get('passphrase', nil)) : given
+
+      for certificate in certificates {
+        if certificate.certificate != nil and certificate.certificate.key.blob() == key.public().blob() {
+          found.append({ public: certificate, private: key })
+        }
+      }
+
+      found.append({ public: key.public(), private: key })
+    }
+
+    return found
+  }
+
+  _publickey() {
+    for candidate in self._candidates() {
+      var key = candidate.public
+      var algorithm = _rsa_algorithm(key, self._transport)
+
+      # Asking first avoids signing with a key the server won't take,
+      # which matters for an agent that asks its user each time.
+      var query = self._header('publickey').boolean(false).string(algorithm).string(key.blob()).to_bytes()
+      var answer = self._send(query)
+
+      if answer.verdict == 'success' {
+        return 'success'
+      }
+
+      if answer.verdict != 'other' or answer.type != MESSAGES.pk_ok {
+        continue
+      }
+
+      var request = self._header('publickey').boolean(true).string(algorithm).string(key.blob())
+      var signed = Writer().string(self._transport.session_id).raw(request.to_bytes()).to_bytes()
+      var signature = candidate.contains('agent')
+          ? candidate.agent.sign(key, signed, algorithm)
+          : candidate.private.sign(signed, algorithm)
+      var verdict = self._send(request.string(signature).to_bytes())
+
+      if verdict.verdict == 'success' {
+        return 'success'
+      }
+
+      if verdict.verdict == 'failure' and verdict.partial {
+        return 'partial'
+      }
+    }
+
+    return 'failure'
+  }
+
+  _password() {
+    var password = self._options.get('password', nil)
+
+    if password == nil {
+      return 'failure'
+    }
+
+    var answer = self._send(self._header('password').boolean(false).string(password).to_bytes())
+
+    if answer.verdict == 'other' and answer.type == MESSAGES.passwd_changereq {
+      var change = self._options.get('on_password_change', nil)
+      var message = answer.reader.text()
+
+      if change == nil {
+        raise AuthenticationError('the password has expired: ${message}', self._allowed)
+      }
+
+      var replacement = change(message)
+
+      answer = self._send(self._header('password').boolean(true).string(password).string(replacement).to_bytes())
+    }
+
+    if answer.verdict == 'success' {
+      return 'success'
+    }
+
+    return answer.verdict == 'failure' and answer.partial ? 'partial' : 'failure'
+  }
+
+  _keyboard() {
+    var on_prompt = self._options.get('on_prompt', nil)
+    var password = self._options.get('password', nil)
+
+    if on_prompt == nil and password == nil {
+      return 'failure'
+    }
+
+    var answer = self._send(self._header('keyboard-interactive').string('').string('').to_bytes())
+    var rounds = 0
+
+    while answer.verdict == 'other' and answer.type == MESSAGES.info_request {
+      rounds++
+
+      if rounds > 10 {
+        return 'failure'
+      }
+
+      var reader = answer.reader
+      var name = reader.text()
+      var instruction = reader.text()
+
+      reader.text()
+
+      var count = reader.uint32()
+      var prompts = []
+
+      iter var index = 0; index < count; index++ {
+        var text = reader.text()
+
+        prompts.append({ text, visible: reader.boolean() })
+      }
+
+      var replies = []
+
+      if on_prompt != nil {
+        replies = on_prompt(name, instruction, prompts)
+      } else if count == 1 and !prompts[0].visible {
+        # A lone hidden prompt is a password prompt in all but name.
+        replies = [password]
+      } else if count > 0 {
+        return 'failure'
+      }
+
+      var response = Writer().byte(MESSAGES.info_response).uint32(replies.length())
+
+      for reply in replies {
+        response.string(reply)
+      }
+
+      answer = self._send(response.to_bytes())
+    }
+
+    if answer.verdict == 'success' {
+      return 'success'
+    }
+
+    return answer.verdict == 'failure' and answer.partial ? 'partial' : 'failure'
+  }
+}

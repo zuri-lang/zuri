@@ -1,0 +1,948 @@
+/**
+ * @module client
+ *
+ * The SSH client: connecting, checking who answered, logging in, and
+ * running commands, shells and tunnels over the connection.
+ *
+ * ```zuri,ignore
+ * import ssh
+ *
+ * var client = ssh.connect('ada@build.example.com', { keys: [file('/home/ada/.ssh/id_ed25519').read()] })
+ * var result = client.exec('uname -a', nil)
+ *
+ * echo result.stdout.to_string()
+ * client.close()
+ * ```
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import net
+import net.proxy
+import os
+
+import .agent { AgentClient }
+import .auth { authenticate }
+import .ciphers { CIPHERS, MACS }
+import .config
+import .connection { Channel, Connection }
+import .errors {
+  ChannelError,
+  CommandFailed,
+  ConnectionClosed,
+  HostKeyError,
+  HostKeyMismatch,
+  RevokedHostKey,
+  SshError,
+  UnknownHostKey,
+}
+import .kex { METHODS }
+import .known_hosts { KnownHosts }
+import .keys { SIGNATURE_ALGORITHMS, load_private, parse_public }
+import .transport { Transport }
+import .wire { Reader, Writer }
+
+/**
+ * What a command printed and how it ended.
+ *
+ * @printable
+ */
+class ExecResult {
+
+  /**
+   * What the command wrote to standard output.
+   * @type bytes
+   */
+  var stdout
+
+  /**
+   * What it wrote to standard error.
+   * @type bytes
+   */
+  var stderr
+
+  /**
+   * Its exit status, or `nil` when it was killed by a signal.
+   * @type ?number
+   */
+  var exit_status
+
+  /**
+   * The signal that killed it, with `signal`, `core_dumped` and
+   * `message`, or `nil`.
+   * @type ?dict
+   */
+  var exit_signal
+
+  /**
+   * @param bytes stdout
+   * @param bytes stderr
+   * @param ?number exit_status
+   * @param ?dict exit_signal
+   */
+  @new(stdout: bytes, stderr: bytes, exit_status: ?number, exit_signal: ?dict) {
+    self.stdout = stdout
+    self.stderr = stderr
+    self.exit_status = exit_status
+    self.exit_signal = exit_signal
+  }
+
+  /**
+   * Whether the command exited with status 0.
+   *
+   * @returns bool
+   */
+  succeeded() {
+    return self.exit_status == 0
+  }
+
+  to_string() {
+    return '<ExecResult ${self.exit_status != nil ? self.exit_status : self.exit_signal.signal}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# A child process's standard input and output, as the stream a
+# transport runs over, for `proxy_command`.
+class _CommandStream {
+  @new(process) {
+    self._process = process
+  }
+
+  read(length: number) {
+    return self._process.read_stdout(length)
+  }
+
+  write_all(data) {
+    self._process.write_stdin(data)
+  }
+
+  close() {
+    catch {
+      self._process.close_stdin()
+      self._process.kill(nil)
+    } as error {
+      # Gone already.
+    }
+  }
+}
+
+def _parse_target(target: string) {
+  var rest = target.starts_with('ssh://') ? target[6, target.length()] : target
+  var user = nil
+  var port = nil
+  var slash = rest.index_of('/')
+
+  if slash > -1 {
+    rest = rest[0, slash]
+  }
+
+  var at = rest.last_index_of('@')
+
+  if at > -1 {
+    user = rest[0, at]
+    rest = rest[at + 1, rest.length()]
+  }
+
+  var host = rest
+
+  if rest.starts_with('[') {
+    var close = rest.index_of(']')
+
+    host = rest[1, close]
+
+    if rest[close + 1, rest.length()].starts_with(':') {
+      port = rest[close + 2, rest.length()].to_number()
+    }
+  } else if rest.index_of(':') > -1 and
+      rest.index_of(':') == rest.last_index_of(':') {
+    host = rest[0, rest.index_of(':')]
+    port = rest[rest.index_of(':') + 1, rest.length()].to_number()
+  }
+
+  return { host, port, user }
+}
+
+def _default_key_files() {
+  var folder = os.join_paths(os.home_dir() or '.', '.ssh')
+
+  return ['id_ed25519', 'id_ecdsa', 'id_rsa']
+      .map(@(name) => os.join_paths(folder, name))
+      .filter(@(path) => file(path).exists())
+}
+
+/**
+ * A connection to an SSH server, logged in.
+ *
+ * @printable
+ */
+class SshClient {
+
+  /**
+   * @internal
+   */
+  @new(transport, connection, settings: dict) {
+    self.transport = transport
+    self.connection = connection
+    self.host = settings.host
+    self.port = settings.port
+    self.username = settings.username
+    self.method = settings.method
+    self._settings = settings
+    self._agent = settings.get('agent', nil)
+    self._forwards = {}
+    self._jump = settings.get('jump', nil)
+
+    connection.on_open(
+      @(conn, type, channel, reader) => self._incoming(type, channel, reader),
+    )
+    connection.on_global_request(@(name, want_reply, reader) => false)
+  }
+
+  /**
+   * Connects to a server and logs in.
+   *
+   * `target` is a host, `user@host`, `user@host:port`, or an
+   * `ssh://` URL.
+   *
+   * | Option | Default | What it does |
+   * | - | - | - |
+   * | `username` | from the target, the config, or the local user | The account |
+   * | `password` | none | A password, for `password` and simple `keyboard-interactive` logins |
+   * | `keys` | none | `PrivateKey` objects or the text of key files |
+   * | `key_files` | `~/.ssh/id_*` when nothing else is given | Paths of key files |
+   * | `passphrase` | none | For encrypted key files |
+   * | `certificates` | none | Certificates for the keys, as `PublicKey` or text |
+   * | `agent` | `true` when `SSH_AUTH_SOCK` is set | Use the agent, or an `AgentClient` |
+   * | `forward_agent` | `false` | Let the server use the agent |
+   * | `on_prompt` | none | Answers keyboard-interactive prompts |
+   * | `on_banner` | none | Called with a banner the server shows |
+   * | `known_hosts` | `~/.ssh/known_hosts` | A path, or a `KnownHosts` |
+   * | `host_key_check` | `strict` | `strict` refuses an unknown host, `accept-new` records its key, and `off` lets it through without recording it. A key that differs from the one recorded, or is marked `@revoked`, is refused in every case. |
+   * | `host_key` | none | The one key, or its `SHA256:` fingerprint, to accept |
+   * | `on_host_key` | none | Called as `(key, status)` to decide; status is what `KnownHosts.check()` returns |
+   * | `config` | `false` | `true` or a path to read `ssh_config` settings for the host |
+   * | `port` | `22` | The port, when the target has none |
+   * | `timeout` | `30000` | Milliseconds to connect and for each read |
+   * | `proxy` | none | A SOCKS or HTTP proxy, as `net.proxy` takes it |
+   * | `proxy_jump` | none | A host to go through first, as `ssh -J` takes it, or a connected `SshClient` |
+   * | `proxy_command` | none | A command whose input and output carry the connection |
+   * | `kex`, `ciphers`, `macs`, `host_key_algorithms` | the defaults | Algorithms, in order |
+   * | `compression` | `false` | Ask for compression |
+   *
+   * @param string target
+   * @param ?dict options
+   * @returns SshClient
+   * @throws HostKeyError if the server's key is refused.
+   * @throws AuthenticationError if no credential is accepted.
+   * @throws ConnectionClosed if the server can't be reached.
+   */
+  static connect(target: string, options: ?dict) {
+    var given = options == nil ? {} : options.clone()
+    var parsed = _parse_target(target)
+    var host = parsed.host
+    var port = parsed.port or given.get('port', nil)
+    var username = parsed.user or given.get('username', nil)
+
+    if given.get('config', false) != false {
+      var settings = config
+          .load(is_string(given.config) ? given.config : nil)
+          .resolve(host, username)
+
+      host = settings.hostname
+      port = port or settings.port
+      username = username or settings.get('user', nil)
+
+      if !given.contains('key_files') and settings.contains('identityfile') {
+        given.key_files = settings.identityfile.filter(
+          @(path) => file(path).exists(),
+        )
+      }
+
+      if !given.contains('proxy_jump') and
+          settings.contains('proxyjump') and
+          settings.proxyjump != 'none' {
+        given.proxy_jump = settings.proxyjump
+      }
+
+      if !given.contains('proxy_command') and
+          settings.contains('proxycommand') and
+          settings.proxycommand != 'none' {
+        given.proxy_command = settings.proxycommand
+      }
+
+      if !given.contains('known_hosts') and
+          settings.contains('userknownhostsfile') {
+        given.known_hosts = settings.userknownhostsfile.split(' ')[0]
+      }
+
+      if !given.contains('host_key_check') and
+          settings.contains('stricthostkeychecking') {
+        var strict = settings.stricthostkeychecking.lower()
+
+        given.host_key_check = strict == 'no' or strict == 'off'
+            ? 'off'
+            : strict == 'accept-new'
+            ? 'accept-new'
+            : 'strict'
+      }
+
+      if !given.contains('forward_agent') and
+          settings.contains('forwardagent') {
+        given.forward_agent = settings.forwardagent.lower() == 'yes'
+      }
+
+      for name, keyword in {
+        ciphers: 'ciphers',
+        kex: 'kexalgorithms',
+        macs: 'macs',
+        host_key_algorithms: 'hostkeyalgorithms',
+      } {
+        if !given.contains(name) and settings.contains(keyword) {
+          var defaults = {
+            ciphers: CIPHERS,
+            kex: METHODS,
+            macs: MACS,
+            host_key_algorithms: SIGNATURE_ALGORITHMS,
+          }[name]
+
+          given[name] = config.algorithms(defaults, settings[keyword])
+        }
+      }
+
+      if !given.contains('compression') and settings.contains('compression') {
+        given.compression = settings.compression.lower() == 'yes'
+      }
+
+      if !given.contains('timeout') and settings.contains('connecttimeout') {
+        given.timeout = settings.connecttimeout.to_number() * 1000
+      }
+    }
+
+    port = port or 22
+    username = username or os.user_name()
+
+    var timeout = given.get('timeout', 30000)
+    var stream = SshClient.open_stream(host, port, timeout, given)
+    var transport = Transport(stream, 'client', {
+      kex: given.get('kex', nil) or METHODS,
+      ciphers: given.get('ciphers', nil) or CIPHERS,
+      macs: given.get('macs', nil) or MACS,
+      host_key_algorithms:
+          given.get('host_key_algorithms', nil) or SIGNATURE_ALGORITHMS,
+      compression: given.get('compression', false),
+      verify_host_key: @(key) => SshClient.verify_host(host, port, key, given),
+    })
+
+    catch {
+      transport.start()
+
+      var agent = SshClient.find_agent(given)
+      var keys = given.get('keys', []).clone()
+
+      for path in given.get('key_files', nil) or
+          (given.contains('keys') or given.contains('password')
+              ? []
+              : _default_key_files()) {
+        catch {
+          keys.append(
+            load_private(file(path).read(), given.get('passphrase', nil)),
+          )
+        } as error {
+          # A key that can't be read, often one that needs a passphrase
+          # nobody gave, is skipped as `ssh` skips it.
+        }
+      }
+
+      var certificates = given
+          .get('certificates', [])
+          .map(@(one) => is_string(one) ? parse_public(one) : one)
+      var method = authenticate(transport, {
+        username,
+        password: given.get('password', nil),
+        keys,
+        passphrase: given.get('passphrase', nil),
+        agent,
+        certificates,
+        on_prompt: given.get('on_prompt', nil),
+        on_banner: given.get('on_banner', nil),
+        on_password_change: given.get('on_password_change', nil),
+        methods:
+            given.get('methods', nil) or
+            ['publickey', 'keyboard-interactive', 'password'],
+      })
+
+      return SshClient(transport, Connection(transport), {
+        host,
+        port,
+        username,
+        method,
+        agent,
+        forward_agent: given.get('forward_agent', false),
+        jump: given.get('jump_client', nil),
+      })
+    } as error {
+      transport.close()
+      raise error
+    }
+  }
+
+  /**
+   * @internal
+   */
+  static open_stream(host: string, port: number, timeout: number, given: dict) {
+    var jump = given.get('proxy_jump', nil)
+
+    if jump != nil {
+      var hop = jump
+
+      if is_string(jump) {
+        # `a,b` goes through a, then b. Each hop gets the same checks.
+        var hops = jump.split(',')
+        var options = given.clone()
+
+        options.remove('proxy_jump')
+        options.remove('config')
+
+        if hops.length() > 1 {
+          options.proxy_jump = ','.join(hops[0, hops.length() - 1])
+        }
+
+        hop = SshClient.connect(hops.last(), options)
+      }
+
+      given.jump_client = hop
+
+      return hop.open_tunnel(host, port, nil)
+    }
+
+    var command = given.get('proxy_command', nil)
+
+    if command != nil {
+      var expanded = command
+          .replace('%h', host, false)
+          .replace('%p', '${port}', false)
+          .replace('%%', '%', false)
+      var process = os.platform == 'windows'
+          ? os.spawn('cmd', ['/c', expanded], { stdin: 'pipe' })
+          : os.spawn('/bin/sh', ['-c', expanded], { stdin: 'pipe' })
+
+      return _CommandStream(process)
+    }
+
+    var socket = nil
+
+    if given.get('proxy', nil) != nil {
+      socket = proxy.connect(given.proxy, host, port, timeout)
+    } else {
+      socket = net.TcpStream()
+      socket.connect(
+        host.contains(':') ? '[${host}]:${port}' : '${host}:${port}',
+        timeout,
+      )
+    }
+
+    socket.set_read_timeout(timeout)
+    socket.set_write_timeout(timeout)
+
+    catch {
+      socket.set_nodelay(true)
+    } as error {
+      # Only a matter of latency.
+    }
+
+    return socket
+  }
+
+  /**
+   * @internal
+   */
+  static find_agent(given: dict) {
+    var choice = given.get('agent', nil)
+
+    if choice == false {
+      return nil
+    }
+
+    if choice != nil and choice != true {
+      return is_string(choice) ? AgentClient.connect(choice) : choice
+    }
+
+    if os.get_env('SSH_AUTH_SOCK', nil) == nil {
+      return nil
+    }
+
+    catch {
+      return AgentClient.connect(nil)
+    } as error {
+      return nil
+    }
+  }
+
+  /**
+   * @internal
+   */
+  static verify_host(host: string, port: number, key, given: dict) {
+    var pinned = given.get('host_key', nil)
+
+    if pinned != nil {
+      var matched = is_string(pinned)
+          ? key.fingerprint(nil) == pinned or key.fingerprint('md5') == pinned
+          : key.equals(pinned, false)
+
+      if !matched {
+        raise HostKeyMismatch(
+          'the host key is ${key.fingerprint(nil)}, not the one expected',
+          key,
+        )
+      }
+
+      return true
+    }
+
+    var check = given.get('host_key_check', 'strict')
+    var hosts = given.get('known_hosts', nil)
+
+    if hosts == nil {
+      hosts = KnownHosts.load(
+        os.join_paths(os.home_dir() or '.', '.ssh', 'known_hosts'),
+      )
+    } else if is_string(hosts) {
+      hosts = KnownHosts.load(hosts)
+    }
+
+    var status = hosts.check(host, port, key)
+    var decide = given.get('on_host_key', nil)
+
+    if decide != nil {
+      return decide(key, status) == true ? true : 'the host key was refused'
+    }
+
+    # A revoked or changed key is refused whatever the option says, as
+    # OpenSSH refuses it. `off` only lets an unknown host through.
+    if status == 'revoked' {
+      raise RevokedHostKey(
+        'the host key ${key.fingerprint(nil)} of ${host} has been revoked',
+        key,
+      )
+    }
+
+    if status == 'changed' {
+      raise HostKeyMismatch(
+        'the host key of ${host} has changed to ${key.fingerprint(nil)}; ' +
+            'if that is expected, remove the old key from ${hosts.path or 'the known hosts'}',
+        key,
+      )
+    }
+
+    if status == 'known' or check == 'off' {
+      return true
+    }
+
+    if check == 'accept-new' {
+      hosts.add(host, port, key, true)
+
+      if hosts.path != nil {
+        hosts.save()
+      }
+
+      return true
+    }
+
+    raise UnknownHostKey(
+      'the host key of ${host}, ${key.fingerprint(nil)}, is not known',
+      key,
+    )
+  }
+
+  # A channel the server opens: a remote forward's connection, or the
+  # agent being asked for over a forwarded agent connection.
+  _incoming(type: string, channel, reader) {
+    if type == 'forwarded-tcpip' {
+      var address = reader.text()
+      var port = reader.uint32()
+      var key = '${address}:${port}'
+
+      if !self._forwards.contains(key) {
+        return { reason: 1, message: 'no forwarding was asked for on ${key}' }
+      }
+
+      channel.state.origin = { host: reader.text(), port: reader.uint32() }
+      channel.state.forward = self._forwards[key]
+
+      var accepted = self._forwards[key].accept
+      var handler = accepted
+
+      return handler(channel) != false
+    }
+
+    if type == 'auth-agent@openssh.com' and
+        self._settings.get('forward_agent', false) and
+        self._agent != nil {
+      channel.state.on_data = @(opened) => self._relay_agent(opened)
+
+      return true
+    }
+
+    return { reason: 1, message: '${type} channels are not accepted' }
+  }
+
+  # Answers each whole request on a forwarded agent channel as it
+  # arrives, through the local agent, so a server using the agent never
+  # holds up the other channels.
+  _relay_agent(channel) {
+    while channel.available() >= 4 {
+      var waiting = channel.peek(channel.available())
+      var length = Reader(waiting).uint32()
+
+      if waiting.length() < 4 + length {
+        return
+      }
+
+      var request = channel.read(4 + length)[4, 4 + length]
+      var reply = bytes([5])
+
+      catch {
+        reply = self._agent.relay(request)
+      } as error {
+        # The local agent has gone; the server is told it failed.
+      }
+
+      channel.write(Writer().string(reply).to_bytes())
+    }
+  }
+
+  /**
+   * Opens a session channel, for a command, a shell or a subsystem.
+   *
+   * @returns Channel
+   */
+  open_session() {
+    var channel = self.connection.open_channel('session', nil)
+
+    if self._settings.get('forward_agent', false) and self._agent != nil {
+      channel.request('auth-agent-req@openssh.com', nil, false)
+    }
+
+    return channel
+  }
+
+  _prepare(channel, options: dict) {
+    for name, value in options.get('env', {}) {
+      channel.request(
+        'env',
+        Writer().string(name).string('${value}').to_bytes(),
+        false,
+      )
+    }
+
+    var pty = options.get('pty', false)
+
+    if pty != false and pty != nil {
+      var settings = is_dict(pty) ? pty : {}
+
+      if !channel.request(
+        'pty-req',
+        Writer()
+            .string(settings.get('term', 'xterm-256color'))
+            .uint32(settings.get('cols', 80))
+            .uint32(settings.get('rows', 24))
+            .uint32(0)
+            .uint32(0)
+            .string(bytes([0]))
+            .to_bytes(),
+        true,
+      ) {
+        raise ChannelError('the server refused a terminal', nil)
+      }
+    }
+  }
+
+  /**
+   * Starts a command and returns its channel, for reading its output as
+   * it comes.
+   *
+   * @param string command
+   * @param ?dict options: `env`, variables to set, which the server may
+   *    refuse silently, and `pty`, `true` or `{ term, cols, rows }`.
+   * @returns Channel
+   * @throws ChannelError if the server refuses to run it.
+   */
+  open_exec(command: string, options: ?dict) {
+    var channel = self.open_session()
+
+    self._prepare(channel, options or {})
+
+    if !channel.request('exec', Writer().string(command).to_bytes(), true) {
+      channel.close()
+      raise ChannelError('the server refused to run ${command}', nil)
+    }
+
+    return channel
+  }
+
+  /**
+   * Runs a command and waits for it to finish.
+   *
+   * @param string command
+   * @param ?dict options: as `open_exec()`, with `input`, bytes or text
+   *    for the command's standard input, and `check`, which makes an
+   *    exit status other than 0 an error.
+   * @returns ExecResult
+   * @throws CommandFailed with `check: true`, if the command fails.
+   */
+  exec(command: string, options: ?dict) {
+    var given = options or {}
+    var channel = self.open_exec(command, given)
+
+    if given.contains('input') {
+      channel.write(given.input)
+    }
+
+    channel.send_eof()
+
+    var stdout = bytes(0)
+    var stderr = bytes(0)
+
+    while !channel.closed {
+      self.connection.pump()
+      stdout.extend(channel.take_available(false))
+      stderr.extend(channel.take_available(true))
+    }
+
+    stdout.extend(channel.take_available(false))
+    stderr.extend(channel.take_available(true))
+    channel.close()
+
+    var result = ExecResult(
+      stdout,
+      stderr,
+      channel.exit_status,
+      channel.exit_signal,
+    )
+
+    if given.get('check', false) and !result.succeeded() {
+      var ending = result.exit_signal != nil
+          ? 'was killed by SIG${result.exit_signal.signal}'
+          : 'exited with status ${result.exit_status}'
+
+      raise CommandFailed('${command} ${ending}', result)
+    }
+
+    return result
+  }
+
+  /**
+   * Starts an interactive shell on a terminal.
+   *
+   * @param ?dict options: `pty` as for `open_exec()`, `true` unless
+   *    given, and `env`.
+   * @returns Channel
+   */
+  shell(options: ?dict) {
+    var given = options == nil ? {} : options.clone()
+
+    if !given.contains('pty') {
+      given.pty = true
+    }
+
+    var channel = self.open_session()
+
+    self._prepare(channel, given)
+
+    if !channel.request('shell', nil, true) {
+      channel.close()
+      raise ChannelError('the server refused a shell', nil)
+    }
+
+    return channel
+  }
+
+  /**
+   * Starts a subsystem, such as `sftp`.
+   *
+   * @param string name
+   * @returns Channel
+   */
+  subsystem(name: string) {
+    var channel = self.open_session()
+
+    if !channel.request('subsystem', Writer().string(name).to_bytes(), true) {
+      channel.close()
+      raise ChannelError('the server has no ${name} subsystem', nil)
+    }
+
+    return channel
+  }
+
+  /**
+   * Opens a connection from the server to another host, as `ssh -L`
+   * does for each connection it forwards. The channel reads and writes
+   * like a socket.
+   *
+   * @param string host
+   * @param number port
+   * @param ?dict origin: `host` and `port` to report as where the
+   *    connection came from.
+   * @returns Channel
+   */
+  open_tunnel(host: string, port: number, origin: ?dict) {
+    var from = origin or { host: '127.0.0.1', port: 0 }
+
+    return self.connection.open_channel(
+      'direct-tcpip',
+      Writer()
+          .string(host)
+          .uint32(port)
+          .string(from.host)
+          .uint32(from.port)
+          .to_bytes(),
+    )
+  }
+
+  /**
+   * Opens a connection from the server to a Unix socket on it.
+   *
+   * @param string path
+   * @returns Channel
+   */
+  open_unix(path: string) {
+    return self.connection.open_channel(
+      'direct-streamlocal@openssh.com',
+      Writer().string(path).string('').uint32(0).to_bytes(),
+    )
+  }
+
+  /**
+   * Asks the server to listen on a port and pass each connection to it
+   * back over this connection, as `ssh -R` does.
+   *
+   * @param string address: where the server listens; `''` for every
+   *    address.
+   * @param number port: `0` lets the server choose.
+   * @param function(1) accept: called with the `Channel` of each
+   *    connection. Returning `false` refuses it.
+   * @returns number the port the server is listening on.
+   * @throws ChannelError if the server refuses.
+   */
+  forward_remote(address: string, port: number, accept) {
+    var reply = self.connection.global_request(
+      'tcpip-forward',
+      Writer().string(address).uint32(port).to_bytes(),
+      true,
+    )
+
+    if reply == false {
+      raise ChannelError(
+        'the server refused to listen on ${address}:${port}',
+        nil,
+      )
+    }
+
+    var bound = port == 0 and reply.length() >= 4
+        ? Reader(reply).uint32()
+        : port
+
+    self._forwards['${address}:${bound}'] = { address, port: bound, accept }
+
+    return bound
+  }
+
+  /**
+   * Stops a remote forward.
+   *
+   * @param string address
+   * @param number port
+   * @returns SshClient itself.
+   */
+  cancel_remote(address: string, port: number) {
+    self.connection.global_request(
+      'cancel-tcpip-forward',
+      Writer().string(address).uint32(port).to_bytes(),
+      true,
+    )
+    self._forwards.remove('${address}:${port}')
+
+    return self
+  }
+
+  /**
+   * Waits for and handles what the server sends, such as connections
+   * for a remote forward, until `stop` returns true or the connection
+   * ends.
+   *
+   * @param ?function(0) stop
+   * @returns SshClient itself.
+   */
+  run(stop) {
+    var done = stop
+
+    while !self.connection.is_closed() and (done == nil or !done()) {
+      self.connection.pump()
+    }
+
+    return self
+  }
+
+  /**
+   * Checks that the server is still there.
+   *
+   * @returns bool
+   */
+  keepalive() {
+    catch {
+      self.connection.global_request('keepalive@openssh.com', nil, true)
+
+      return true
+    } as error {
+      return false
+    }
+  }
+
+  /**
+   * The server's host key.
+   *
+   * @returns PublicKey
+   */
+  host_key() {
+    return self.transport.host_key
+  }
+
+  /**
+   * The version line the server sent.
+   *
+   * @returns string
+   */
+  server_version() {
+    return self.transport.remote_version
+  }
+
+  /**
+   * Ends the connection, and the jump host's if this one went through
+   * it.
+   *
+   * @returns SshClient itself.
+   */
+  close() {
+    self.transport.disconnect(11, 'closed by the client')
+
+    if self._jump != nil {
+      self._jump.close()
+    }
+
+    return self
+  }
+
+  to_string() {
+    return '<SshClient ${self.username}@${self.host}:${self.port}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

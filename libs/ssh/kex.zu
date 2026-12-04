@@ -1,0 +1,501 @@
+/**
+ * @module kex
+ *
+ * The key exchange methods: how the two sides of a connection agree on
+ * a secret nobody watching can learn, and how the server proves which
+ * host it is while they do.
+ *
+ * | Method | Built on |
+ * | - | - |
+ * | `mlkem768x25519-sha256` | ML-KEM-768 and X25519 together, so it holds if either does, against a quantum computer too |
+ * | `curve25519-sha256` | X25519 (RFC 8731) |
+ * | `ecdh-sha2-nistp256`, `-nistp384`, `-nistp521` | ECDH on the NIST curves (RFC 5656) |
+ * | `diffie-hellman-group-exchange-sha256` | A group the server chooses (RFC 4419) |
+ * | `diffie-hellman-group16-sha512`, `group18-sha512`, `group14-sha256` | The fixed groups of RFC 3526 (RFC 8268) |
+ *
+ * `diffie-hellman-group14-sha1` is there for old servers, and only used
+ * when a program asks for it.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import convert
+import crypto
+import hash
+
+import ._groups
+import .errors { KeyExchangeError, ProtocolError }
+import .wire { Reader, Writer }
+
+/**
+ * The methods offered by default, in order of preference.
+ *
+ * @type list
+ */
+var METHODS = [
+  'mlkem768x25519-sha256',
+  'curve25519-sha256',
+  'curve25519-sha256@libssh.org',
+  'ecdh-sha2-nistp256',
+  'ecdh-sha2-nistp384',
+  'ecdh-sha2-nistp521',
+  'diffie-hellman-group-exchange-sha256',
+  'diffie-hellman-group16-sha512',
+  'diffie-hellman-group18-sha512',
+  'diffie-hellman-group14-sha256',
+]
+
+/**
+ * Every method this module can run, the defaults and the ones only
+ * used on request.
+ *
+ * @type list
+ */
+var SUPPORTED = METHODS + ['diffie-hellman-group14-sha1']
+
+var _CURVES = { 'ecdh-sha2-nistp256': 'P-256', 'ecdh-sha2-nistp384': 'P-384', 'ecdh-sha2-nistp521': 'P-521' }
+
+var _FIXED = {
+  'diffie-hellman-group14-sha256': { group: 'GROUP14', hash: 'sha256' },
+  'diffie-hellman-group14-sha1': { group: 'GROUP14', hash: 'sha1' },
+  'diffie-hellman-group16-sha512': { group: 'GROUP16', hash: 'sha512' },
+  'diffie-hellman-group18-sha512': { group: 'GROUP18', hash: 'sha512' },
+}
+
+# The group exchange's bounds, as OpenSSH asks for them.
+var _GEX_MIN = 2048
+var _GEX_PREFERRED = 3072
+var _GEX_MAX = 8192
+
+var _primes = {}
+
+def _prime(name: string) {
+  if !_primes.contains(name) {
+    _primes[name] = {
+      GROUP14: _groups.GROUP14,
+      GROUP16: _groups.GROUP16,
+      GROUP18: _groups.GROUP18,
+    }[name].to_bigint(16)
+  }
+
+  return _primes[name]
+}
+
+def _to_bigint(value: bytes) {
+  return value.is_empty() ? 0n : convert.bytes_to_hex(value).to_bigint(16)
+}
+
+/**
+ * The digest a method hashes with.
+ *
+ * @param string method
+ * @returns string `sha256`, `sha384`, `sha512` or `sha1`.
+ */
+def hash_of(method: string) {
+  if method.ends_with('sha512') or method == 'ecdh-sha2-nistp521' {
+    return 'sha512'
+  }
+
+  if method == 'ecdh-sha2-nistp384' {
+    return 'sha384'
+  }
+
+  if method.ends_with('sha1') {
+    return 'sha1'
+  }
+
+  return 'sha256'
+}
+
+# A secret exponent for a group, of twice the bits the group's strength
+# needs and never smaller than 2.
+def _exponent(bits: number) {
+  var size = bits >= 8192 ? 64 : bits >= 4096 ? 48 : 32
+
+  while true {
+    var x = _to_bigint(crypto.random_bytes(size))
+
+    if x > 1n {
+      return x
+    }
+  }
+}
+
+def _check_public(value, p) {
+  if value <= 1n or value >= p - 1n {
+    raise KeyExchangeError('the other side sent a Diffie-Hellman value out of range', 3)
+  }
+}
+
+/**
+ * One run of a key exchange, from either side.
+ *
+ * The transport sends what `client_start()` returns, passes each reply
+ * to `client_next()`, and on the server passes each message to
+ * `server_next()`, until one of them returns a result with `secret`
+ * and `hash`.
+ *
+ * @printable
+ */
+class Exchange {
+
+  /**
+   * @param string method: one of `SUPPORTED`.
+   * @param dict context: what the exchange hash covers: `client_version`
+   *    and `server_version`, and `client_init` and `server_init`, the
+   *    two `KEXINIT` payloads.
+   */
+  @new(method: string, context: dict) {
+    if !SUPPORTED.contains(method) {
+      raise KeyExchangeError('${method} is not a key exchange this module runs', 3)
+    }
+
+    self.method = method
+    self.hash = hash_of(method)
+    self._context = context
+    self._state = {}
+  }
+
+  # The part of the exchange hash every method shares.
+  _prefix(host_key: bytes) {
+    return Writer()
+        .string(self._context.client_version)
+        .string(self._context.server_version)
+        .string(self._context.client_init)
+        .string(self._context.server_init)
+        .string(host_key)
+  }
+
+  _digest(data: bytes) {
+    return hash.hash(self.hash, data, true)
+  }
+
+  /**
+   * The client's first message.
+   *
+   * @returns bytes
+   */
+  client_start() {
+    if self.method == 'diffie-hellman-group-exchange-sha256' {
+      return Writer().byte(34).uint32(_GEX_MIN).uint32(_GEX_PREFERRED).uint32(_GEX_MAX).to_bytes()
+    }
+
+    if _FIXED.contains(self.method) {
+      var p = _prime(_FIXED[self.method].group)
+      var x = _exponent(p.bits())
+
+      self._state = { p, g: 2n, x, e: 2n.modpow(x, p) }
+
+      return Writer().byte(30).mpint(self._state.e).to_bytes()
+    }
+
+    return Writer().byte(30).string(self._ephemeral_client()).to_bytes()
+  }
+
+  _ephemeral_client() {
+    if self.method == 'mlkem768x25519-sha256' {
+      var kem = crypto.mlkem768.generate()
+      var ours = crypto.x25519.generate()
+
+      self._state = { kem, ours }
+
+      return kem.public_key + ours.public_key
+    }
+
+    if self.method.starts_with('curve25519') {
+      var ours = crypto.x25519.generate()
+
+      self._state = { ours }
+
+      return ours.public_key
+    }
+
+    var ours = crypto.ecdh.generate(_CURVES[self.method])
+
+    self._state = { ours }
+
+    return ours.public_key
+  }
+
+  /**
+   * Handles a message from the server.
+   *
+   * @param number type: the message number.
+   * @param Reader reader: the rest of the message.
+   * @returns dict either `send`, the next message, or the result:
+   *    `secret` (the shared secret, encoded as the method encodes it),
+   *    `hash` (the exchange hash), `host_key` and `signature`.
+   * @throws ProtocolError for a message the method does not expect.
+   */
+  client_next(type: number, reader) {
+    if self.method == 'diffie-hellman-group-exchange-sha256' and type == 31 {
+      var p = reader.bigint()
+      var g = reader.bigint()
+      var bits = p.bits()
+
+      if bits < _GEX_MIN or bits > _GEX_MAX {
+        raise KeyExchangeError('the server chose a ${bits}-bit group, outside what was asked', 3)
+      }
+
+      if g <= 1n or g >= p - 1n {
+        raise KeyExchangeError('the server chose an unusable generator', 3)
+      }
+
+      var x = _exponent(bits)
+
+      self._state = { p, g, x, e: g.modpow(x, p) }
+
+      return { send: Writer().byte(32).mpint(self._state.e).to_bytes() }
+    }
+
+    var expected = self.method == 'diffie-hellman-group-exchange-sha256' ? 33 : 31
+
+    if type != expected {
+      raise ProtocolError('message ${type} during the ${self.method} key exchange', 2)
+    }
+
+    var host_key = reader.string()
+
+    if self.method == 'diffie-hellman-group-exchange-sha256' or _FIXED.contains(self.method) {
+      var f = reader.bigint()
+      var signature = reader.string()
+      var state = self._state
+
+      _check_public(f, state.p)
+
+      var shared = f.modpow(state.x, state.p)
+      var secret = Writer().mpint(shared).to_bytes()
+      var hashed = self._prefix(host_key)
+
+      if self.method == 'diffie-hellman-group-exchange-sha256' {
+        hashed.uint32(_GEX_MIN).uint32(_GEX_PREFERRED).uint32(_GEX_MAX).mpint(state.p).mpint(state.g)
+      }
+
+      hashed.mpint(state.e).mpint(f).raw(secret)
+
+      return { secret, hash: self._digest(hashed.to_bytes()), host_key, signature }
+    }
+
+    var theirs = reader.string()
+    var signature = reader.string()
+    var mine = self._client_public()
+    var secret = self._client_secret(theirs)
+    var hashed = self._prefix(host_key).string(mine).string(theirs).raw(secret)
+
+    return { secret, hash: self._digest(hashed.to_bytes()), host_key, signature }
+  }
+
+  _client_public() {
+    if self.method == 'mlkem768x25519-sha256' {
+      return self._state.kem.public_key + self._state.ours.public_key
+    }
+
+    return self._state.ours.public_key
+  }
+
+  _client_secret(theirs: bytes) {
+    if self.method == 'mlkem768x25519-sha256' {
+      if theirs.length() != 1088 + 32 {
+        raise KeyExchangeError('the server\'s reply is the wrong size', 3)
+      }
+
+      var kem = crypto.mlkem768.decapsulate(self._state.kem.private_key, theirs[0, 1088])
+      var classical = crypto.x25519.exchange(self._state.ours.private_key, theirs[1088, 1120])
+
+      return Writer().string(hash.sha256(kem + classical, true)).to_bytes()
+    }
+
+    var shared = nil
+
+    catch {
+      shared = self.method.starts_with('curve25519')
+          ? crypto.x25519.exchange(self._state.ours.private_key, theirs)
+          : crypto.ecdh.exchange(self._state.ours.private_key, theirs)
+    } as error {
+      raise KeyExchangeError('the server\'s key share is not valid: ${error.message}', 3)
+    }
+
+    _reject_zero(shared)
+
+    return Writer().mpint(shared).to_bytes()
+  }
+
+  /**
+   * Handles a message from the client, on the server.
+   *
+   * @param number type
+   * @param Reader reader
+   * @param function(1) sign: signs the exchange hash with the host key.
+   * @param bytes host_key: the host key's blob.
+   * @returns dict `send`, the reply, and with the last one `secret` and
+   *    `hash` as well.
+   */
+  server_next(type: number, reader, sign, host_key: bytes) {
+    if self.method == 'diffie-hellman-group-exchange-sha256' and (type == 34 or type == 30) {
+      var low = type == 34 ? reader.uint32() : _GEX_MIN
+      var wanted = reader.uint32()
+      var high = type == 34 ? reader.uint32() : _GEX_MAX
+      # The smallest group with the bits the client wants, or failing
+      # that the largest it allows.
+      var chosen = nil
+      var largest = nil
+
+      for name in ['GROUP14', 'GROUP16', 'GROUP18'] {
+        var bits = _prime(name).bits()
+
+        if bits < low or bits > high {
+          continue
+        }
+
+        largest = name
+
+        if chosen == nil and bits >= wanted {
+          chosen = name
+        }
+      }
+
+      chosen = chosen or largest
+
+      if chosen == nil {
+        raise KeyExchangeError('no group between ${low} and ${high} bits', 3)
+      }
+
+      self._state = { low, wanted, high, p: _prime(chosen), g: 2n, old: type == 30 }
+
+      return { send: Writer().byte(31).mpint(self._state.p).mpint(2n).to_bytes() }
+    }
+
+    var expected = self.method == 'diffie-hellman-group-exchange-sha256' ? 32 : 30
+
+    if type != expected {
+      raise ProtocolError('message ${type} during the ${self.method} key exchange', 2)
+    }
+
+    var sign_with = sign
+
+    if self.method == 'diffie-hellman-group-exchange-sha256' or _FIXED.contains(self.method) {
+      var p = self.method == 'diffie-hellman-group-exchange-sha256' ? self._state.p : _prime(_FIXED[self.method].group)
+      var e = reader.bigint()
+
+      _check_public(e, p)
+
+      var y = _exponent(p.bits())
+      var f = 2n.modpow(y, p)
+      var secret = Writer().mpint(e.modpow(y, p)).to_bytes()
+      var hashed = self._prefix(host_key)
+
+      if self.method == 'diffie-hellman-group-exchange-sha256' {
+        if self._state.old {
+          hashed.uint32(self._state.wanted)
+        } else {
+          hashed.uint32(self._state.low).uint32(self._state.wanted).uint32(self._state.high)
+        }
+
+        hashed.mpint(p).mpint(2n)
+      }
+
+      hashed.mpint(e).mpint(f).raw(secret)
+
+      var digest = self._digest(hashed.to_bytes())
+      var reply = self.method == 'diffie-hellman-group-exchange-sha256' ? 33 : 31
+
+      return {
+        send: Writer().byte(reply).string(host_key).mpint(f).string(sign_with(digest)).to_bytes(),
+        secret,
+        hash: digest,
+      }
+    }
+
+    var theirs = reader.string()
+    var answer = self._server_share(theirs)
+    var hashed = self._prefix(host_key).string(theirs).string(answer.public).raw(answer.secret)
+    var digest = self._digest(hashed.to_bytes())
+
+    return {
+      send: Writer().byte(31).string(host_key).string(answer.public).string(sign_with(digest)).to_bytes(),
+      secret: answer.secret,
+      hash: digest,
+    }
+  }
+
+  _server_share(theirs: bytes) {
+    if self.method == 'mlkem768x25519-sha256' {
+      if theirs.length() != 1184 + 32 {
+        raise KeyExchangeError('the client\'s key share is the wrong size', 3)
+      }
+
+      var sealed = crypto.mlkem768.encapsulate(theirs[0, 1184])
+      var ours = crypto.x25519.generate()
+      var classical = crypto.x25519.exchange(ours.private_key, theirs[1184, 1216])
+
+      return {
+        public: sealed.ciphertext + ours.public_key,
+        secret: Writer().string(hash.sha256(sealed.shared_key + classical, true)).to_bytes(),
+      }
+    }
+
+    var ours = self.method.starts_with('curve25519') ? crypto.x25519.generate() : crypto.ecdh.generate(_CURVES[self.method])
+    var shared = nil
+
+    catch {
+      shared = self.method.starts_with('curve25519')
+          ? crypto.x25519.exchange(ours.private_key, theirs)
+          : crypto.ecdh.exchange(ours.private_key, theirs)
+    } as error {
+      raise KeyExchangeError('the client\'s key share is not valid: ${error.message}', 3)
+    }
+
+    _reject_zero(shared)
+
+    return { public: ours.public_key, secret: Writer().mpint(shared).to_bytes() }
+  }
+
+  to_string() {
+    return '<Exchange ${self.method}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# An all-zero X25519 result means the other side sent a point of small
+# order, which RFC 8731 says to refuse.
+def _reject_zero(shared: bytes) {
+  for byte in shared {
+    if byte != 0 {
+      return
+    }
+  }
+
+  raise KeyExchangeError('the shared secret came out as zero', 3)
+}
+
+/**
+ * Derives one of the six keys of RFC 4253 section 7.2: `A` and `B` are
+ * the IVs, `C` and `D` the encryption keys, and `E` and `F` the
+ * integrity keys, client to server first.
+ *
+ * @param string hash_name
+ * @param bytes secret: the shared secret, encoded as the method does.
+ * @param bytes exchange_hash
+ * @param string letter
+ * @param bytes session_id
+ * @param number size: the bytes wanted.
+ * @returns bytes
+ */
+def derive(hash_name: string, secret: bytes, exchange_hash: bytes, letter: string, session_id: bytes, size: number) {
+  if size == 0 {
+    return bytes(0)
+  }
+
+  var out = hash.hash(hash_name, secret + exchange_hash + letter.to_bytes() + session_id, true)
+
+  while out.length() < size {
+    out.extend(hash.hash(hash_name, secret + exchange_hash + out, true))
+  }
+
+  return out[0, size]
+}

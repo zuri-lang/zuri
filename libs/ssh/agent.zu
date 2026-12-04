@@ -1,0 +1,608 @@
+/**
+ * @module agent
+ *
+ * The SSH agent protocol: asking an agent such as `ssh-agent` to sign
+ * with keys it holds, and being one.
+ *
+ * An agent keeps private keys out of the programs that use them. A
+ * client asks it which keys it has and has it sign the authentication
+ * request, so the key itself never leaves the agent. With agent
+ * forwarding, a server the client is logged into can ask the same
+ * agent, through the connection, without the key going anywhere either.
+ *
+ * ```zuri,ignore
+ * import ssh.agent
+ *
+ * var keys = agent.AgentClient.connect(nil)
+ *
+ * for key in keys.identities() {
+ *   echo '${key.fingerprint()} ${key.comment}'
+ * }
+ * ```
+ *
+ * Agents are reached through the Unix socket named by `SSH_AUTH_SOCK`.
+ * On Windows, OpenSSH's agent listens on a named pipe instead, which
+ * this module does not open.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import net
+import os
+import struct
+
+import .errors { AgentError }
+import .keys { PrivateKey, from_blob }
+import .wire { Reader, Writer }
+
+var _FAILURE = 5
+var _SUCCESS = 6
+var _REQUEST_IDENTITIES = 11
+var _IDENTITIES_ANSWER = 12
+var _SIGN_REQUEST = 13
+var _SIGN_RESPONSE = 14
+var _ADD_IDENTITY = 17
+var _REMOVE_IDENTITY = 18
+var _REMOVE_ALL = 19
+var _LOCK = 22
+var _UNLOCK = 23
+var _ADD_ID_CONSTRAINED = 25
+var _EXTENSION = 27
+
+# The flags that ask an agent to sign with RSA and SHA-2.
+var _RSA_SHA256 = 2
+var _RSA_SHA512 = 4
+
+# The longest message either side accepts, as OpenSSH's agent does.
+var _MAX_MESSAGE = 262144
+
+def _read_message(stream) {
+  var header = _read_exact(stream, 4)
+
+  if header == nil {
+    return nil
+  }
+
+  var length = struct.unpack('N:v', header, 0).v
+
+  if length == 0 or length > _MAX_MESSAGE {
+    raise AgentError('an agent message of impossible length ${length}', nil)
+  }
+
+  return _read_exact(stream, length)
+}
+
+def _read_exact(stream, count: number) {
+  var out = bytes(0)
+
+  while out.length() < count {
+    var piece = stream.read(count - out.length())
+
+    if piece == nil or piece.is_empty() {
+      if out.is_empty() {
+        return nil
+      }
+
+      raise AgentError(
+        'the agent connection ended in the middle of a message',
+        nil,
+      )
+    }
+
+    out.extend(piece)
+  }
+
+  return out
+}
+
+def _write_message(stream, payload: bytes) {
+  stream.write_all(struct.pack('N', payload.length()) + payload)
+}
+
+/**
+ * A connection to an agent.
+ *
+ * @printable
+ */
+class AgentClient {
+
+  /**
+   * @param any stream: a connected socket, or a forwarded agent
+   *    channel.
+   */
+  @new(stream) {
+    self._stream = stream
+  }
+
+  /**
+   * Connects to the agent at `path`, or the one `SSH_AUTH_SOCK` names.
+   *
+   * @param ?string path
+   * @returns AgentClient
+   * @throws AgentError if no agent is running.
+   */
+  static connect(path: ?string) {
+    var socket_path = path or os.get_env('SSH_AUTH_SOCK', nil)
+
+    if socket_path == nil or socket_path == '' {
+      raise AgentError('no agent: SSH_AUTH_SOCK is not set', nil)
+    }
+
+    var socket = net.UnixStream()
+
+    catch {
+      socket.connect(socket_path)
+    } as error {
+      raise AgentError(
+        'cannot reach the agent at ${socket_path}: ${error.message}',
+        nil,
+      )
+    }
+
+    return AgentClient(socket)
+  }
+
+  _call(payload: bytes) {
+    _write_message(self._stream, payload)
+
+    var reply = _read_message(self._stream)
+
+    if reply == nil {
+      raise AgentError('the agent closed the connection', nil)
+    }
+
+    return reply
+  }
+
+  /**
+   * The public keys the agent holds.
+   *
+   * @returns list of `PublicKey`, each with its comment.
+   */
+  identities() {
+    var reply = self._call(bytes([_REQUEST_IDENTITIES]))
+
+    if reply[0] != _IDENTITIES_ANSWER {
+      raise AgentError('the agent did not list its keys', nil)
+    }
+
+    var reader = Reader(reply, 1)
+    var count = reader.uint32()
+    var found = []
+
+    iter var index = 0; index < count; index++ {
+      var blob = reader.string()
+      var comment = reader.text()
+
+      catch {
+        found.append(from_blob(blob, comment))
+      } as error {
+        # A key of a type this module does not read can't be used here.
+      }
+    }
+
+    return found
+  }
+
+  /**
+   * Has the agent sign `data` with the private half of `key`.
+   *
+   * @param PublicKey key
+   * @param bytes data
+   * @param ?string algorithm: for RSA, `rsa-sha2-512` or `rsa-sha2-256`.
+   * @returns bytes the signature as SSH sends it.
+   * @throws AgentError if the agent refuses.
+   */
+  sign(key, data: bytes, algorithm: ?string) {
+    var flags = 0
+
+    if algorithm != nil {
+      flags = algorithm.starts_with('rsa-sha2-512')
+          ? _RSA_SHA512
+          : algorithm.starts_with('rsa-sha2-256')
+          ? _RSA_SHA256
+          : 0
+    }
+
+    var reply = self._call(
+      Writer()
+          .byte(_SIGN_REQUEST)
+          .string(key.blob())
+          .string(data)
+          .uint32(flags)
+          .to_bytes(),
+    )
+
+    if reply[0] != _SIGN_RESPONSE {
+      raise AgentError(
+        'the agent refused to sign with ${key.fingerprint(nil)}',
+        nil,
+      )
+    }
+
+    return Reader(reply, 1).string()
+  }
+
+  /**
+   * Passes one request to the agent as it is, and returns its reply,
+   * for relaying a forwarded agent.
+   *
+   * @param bytes request: a message without its length.
+   * @returns bytes
+   */
+  relay(request: bytes) {
+    return self._call(request)
+  }
+
+  /**
+   * Gives the agent a private key to hold.
+   *
+   * @param PrivateKey key
+   * @param ?number lifetime: seconds until the agent forgets it.
+   * @returns AgentClient itself.
+   */
+  add(key, lifetime: ?number) {
+    var message = Writer()
+        .byte(lifetime == nil ? _ADD_IDENTITY : _ADD_ID_CONSTRAINED)
+        .raw(_private_fields(key))
+        .string(key.comment or '')
+
+    if lifetime != nil {
+      message.byte(1).uint32(lifetime)
+    }
+
+    if self._call(message.to_bytes())[0] != _SUCCESS {
+      raise AgentError('the agent did not take the key', nil)
+    }
+
+    return self
+  }
+
+  /**
+   * Has the agent forget one key, or all of them.
+   *
+   * @param ?PublicKey key: every key when not given.
+   * @returns AgentClient itself.
+   */
+  remove(key) {
+    var message = key == nil
+        ? bytes([_REMOVE_ALL])
+        : Writer().byte(_REMOVE_IDENTITY).string(key.blob()).to_bytes()
+
+    self._call(message)
+
+    return self
+  }
+
+  /**
+   * Closes the connection to the agent.
+   */
+  close() {
+    catch {
+      self._stream.close()
+    } as error {
+      # Closed already.
+    }
+  }
+
+  to_string() {
+    return '<AgentClient>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# A private key's fields, in the agent protocol's order, which is
+# OpenSSH's own private key format.
+def _private_fields(key) {
+  var out = Writer().string(key.type)
+
+  if key.type == 'ssh-ed25519' {
+    out
+        .string(key.parts.public_key)
+        .string(key.parts.private_key + key.parts.public_key)
+  } else if key.type == 'ssh-rsa' {
+    out
+        .mpint(key.parts.n)
+        .mpint(key.parts.e)
+        .mpint(key.parts.d)
+        .mpint(key.parts.iqmp)
+        .mpint(key.parts.p)
+        .mpint(key.parts.q)
+  } else {
+    out
+        .string(key.parts.curve)
+        .string(key.parts.public_key)
+        .mpint(key.parts.private_key)
+  }
+
+  return out.to_bytes()
+}
+
+def _read_private(reader) {
+  var type = reader.text()
+
+  if type == 'ssh-ed25519' {
+    var point = reader.string()
+    var both = reader.string()
+
+    return PrivateKey(type, {
+      public_key: point,
+      private_key: both[0, 32],
+    }, reader.text())
+  }
+
+  if type == 'ssh-rsa' {
+    var n = reader.mpint()
+    var e = reader.mpint()
+    var d = reader.mpint()
+    var iqmp = reader.mpint()
+    var p = reader.mpint()
+
+    return PrivateKey(type, {
+      n,
+      e,
+      d,
+      iqmp,
+      p,
+      q: reader.mpint(),
+    }, reader.text())
+  }
+
+  if type.starts_with('ecdsa-sha2-') {
+    var curve = reader.text()
+    var point = reader.string()
+
+    return PrivateKey(type, {
+      curve,
+      public_key: point,
+      private_key: reader.mpint(),
+    }, reader.text())
+  }
+
+  raise AgentError('${type} keys cannot be held here', nil)
+}
+
+/**
+ * An agent of this program's own, holding keys in memory.
+ *
+ * It answers the same requests `ssh-agent` does, on a Unix socket with
+ * `serve()` or on any stream with `handle()`, which is how a server
+ * built with this module can stand in for an agent in tests.
+ *
+ * @printable
+ */
+class KeyAgent {
+
+  @new() {
+    self._keys = []
+    self._locked = nil
+  }
+
+  /**
+   * Adds a key.
+   *
+   * @param PrivateKey key
+   * @returns KeyAgent itself.
+   */
+  add(key) {
+    self._keys.append({ key, expires: nil })
+
+    return self
+  }
+
+  /**
+   * The keys held, as public keys.
+   *
+   * @returns list
+   */
+  identities() {
+    self._expire()
+
+    return self._keys.map(@(held) => held.key.public())
+  }
+
+  _expire() {
+    var now = time()
+
+    self._keys = self._keys.filter(
+      @(held) => held.expires == nil or held.expires > now,
+    )
+  }
+
+  _find(blob: bytes) {
+    for held in self._keys {
+      if held.key.public().blob() == blob {
+        return held
+      }
+    }
+
+    return nil
+  }
+
+  /**
+   * Answers one request, as bytes, without the length in front.
+   *
+   * @param bytes request
+   * @returns bytes
+   */
+  answer(request: bytes) {
+    self._expire()
+
+    var type = request[0]
+    var reader = Reader(request, 1)
+
+    if self._locked != nil and type != _UNLOCK {
+      return type == _REQUEST_IDENTITIES
+          ? Writer().byte(_IDENTITIES_ANSWER).uint32(0).to_bytes()
+          : bytes([_FAILURE])
+    }
+
+    catch {
+      if type == _REQUEST_IDENTITIES {
+        var out = Writer().byte(_IDENTITIES_ANSWER).uint32(self._keys.length())
+
+        for held in self._keys {
+          out.string(held.key.public().blob()).string(held.key.comment or '')
+        }
+
+        return out.to_bytes()
+      }
+
+      if type == _SIGN_REQUEST {
+        var held = self._find(reader.string())
+        var data = reader.string()
+        var flags = reader.uint32()
+
+        if held == nil {
+          return bytes([_FAILURE])
+        }
+
+        var algorithm = flags & _RSA_SHA512 != 0
+            ? 'rsa-sha2-512'
+            : flags & _RSA_SHA256 != 0
+            ? 'rsa-sha2-256'
+            : 'ssh-rsa'
+
+        return Writer()
+            .byte(_SIGN_RESPONSE)
+            .string(held.key.sign(data, algorithm))
+            .to_bytes()
+      }
+
+      if type == _ADD_IDENTITY or type == _ADD_ID_CONSTRAINED {
+        var key = _read_private(reader)
+        var expires = nil
+
+        while !reader.is_done() {
+          var constraint = reader.byte()
+
+          if constraint == 1 {
+            expires = time() + reader.uint32()
+          } else {
+            return bytes([_FAILURE])
+          }
+        }
+
+        var existing = self._find(key.public().blob())
+
+        if existing != nil {
+          self._keys = self._keys.filter(@(held) => held != existing)
+        }
+
+        self._keys.append({ key, expires })
+
+        return bytes([_SUCCESS])
+      }
+
+      if type == _REMOVE_IDENTITY {
+        var held = self._find(reader.string())
+
+        if held == nil {
+          return bytes([_FAILURE])
+        }
+
+        self._keys = self._keys.filter(@(one) => one != held)
+
+        return bytes([_SUCCESS])
+      }
+
+      if type == _REMOVE_ALL {
+        self._keys = []
+
+        return bytes([_SUCCESS])
+      }
+
+      if type == _LOCK {
+        self._locked = reader.string()
+
+        return bytes([_SUCCESS])
+      }
+
+      if type == _UNLOCK {
+        if self._locked != nil and self._locked == reader.string() {
+          self._locked = nil
+
+          return bytes([_SUCCESS])
+        }
+
+        return bytes([_FAILURE])
+      }
+    } as error {
+      return bytes([_FAILURE])
+    }
+
+    return bytes([_FAILURE])
+  }
+
+  /**
+   * Answers requests on a stream until it closes.
+   *
+   * @param any stream
+   */
+  handle(stream) {
+    while true {
+      var request = nil
+
+      catch {
+        request = _read_message(stream)
+      } as error {
+        return
+      }
+
+      if request == nil {
+        return
+      }
+
+      _write_message(stream, self.answer(request))
+    }
+  }
+
+  /**
+   * Listens on a Unix socket and answers each connection in turn, until
+   * the socket is closed.
+   *
+   * @param string path
+   */
+  serve(path: string) {
+    var listener = net.UnixStream()
+
+    listener.bind(path)
+
+    if os.platform != 'windows' {
+      os.chmod(path, 0c600)
+    }
+
+    while true {
+      var client = nil
+
+      catch {
+        client = listener.accept()
+      } as error {
+        return
+      }
+
+      if client != nil {
+        self.handle(client)
+
+        catch {
+          client.close()
+        } as error {
+          # Gone already.
+        }
+      }
+    }
+  }
+
+  to_string() {
+    return '<KeyAgent ${self._keys.length()} keys>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

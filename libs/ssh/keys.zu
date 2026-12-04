@@ -1,0 +1,1268 @@
+/**
+ * @module keys
+ *
+ * SSH keys: reading and writing them, signing and verifying with them,
+ * and the certificates OpenSSH builds on them.
+ *
+ * `load_private()` reads every private key format in common use: the
+ * OpenSSH format `ssh-keygen` writes today, with or without a
+ * passphrase, the PEM formats it wrote before, and PuTTY's `.ppk`
+ * files. `parse_public()` reads a public key as it appears in
+ * `authorized_keys` and `known_hosts`, and in the RFC 4716 format some
+ * commercial servers use.
+ *
+ * ```zuri,ignore
+ * import ssh.keys
+ *
+ * var key = keys.load_private(file('/home/ada/.ssh/id_ed25519').read(), passphrase)
+ *
+ * echo key.public().fingerprint()
+ * echo key.public().to_openssh()
+ * ```
+ *
+ * Key types: `ssh-ed25519`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`,
+ * `ecdsa-sha2-nistp521` and `ssh-rsa`, which signs with SHA-256 or
+ * SHA-512 (`rsa-sha2-256`, `rsa-sha2-512`) and, only where a peer still
+ * insists, SHA-1. Security keys (`sk-ssh-ed25519@openssh.com` and
+ * `sk-ecdsa-sha2-nistp256@openssh.com`) can be verified, and a client
+ * signs with one through an agent, since signing needs the device.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import base64
+import convert
+import crypto
+import hash
+
+import .errors { KeyFormatError, KeyLoadError, PassphraseError, ProtocolError }
+import .wire { Reader, Writer, encode_mpint }
+
+var _CURVES = {
+  nistp256: { name: 'P-256', width: 32, hash: 'sha256' },
+  nistp384: { name: 'P-384', width: 48, hash: 'sha384' },
+  nistp521: { name: 'P-521', width: 66, hash: 'sha512' },
+}
+
+var _CURVE_IDS = {
+  'P-256': 'nistp256',
+  'P-384': 'nistp384',
+  'P-521': 'nistp521',
+}
+
+# The signature algorithms an RSA key signs with, and their digests.
+var _RSA_HASHES = {
+  'rsa-sha2-256': 'sha256',
+  'rsa-sha2-512': 'sha512',
+  'ssh-rsa': 'sha1',
+}
+
+var _CERT_SUFFIX = '-cert-v01@openssh.com'
+
+/**
+ * The key types this module reads, in the order a client offers them.
+ *
+ * @type list
+ */
+var KEY_TYPES = [
+  'ssh-ed25519',
+  'ecdsa-sha2-nistp256',
+  'ecdsa-sha2-nistp384',
+  'ecdsa-sha2-nistp521',
+  'sk-ssh-ed25519@openssh.com',
+  'sk-ecdsa-sha2-nistp256@openssh.com',
+  'ssh-rsa',
+]
+
+/**
+ * The signature algorithms, strongest first. `ssh-rsa` means RSA with
+ * SHA-1, which OpenSSH stopped accepting by default in 8.8.
+ *
+ * @type list
+ */
+var SIGNATURE_ALGORITHMS = [
+  'ssh-ed25519',
+  'ecdsa-sha2-nistp256',
+  'ecdsa-sha2-nistp384',
+  'ecdsa-sha2-nistp521',
+  'sk-ssh-ed25519@openssh.com',
+  'sk-ecdsa-sha2-nistp256@openssh.com',
+  'rsa-sha2-512',
+  'rsa-sha2-256',
+]
+
+def _unsigned(value: bytes) {
+  var at = 0
+
+  while at < value.length() - 1 and value[at] == 0 {
+    at++
+  }
+
+  return at == 0 ? value : value[at, value.length()]
+}
+
+def _left_pad(value: bytes, width: number) {
+  if value.length() >= width {
+    return _unsigned(value).length() <= width
+        ? value[value.length() - width, value.length()]
+        : value
+  }
+
+  var out = bytes(width - value.length())
+
+  out.extend(value)
+
+  return out
+}
+
+def _base64_bare(data: bytes) {
+  return base64.encode(data).replace('=', '')
+}
+
+/**
+ * A public key, or the public half of a certificate.
+ *
+ * @printable
+ */
+class PublicKey {
+
+  /**
+   * Builds a key from its parts. `parse()` and `load_private()` are the
+   * usual ways to get one.
+   *
+   * @param string type: `ssh-ed25519`, `ecdsa-sha2-nistp256` and so on.
+   * @param dict parts: the key's numbers, as raw bytes: `public_key`
+   *    for Ed25519 and ECDSA, with `curve` for ECDSA; `n` and `e` for
+   *    RSA; and `application` for a security key.
+   * @param ?string comment
+   */
+  @new(type: string, parts: dict, comment: ?string) {
+    self.type = type
+    self.parts = parts
+    self.comment = comment
+    self.certificate = nil
+    self._pem = nil
+  }
+
+  /**
+   * The key as SSH sends it: its type, then its numbers.
+   *
+   * @returns bytes
+   */
+  blob() {
+    if self.certificate != nil {
+      return self.certificate.blob
+    }
+
+    var out = Writer().string(self.type)
+
+    if self.type == 'ssh-ed25519' {
+      out.string(self.parts.public_key)
+    } else if self.type == 'ssh-rsa' {
+      out.mpint(self.parts.e).mpint(self.parts.n)
+    } else if self.type.starts_with('ecdsa-sha2-') {
+      out.string(self.parts.curve).string(self.parts.public_key)
+    } else if self.type == 'sk-ssh-ed25519@openssh.com' {
+      out.string(self.parts.public_key).string(self.parts.application)
+    } else if self.type == 'sk-ecdsa-sha2-nistp256@openssh.com' {
+      out
+          .string('nistp256')
+          .string(self.parts.public_key)
+          .string(self.parts.application)
+    }
+
+    return out.to_bytes()
+  }
+
+  /**
+   * The type of the key underneath, which for a certificate is the type
+   * of the key it certifies.
+   *
+   * @returns string
+   */
+  base_type() {
+    return self.type.replace(_CERT_SUFFIX, '', false)
+  }
+
+  /**
+   * The key's size in bits.
+   *
+   * @returns number
+   */
+  bits() {
+    var type = self.base_type()
+
+    if type == 'ssh-rsa' {
+      return _unsigned(self.parts.n).length() * 8
+    }
+
+    if type.contains('nistp384') {
+      return 384
+    }
+
+    if type.contains('nistp521') {
+      return 521
+    }
+
+    return 256
+  }
+
+  /**
+   * The fingerprint `ssh-keygen -l` shows: `SHA256:` and the base64 of
+   * the digest of the key, or the colon-separated hex of an MD5 digest
+   * with `md5`.
+   *
+   * @param ?string algorithm: `sha256`, the default, or `md5`.
+   * @returns string
+   */
+  fingerprint(algorithm: ?string) {
+    var blob = self.certificate != nil
+        ? self.certificate.key.blob()
+        : self.blob()
+
+    if algorithm == 'md5' {
+      var hex = hash.md5(blob)
+      var pairs = []
+
+      iter var at = 0; at < hex.length(); at += 2 {
+        pairs.append(hex[at, at + 2])
+      }
+
+      return 'MD5:' + ':'.join(pairs)
+    }
+
+    return 'SHA256:' + _base64_bare(hash.sha256(blob, true))
+  }
+
+  /**
+   * The key on one line, as `authorized_keys` and `.pub` files hold it.
+   *
+   * @returns string
+   */
+  to_openssh() {
+    var line = '${self.type} ${base64.encode(self.blob())}'
+
+    return self.comment ? '${line} ${self.comment}' : line
+  }
+
+  /**
+   * The key as PEM, for code that works with `crypto`.
+   *
+   * @returns string
+   */
+  to_pem() {
+    if self._pem == nil {
+      self._pem = crypto.pem.write(self._crypto_parts(), false, nil)
+    }
+
+    return self._pem
+  }
+
+  _crypto_parts() {
+    var type = self.base_type()
+
+    if type == 'ssh-ed25519' {
+      return {
+        type: 'ed25519',
+        public_key: self.parts.public_key,
+        private: false,
+      }
+    }
+
+    if type == 'ssh-rsa' {
+      return {
+        type: 'rsa',
+        n: _unsigned(self.parts.n),
+        e: _unsigned(self.parts.e),
+        private: false,
+      }
+    }
+
+    if type.starts_with('ecdsa-sha2-') {
+      return {
+        type: 'ecdsa',
+        curve: _CURVES[self.parts.curve].name,
+        public_key: self.parts.public_key,
+        private: false,
+      }
+    }
+
+    raise KeyFormatError('${self.type} keys have no PEM form here')
+  }
+
+  /**
+   * The signature algorithms this key can be used with.
+   *
+   * @returns list
+   */
+  algorithms() {
+    var type = self.base_type()
+    var names = type == 'ssh-rsa'
+        ? ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa']
+        : [type]
+
+    if self.certificate != nil {
+      return names.map(@(name) => name + _CERT_SUFFIX)
+    }
+
+    return names
+  }
+
+  /**
+   * Checks a signature over `data`.
+   *
+   * @param bytes data
+   * @param bytes signature: the signature as SSH sends it, with its
+   *    algorithm's name in front.
+   * @param ?list allowed: signature algorithms to accept. Everything in
+   *    `SIGNATURE_ALGORITHMS` when not given.
+   * @returns bool
+   */
+  verify(data: bytes, signature: bytes, allowed: ?list) {
+    var reader = Reader(signature)
+    var algorithm = nil
+    var body = nil
+
+    catch {
+      algorithm = reader.text()
+      body = reader.string()
+    } as error {
+      return false
+    }
+
+    var bare = algorithm.replace(_CERT_SUFFIX, '', false)
+
+    if !(allowed or SIGNATURE_ALGORITHMS).contains(bare) {
+      return false
+    }
+
+    var type = self.base_type()
+
+    catch {
+      if type == 'ssh-ed25519' {
+        return bare == 'ssh-ed25519' and
+            crypto.ed25519.verify(self.parts.public_key, data, body)
+      }
+
+      if type == 'ssh-rsa' {
+        if !_RSA_HASHES.contains(bare) {
+          return false
+        }
+
+        return crypto.rsa.verify(
+          self.to_pem(),
+          data,
+          body,
+          _RSA_HASHES[bare],
+          'pkcs1',
+        )
+      }
+
+      if type.starts_with('ecdsa-sha2-') {
+        if bare != type {
+          return false
+        }
+
+        var numbers = Reader(body)
+        var width = _CURVES[self.parts.curve].width
+        var raw = _left_pad(numbers.mpint(), width) +
+            _left_pad(numbers.mpint(), width)
+
+        return crypto.ecdsa.verify(self.parts.public_key, data, raw, 'raw')
+      }
+
+      if type.starts_with('sk-') {
+        return bare == type and self._verify_security_key(data, body, reader)
+      }
+    } as error {
+      return false
+    }
+
+    return false
+  }
+
+  # A security key signs a digest of the application and the data, with
+  # the flags and counter the device adds; see OpenSSH's PROTOCOL.u2f.
+  _verify_security_key(data: bytes, body: bytes, reader) {
+    var flags = reader.byte()
+    var counter = reader.uint32()
+    var signed = hash.sha256(self.parts.application, true)
+
+    signed.append(flags)
+    signed.extend(Writer().uint32(counter).to_bytes())
+    signed.extend(hash.sha256(data, true))
+
+    # Without user presence the device did not ask anyone.
+    if flags & 1 == 0 {
+      return false
+    }
+
+    if self.type.starts_with('sk-ssh-ed25519') {
+      return crypto.ed25519.verify(self.parts.public_key, signed, body)
+    }
+
+    var numbers = Reader(body)
+    var raw = _left_pad(numbers.mpint(), 32) + _left_pad(numbers.mpint(), 32)
+
+    return crypto.ecdsa.verify(self.parts.public_key, signed, raw, 'raw')
+  }
+
+  /**
+   * Whether two keys are the same key. A certificate equals the key it
+   * certifies only when `strict` is false.
+   *
+   * @param PublicKey other
+   * @param ?bool strict
+   * @returns bool
+   */
+  equals(other, strict: ?bool) {
+    if other == nil {
+      return false
+    }
+
+    if strict != false {
+      return self.blob() == other.blob()
+    }
+
+    var mine = self.certificate != nil ? self.certificate.key : self
+    var theirs = other.certificate != nil ? other.certificate.key : other
+
+    return mine.blob() == theirs.blob()
+  }
+
+  to_string() {
+    return '<PublicKey ${self.type} ${self.fingerprint(nil)}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * A private key, and the public key that goes with it.
+ *
+ * @printable
+ */
+class PrivateKey {
+
+  /**
+   * @param string type
+   * @param dict parts: the public parts, as `PublicKey` takes them,
+   *    and the private ones: `private_key` for Ed25519 (the 32-byte
+   *    seed) and ECDSA (the scalar), and `d`, `p`, `q` and `iqmp` for
+   *    RSA.
+   * @param ?string comment
+   */
+  @new(type: string, parts: dict, comment: ?string) {
+    self.type = type
+    self.parts = parts
+    self.comment = comment
+    self._public = nil
+    self._pem = nil
+  }
+
+  /**
+   * The public key.
+   *
+   * @returns PublicKey
+   */
+  public() {
+    if self._public == nil {
+      var shown = {}
+
+      for name in ['public_key', 'curve', 'n', 'e', 'application'] {
+        if self.parts.contains(name) {
+          shown[name] = self.parts[name]
+        }
+      }
+
+      self._public = PublicKey(self.type, shown, self.comment)
+    }
+
+    return self._public
+  }
+
+  _crypto_parts() {
+    if self.type == 'ssh-ed25519' {
+      return {
+        type: 'ed25519',
+        public_key: self.parts.public_key,
+        private_key: self.parts.private_key,
+        private: true,
+      }
+    }
+
+    if self.type == 'ssh-rsa' {
+      return {
+        type: 'rsa',
+        n: _unsigned(self.parts.n),
+        e: _unsigned(self.parts.e),
+        d: _unsigned(self.parts.d),
+        p: _unsigned(self.parts.p),
+        q: _unsigned(self.parts.q),
+        iqmp: _unsigned(self.parts.iqmp),
+        private: true,
+      }
+    }
+
+    return {
+      type: 'ecdsa',
+      curve: _CURVES[self.parts.curve].name,
+      public_key: self.parts.public_key,
+      private_key: _left_pad(
+        self.parts.private_key,
+        _CURVES[self.parts.curve].width,
+      ),
+      private: true,
+    }
+  }
+
+  /**
+   * The key as PKCS#8 PEM, for code that works with `crypto`.
+   *
+   * @param ?string passphrase
+   * @returns string
+   */
+  to_pem(passphrase: ?string) {
+    return crypto.pem.write(self._crypto_parts(), true, passphrase)
+  }
+
+  _signing_pem() {
+    if self._pem == nil {
+      self._pem = self.to_pem(nil)
+    }
+
+    return self._pem
+  }
+
+  /**
+   * Signs `data`, returning the signature as SSH sends it.
+   *
+   * @param bytes data
+   * @param ?string algorithm: for an RSA key, `rsa-sha2-512` (the
+   *    default), `rsa-sha2-256` or `ssh-rsa`.
+   * @returns bytes
+   * @throws KeyLoadError for a security key, which only its device can
+   *    sign with.
+   */
+  sign(data: bytes, algorithm: ?string) {
+    if self.type == 'ssh-ed25519' {
+      return Writer()
+          .string('ssh-ed25519')
+          .string(crypto.ed25519.sign(self.parts.private_key, data))
+          .to_bytes()
+    }
+
+    if self.type == 'ssh-rsa' {
+      var name = (algorithm or 'rsa-sha2-512').replace(_CERT_SUFFIX, '', false)
+
+      if !_RSA_HASHES.contains(name) {
+        raise KeyFormatError('an RSA key cannot sign with ${name}')
+      }
+
+      var signature = crypto.rsa.sign(
+        self._signing_pem(),
+        data,
+        _RSA_HASHES[name],
+        'pkcs1',
+      )
+
+      return Writer().string(name).string(signature).to_bytes()
+    }
+
+    if self.type.starts_with('ecdsa-sha2-') {
+      var curve = _CURVES[self.parts.curve]
+      var raw = crypto.ecdsa.sign(self._signing_pem(), data, 'raw')
+      var numbers = Writer()
+          .mpint(raw[0, curve.width])
+          .mpint(raw[curve.width, raw.length()])
+          .to_bytes()
+
+      return Writer().string(self.type).string(numbers).to_bytes()
+    }
+
+    raise KeyLoadError(
+      '${self.type} keys can only sign through the device that holds them',
+    )
+  }
+
+  /**
+   * Writes the key in the format `ssh-keygen` uses, encrypted when a
+   * passphrase is given, with AES-256 in counter mode and a key derived
+   * by bcrypt, as OpenSSH does.
+   *
+   * @param ?string passphrase
+   * @param ?number rounds: bcrypt rounds, 16 by default.
+   * @returns string
+   */
+  to_openssh(passphrase: ?string, rounds: ?number) {
+    var encrypted = passphrase != nil and passphrase != ''
+    var salt = encrypted ? crypto.random_bytes(16) : bytes(0)
+    var cost = rounds or 16
+    var check = crypto.random_bytes(4)
+    var secret = Writer().raw(check).raw(check).string(self.type)
+
+    if self.type == 'ssh-ed25519' {
+      secret
+          .string(self.parts.public_key)
+          .string(self.parts.private_key + self.parts.public_key)
+    } else if self.type == 'ssh-rsa' {
+      secret
+          .mpint(self.parts.n)
+          .mpint(self.parts.e)
+          .mpint(self.parts.d)
+          .mpint(self.parts.iqmp)
+          .mpint(self.parts.p)
+          .mpint(self.parts.q)
+    } else {
+      secret
+          .string(self.parts.curve)
+          .string(self.parts.public_key)
+          .mpint(self.parts.private_key)
+    }
+
+    secret.string(self.comment or '')
+
+    var block = encrypted ? 16 : 8
+    var pad = 1
+
+    while secret.length() % block != 0 {
+      secret.byte(pad)
+      pad++
+    }
+
+    var body = secret.to_bytes()
+
+    if encrypted {
+      var derived = crypto.bcrypt_pbkdf(passphrase, salt, cost, 48)
+
+      body = crypto.aes_ctr.cipher(derived[0, 32], derived[32, 48]).apply(body)
+    }
+
+    var file = Writer()
+        .raw('openssh-key-v1'.to_bytes())
+        .byte(0)
+        .string(encrypted ? 'aes256-ctr' : 'none')
+        .string(encrypted ? 'bcrypt' : 'none')
+        .string(
+          encrypted ? Writer().string(salt).uint32(cost).to_bytes() : bytes(0),
+        )
+        .uint32(1)
+        .string(self.public().blob())
+        .string(body)
+        .to_bytes()
+
+    var text = base64.encode(file)
+    var lines = ['-----BEGIN OPENSSH PRIVATE KEY-----']
+
+    iter var at = 0; at < text.length(); at += 70 {
+      lines.append(text[at, at + 70 > text.length() ? text.length() : at + 70])
+    }
+
+    lines.append('-----END OPENSSH PRIVATE KEY-----')
+
+    return '\n'.join(lines) + '\n'
+  }
+
+  to_string() {
+    return '<PrivateKey ${self.type} ${self.public().fingerprint(nil)}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * An OpenSSH certificate: a key, and what a certificate authority says
+ * it may be used for.
+ *
+ * @printable
+ */
+class Certificate {
+
+  @new() {
+    self.blob = nil
+    self.nonce = nil
+    self.key = nil
+    self.serial = 0
+    self.kind = 'user'
+    self.key_id = ''
+    self.principals = []
+    self.valid_after = 0
+    self.valid_before = 0
+    self.critical_options = {}
+    self.extensions = {}
+    self.signature_key = nil
+    self.signature = nil
+    self.signed_data = nil
+  }
+
+  /**
+   * Whether the certificate is valid now, or at `moment`.
+   *
+   * @param ?number moment: seconds since the Unix epoch.
+   * @returns bool
+   */
+  is_current(moment: ?number) {
+    var now = moment or time()
+
+    return now >= self.valid_after and now < self.valid_before
+  }
+
+  /**
+   * Whether the certificate authority's signature over the certificate
+   * is good.
+   *
+   * @returns bool
+   */
+  is_signed() {
+    return self.signature_key.verify(self.signed_data, self.signature, nil)
+  }
+
+  /**
+   * Whether the certificate names `principal`. A certificate that names
+   * none is valid for anyone, which OpenSSH only allows for user
+   * certificates when the authority's own line says so.
+   *
+   * @param string principal
+   * @returns bool
+   */
+  names(principal: string) {
+    return self.principals.is_empty() or self.principals.contains(principal)
+  }
+
+  to_string() {
+    return '<Certificate ${self.kind} ${self.key_id}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# A certificate's time as a number. OpenSSH writes 2^64 - 1 for "no
+# end", which is read as a bigint and becomes a number later than any
+# real time.
+def _seconds(value) {
+  return typeof(value) == 'bigint' ? value.to_number() : value
+}
+
+def _options(data: bytes) {
+  var reader = Reader(data)
+  var found = {}
+
+  while !reader.is_done() {
+    var name = reader.text()
+    var value = reader.string()
+
+    found[name] = value.is_empty() ? '' : Reader(value).text()
+  }
+
+  return found
+}
+
+def _read_key_fields(type: string, reader) {
+  var bare = type.replace(_CERT_SUFFIX, '', false)
+
+  if bare == 'ssh-ed25519' {
+    return { public_key: reader.string() }
+  }
+
+  if bare == 'ssh-rsa' {
+    var e = reader.mpint()
+
+    return { e, n: reader.mpint() }
+  }
+
+  if bare.starts_with('ecdsa-sha2-') {
+    var curve = reader.text()
+
+    if !_CURVES.contains(curve) or 'ecdsa-sha2-${curve}' != bare {
+      raise KeyFormatError('${type} with the curve ${curve}')
+    }
+
+    return { curve, public_key: reader.string() }
+  }
+
+  if bare == 'sk-ssh-ed25519@openssh.com' {
+    var point = reader.string()
+
+    return { public_key: point, application: reader.string() }
+  }
+
+  if bare == 'sk-ecdsa-sha2-nistp256@openssh.com' {
+    reader.text()
+
+    var point = reader.string()
+
+    return {
+      curve: 'nistp256',
+      public_key: point,
+      application: reader.string(),
+    }
+  }
+
+  raise KeyFormatError('${type} keys are not supported')
+}
+
+/**
+ * Reads a public key, or a certificate, from the bytes SSH sends.
+ *
+ * @param bytes blob
+ * @param ?string comment
+ * @returns PublicKey
+ * @throws KeyLoadError if the key type is unknown or the blob is
+ *    malformed.
+ */
+def from_blob(blob: bytes, comment: ?string) {
+  var reader = Reader(blob)
+  var type = nil
+
+  catch {
+    type = reader.text()
+
+    if !type.ends_with(_CERT_SUFFIX) {
+      var key = PublicKey(type, _read_key_fields(type, reader), comment)
+
+      if !reader.is_done() {
+        raise KeyFormatError('${type} key with bytes left over')
+      }
+
+      return key
+    }
+
+    var certificate = Certificate()
+
+    certificate.blob = blob
+    certificate.nonce = reader.string()
+
+    var bare = type.replace(_CERT_SUFFIX, '', false)
+
+    certificate.key = PublicKey(bare, _read_key_fields(type, reader), comment)
+    certificate.serial = reader.uint64()
+    certificate.kind = reader.uint32() == 2 ? 'host' : 'user'
+    certificate.key_id = reader.text()
+
+    var principals = Reader(reader.string())
+
+    while !principals.is_done() {
+      certificate.principals.append(principals.text())
+    }
+
+    certificate.valid_after = _seconds(reader.uint64())
+    certificate.valid_before = _seconds(reader.uint64())
+    certificate.critical_options = _options(reader.string())
+    certificate.extensions = _options(reader.string())
+    reader.string()
+    certificate.signature_key = from_blob(reader.string(), nil)
+    certificate.signed_data = blob[0, reader.position()]
+    certificate.signature = reader.string()
+
+    var key = PublicKey(type, certificate.key.parts, comment)
+
+    key.certificate = certificate
+
+    return key
+  } as error {
+    if instance_of(error, KeyLoadError) {
+      raise error
+    }
+
+    raise KeyFormatError('a malformed ${type or 'key'}: ${error.message}')
+  }
+}
+
+/**
+ * Reads a public key in the forms people keep them in: one line as in
+ * `authorized_keys`, a `.pub` file, or the RFC 4716 format.
+ *
+ * ```zuri
+ * import ssh.keys
+ *
+ * var key = keys.parse_public('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ada@laptop')
+ *
+ * echo key.type
+ * echo key.comment
+ * echo key.fingerprint()
+ * ```
+ *
+ * ```console
+ * ssh-ed25519
+ * ada@laptop
+ * SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+ * ```
+ *
+ * @param string text
+ * @returns PublicKey
+ * @throws KeyLoadError if the text holds no key this module reads.
+ */
+def parse_public(text: string) {
+  var trimmed = text.trim()
+
+  if trimmed.starts_with('---- BEGIN SSH2 PUBLIC KEY ----') {
+    return _parse_rfc4716(trimmed)
+  }
+
+  var fields = trimmed.split(' ').filter(@(field) => field != '')
+
+  if fields.length() < 2 {
+    raise KeyFormatError('not a public key')
+  }
+
+  var blob = nil
+
+  catch {
+    blob = base64.decode(fields[1])
+  } as error {
+    raise KeyFormatError('the key is not valid base64')
+  }
+
+  var key = from_blob(
+    blob,
+    fields.length() > 2 ? ' '.join(fields[2, fields.length()]) : nil,
+  )
+
+  if key.type != fields[0] {
+    raise KeyFormatError(
+      'the line says ${fields[0]} but holds a ${key.type} key',
+    )
+  }
+
+  return key
+}
+
+def _parse_rfc4716(text: string) {
+  var body = []
+  var comment = nil
+  var lines = text.replace('\r', '').split('\n')
+  var at = 1
+
+  while at < lines.length() and !lines[at].starts_with('---- END') {
+    var line = lines[at]
+
+    if line.contains(':') and body.is_empty() {
+      var header = line
+
+      while header.ends_with('\\') and at + 1 < lines.length() {
+        at++
+        header = header[0, header.length() - 1] + lines[at]
+      }
+
+      var colon = header.index_of(':')
+
+      if header[0, colon].lower() == 'comment' {
+        comment = header[colon + 1, header.length()].trim()
+
+        if comment.starts_with('"') and comment.ends_with('"') {
+          comment = comment[1, comment.length() - 1]
+        }
+      }
+    } else {
+      body.append(line.trim())
+    }
+
+    at++
+  }
+
+  return from_blob(base64.decode(''.join(body)), comment)
+}
+
+def _private_from_crypto(parts: dict, comment: ?string) {
+  if parts.type == 'ed25519' {
+    return PrivateKey('ssh-ed25519', {
+      public_key: parts.public_key,
+      private_key: parts.private_key,
+    }, comment)
+  }
+
+  if parts.type == 'rsa' {
+    return PrivateKey('ssh-rsa', {
+      n: parts.n,
+      e: parts.e,
+      d: parts.d,
+      p: parts.p,
+      q: parts.q,
+      iqmp: parts.iqmp,
+    }, comment)
+  }
+
+  if parts.type == 'ecdsa' {
+    var curve = _CURVE_IDS[parts.curve]
+
+    return PrivateKey('ecdsa-sha2-${curve}', {
+      curve,
+      public_key: parts.public_key,
+      private_key: parts.private_key,
+    }, comment)
+  }
+
+  raise KeyFormatError('${parts.type} keys are not used by SSH')
+}
+
+/**
+ * Reads a private key from the text of a key file.
+ *
+ * It reads the OpenSSH format, PEM (PKCS#1, SEC1 and PKCS#8, including
+ * the old OpenSSL encryption `ssh-keygen -m PEM` used), and PuTTY's
+ * `.ppk` in versions 2 and 3.
+ *
+ * @param string text
+ * @param ?string passphrase
+ * @returns PrivateKey
+ * @throws KeyLoadError if the key can't be read, is encrypted and no
+ *    passphrase was given, or the passphrase is wrong.
+ */
+def load_private(text: string, passphrase: ?string) {
+  var trimmed = text.trim()
+
+  if trimmed.starts_with('-----BEGIN OPENSSH PRIVATE KEY-----') {
+    return _load_openssh(trimmed, passphrase)
+  }
+
+  if trimmed.starts_with('PuTTY-User-Key-File-') {
+    import .ppk
+
+    return ppk.load(trimmed, passphrase)
+  }
+
+  if trimmed.starts_with('-----BEGIN ') {
+    if trimmed.contains('Proc-Type: 4,ENCRYPTED') {
+      import .ppk
+
+      trimmed = ppk.decrypt_legacy_pem(trimmed, passphrase)
+    }
+
+    var parts = nil
+
+    catch {
+      parts = crypto.pem.read(trimmed, passphrase)
+    } as error {
+      raise KeyFormatError('the key could not be read: ${error.message}')
+    }
+
+    if !parts.private {
+      raise KeyFormatError('this is a public key')
+    }
+
+    return _private_from_crypto(parts, nil)
+  }
+
+  raise KeyFormatError('not a private key in any format this module reads')
+}
+
+def _openssh_body(text: string) {
+  var lines = text
+      .replace('\r', '')
+      .split('\n')
+      .filter(@(line) => !line.starts_with('-----'))
+
+  return base64.decode(''.join(lines.map(@(line) => line.trim())))
+}
+
+def _load_openssh(text: string, passphrase: ?string) {
+  var data = _openssh_body(text)
+  var magic = 'openssh-key-v1'.to_bytes()
+
+  if data.length() < 15 or data[0, 14] != magic or data[14] != 0 {
+    raise KeyFormatError('not an OpenSSH private key')
+  }
+
+  var reader = Reader(data, 15)
+  var cipher = reader.text()
+  var kdf = reader.text()
+  var options = reader.string()
+  var count = reader.uint32()
+
+  if count != 1 {
+    raise KeyFormatError('a file with ${count} keys; only one is supported')
+  }
+
+  reader.string()
+
+  var body = reader.string()
+
+  if cipher != 'none' {
+    var sizes = _KEY_CIPHERS.get(cipher, nil)
+
+    if sizes == nil {
+      raise KeyFormatError('keys encrypted with ${cipher} are not supported')
+    }
+
+    if passphrase == nil or passphrase == '' {
+      raise PassphraseError('the key is encrypted and needs a passphrase')
+    }
+
+    if kdf != 'bcrypt' {
+      raise KeyFormatError('keys derived with ${kdf} are not supported')
+    }
+
+    var settings = Reader(options)
+    var salt = settings.string()
+    var rounds = settings.uint32()
+
+    # bcrypt_pbkdf spreads its output over the length asked for, so the
+    # key and IV come from asking for exactly their two sizes together.
+    var derived = crypto.bcrypt_pbkdf(
+      passphrase,
+      salt,
+      rounds,
+      sizes.key + sizes.iv,
+    )
+    var tag = sizes.tag > 0 ? reader.raw(sizes.tag) : bytes(0)
+
+    body = _decrypt_openssh(
+      cipher,
+      derived[0, sizes.key],
+      derived[sizes.key, sizes.key + sizes.iv],
+      body,
+      tag,
+    )
+  }
+
+  var secret = Reader(body)
+
+  if secret.uint32() != secret.uint32() {
+    if cipher == 'none' {
+      raise KeyFormatError('the key is damaged')
+    }
+
+    raise PassphraseError('the passphrase is wrong')
+  }
+
+  var type = secret.text()
+  var parts = nil
+
+  if type == 'ssh-ed25519' {
+    var point = secret.string()
+    var both = secret.string()
+
+    parts = { public_key: point, private_key: both[0, 32] }
+  } else if type == 'ssh-rsa' {
+    var n = secret.mpint()
+    var e = secret.mpint()
+    var d = secret.mpint()
+    var iqmp = secret.mpint()
+    var p = secret.mpint()
+
+    parts = { n, e, d, iqmp, p, q: secret.mpint() }
+  } else if type.starts_with('ecdsa-sha2-') {
+    var curve = secret.text()
+    var point = secret.string()
+
+    parts = { curve, public_key: point, private_key: secret.mpint() }
+  } else {
+    raise KeyFormatError('${type} private keys are not supported')
+  }
+
+  return PrivateKey(type, parts, secret.text())
+}
+
+# The ciphers `ssh-keygen -Z` can protect a key with: key and IV sizes,
+# and the size of the tag an AEAD cipher puts after the encrypted part.
+var _KEY_CIPHERS = {
+  'aes128-ctr': { key: 16, iv: 16, tag: 0 },
+  'aes192-ctr': { key: 24, iv: 16, tag: 0 },
+  'aes256-ctr': { key: 32, iv: 16, tag: 0 },
+  'aes128-cbc': { key: 16, iv: 16, tag: 0 },
+  'aes192-cbc': { key: 24, iv: 16, tag: 0 },
+  'aes256-cbc': { key: 32, iv: 16, tag: 0 },
+  'aes128-gcm@openssh.com': { key: 16, iv: 12, tag: 16 },
+  'aes256-gcm@openssh.com': { key: 32, iv: 12, tag: 16 },
+  'chacha20-poly1305@openssh.com': { key: 64, iv: 0, tag: 16 },
+}
+
+def _decrypt_openssh(
+  cipher: string,
+  key: bytes,
+  iv: bytes,
+  body: bytes,
+  tag: bytes,
+) {
+  if cipher.ends_with('-ctr') {
+    return crypto.aes_ctr.cipher(key, iv).apply(body)
+  }
+
+  if cipher.ends_with('-cbc') {
+    if body.length() % 16 != 0 {
+      raise KeyFormatError('the key is damaged')
+    }
+
+    return crypto.aes_cbc.decrypt(key, iv, body, false)
+  }
+
+  if cipher.ends_with('-gcm@openssh.com') {
+    catch {
+      return crypto.aes_gcm.decrypt(key, iv, body + tag, nil)
+    } as error {
+      raise PassphraseError('the passphrase is wrong')
+    }
+  }
+
+  # chacha20-poly1305@openssh.com, as a packet with sequence number 0
+  # and no length field.
+  var nonce = bytes(8)
+  var poly_key = crypto.chacha20.stream(key[0, 32], nonce, bytes(32), 0)
+
+  if !crypto.secure_equals(crypto.poly1305(poly_key, body), tag) {
+    raise PassphraseError('the passphrase is wrong')
+  }
+
+  return crypto.chacha20.stream(key[0, 32], nonce, body, 1)
+}
+
+/**
+ * Makes a new key pair.
+ *
+ * @param string type: `ed25519`, the default, `ecdsa` or `rsa`.
+ * @param ?number bits: 256, 384 or 521 for ECDSA; 2048 or more for RSA,
+ *    3072 by default.
+ * @param ?string comment
+ * @returns PrivateKey
+ */
+def generate(type: ?string, bits: ?number, comment: ?string) {
+  var kind = type or 'ed25519'
+
+  if kind == 'ed25519' {
+    var pair = crypto.ed25519.generate()
+
+    return PrivateKey('ssh-ed25519', {
+      public_key: pair.public_key,
+      private_key: pair.private_key[0, 32],
+    }, comment)
+  }
+
+  if kind == 'ecdsa' {
+    var size = bits or 256
+    var curve = 'nistp${size}'
+
+    if !_CURVES.contains(curve) {
+      raise ValueError('ECDSA keys are 256, 384 or 521 bits, not ${size}')
+    }
+
+    var pair = crypto.ecdsa.generate(_CURVES[curve].name)
+
+    return PrivateKey('ecdsa-sha2-${curve}', {
+      curve,
+      public_key: pair.public_key,
+      private_key: pair.private_key,
+    }, comment)
+  }
+
+  if kind == 'rsa' {
+    var size = bits or 3072
+
+    if size < 2048 {
+      raise ValueError('RSA keys shorter than 2048 bits are not made here')
+    }
+
+    var pair = crypto.rsa.generate(size)
+
+    return _private_from_crypto(crypto.pem.read(pair.private_pem, nil), comment)
+  }
+
+  raise ValueError('no key type ${kind}; use ed25519, ecdsa or rsa')
+}

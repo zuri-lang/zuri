@@ -1,0 +1,261 @@
+/**
+ * SSH keys read from the files other tools write: PuTTY's `.ppk` in
+ * versions 2 and 3, OpenSSH's format under each cipher `ssh-keygen -Z`
+ * offers, and encrypted PEM from `ssh-keygen -m PEM` and OpenSSL. Then
+ * fingerprints, certificates signed by `ssh-keygen -s`, and keys written
+ * here and read back.
+ *
+ * The files in `ssh_fixture` were made for this test by `puttygen` 0.83,
+ * OpenSSH 10 and OpenSSL 3. The passphrase of each encrypted one is
+ * `s3cret pass`.
+ */
+
+import os
+import ssh
+import ssh.authorized_keys
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def ok(label, condition) {
+  check(label, condition, true)
+}
+
+def message(body) {
+  catch {
+    body()
+
+    return nil
+  } as error {
+    return error.message
+  }
+}
+
+def section(title) {
+  echo ''
+  echo '== ${title} =='
+}
+
+var fixtures = os.join_paths(os.dir_name(__file__), 'ssh_fixture')
+var passphrase = 's3cret pass'
+
+def read(name) {
+  return file(os.join_paths(fixtures, name)).read()
+}
+
+# Loads a private key and checks it against the public key the tool that
+# made it wrote: the same key, and a signature that verifies.
+def matches(name, secret, public_name) {
+  var key = ssh.load_private(read(name), secret)
+  var expected = ssh.parse_public(read(public_name))
+  var signature = key.sign('the data'.to_bytes(), nil)
+
+  return key.public().equals(expected, false) and
+      key.public().verify('the data'.to_bytes(), signature)
+}
+
+section('putty')
+
+for kind in ['ed25519', 'rsa', 'ecdsa-256', 'ecdsa-384', 'ecdsa-521'] {
+  for variant in ['v2', 'v3'] {
+    ok(
+      '${kind} ${variant}',
+      matches('${kind}.${variant}.ppk', nil, '${kind}.pub'),
+    )
+    ok(
+      '${kind} ${variant} with a passphrase',
+      matches('${kind}.${variant}.locked.ppk', passphrase, '${kind}.pub'),
+    )
+  }
+}
+
+ok('argon2i', matches('ed25519.argon2i.ppk', passphrase, 'ed25519.pub'))
+ok('argon2d', matches('ed25519.argon2d.ppk', passphrase, 'ed25519.pub'))
+check(
+  'the comment comes from the file',
+  ssh.load_private(read('rsa.v3.ppk'), nil).comment,
+  'rsa key',
+)
+
+section('openssh ciphers')
+
+for cipher in [
+  'aes128-ctr',
+  'aes192-ctr',
+  'aes256-ctr',
+  'aes128-cbc',
+  'aes192-cbc',
+  'aes256-cbc',
+  'aes128-gcm@openssh.com',
+  'aes256-gcm@openssh.com',
+  'chacha20-poly1305@openssh.com',
+] {
+  ok(cipher, matches('openssh-${cipher}', passphrase, 'openssh-${cipher}.pub'))
+}
+
+section('encrypted pem')
+
+ok('ssh-keygen -m PEM, RSA', matches('pem-rsa', passphrase, 'pem-rsa.pub'))
+ok('ssh-keygen -m PEM, ECDSA', matches('pem-ec', passphrase, 'pem-ec.pub'))
+check(
+  'openssl genrsa -aes256',
+  ssh.load_private(read('ossl-rsa-aes256.pem'), passphrase).type,
+  'ssh-rsa',
+)
+check(
+  '3DES is not read',
+  message(@() => ssh.load_private(read('ossl-rsa-des3.pem'), passphrase)),
+  'PEM keys encrypted with DES-EDE3-CBC are not supported',
+)
+
+section('passphrases')
+
+for name in [
+  'ed25519.v2.locked.ppk',
+  'ed25519.v3.locked.ppk',
+  'openssh-aes256-ctr',
+  'openssh-aes128-cbc',
+  'openssh-aes256-gcm@openssh.com',
+  'openssh-chacha20-poly1305@openssh.com',
+  'pem-rsa',
+] {
+  check(
+    '${name} with the wrong passphrase',
+    message(@() => ssh.load_private(read(name), 'wrong')),
+    'the passphrase is wrong',
+  )
+  check(
+    '${name} without one',
+    message(@() => ssh.load_private(read(name), nil)),
+    'the key is encrypted and needs a passphrase',
+  )
+}
+
+check(
+  'a changed PuTTY file is caught by its MAC',
+  message(
+    @() => ssh.load_private(
+      read('rsa.v2.ppk').replace('rsa key', 'rsa kez', false),
+      nil,
+    ),
+  ),
+  'the key file is damaged',
+)
+
+section('fingerprints')
+
+check(
+  'SHA-256 of an RSA key',
+  ssh.parse_public(read('rsa.pub')).fingerprint(nil),
+  'SHA256:bG/XZMScki7/huz5YNkLjO6Yu0v7wC7APawviB4FJXA',
+)
+check(
+  'SHA-256 of a P-521 key',
+  ssh.parse_public(read('ecdsa-521.pub')).fingerprint(nil),
+  'SHA256:20SMWLP8iLyQVJL8hKLBgSoi4d2x7JHyIRN3DQM2bIA',
+)
+check(
+  'MD5 of an Ed25519 key',
+  ssh.parse_public(read('ed25519.pub')).fingerprint('md5'),
+  'MD5:a2:fc:19:07:b9:57:d6:1e:c9:72:fa:72:24:f2:9a:7d',
+)
+
+section('certificates')
+
+var ada = ssh.parse_public(read('ada-cert.pub'))
+var certificate = ada.certificate
+
+check(
+  'a user certificate',
+  [ada.type, ada.base_type(), certificate.kind, certificate.principals],
+  [
+    'ssh-ed25519-cert-v01@openssh.com',
+    'ssh-ed25519',
+    'user',
+    ['ada', 'deploy'],
+  ],
+)
+check(
+  'the fingerprint of the certified key',
+  ada.fingerprint(nil),
+  'SHA256:8dFmPa+5QViVuOblTHpQtC7YbaZEnoE0GwWBbw2IbkI',
+)
+ok('the authority signed it', certificate.is_signed())
+ok('a certificate without an end is current', certificate.is_current(nil))
+
+var dated = ssh.parse_public(read('dated-cert.pub')).certificate
+
+ok('one for a day in 2024 is not current now', !dated.is_current(nil))
+ok('but was on that day', dated.is_current(1704110400))
+ok('and not after it', !dated.is_current(1704240000))
+
+var trusted = authorized_keys.parse(
+  'cert-authority,principals="ada,deploy" ' + read('ca.pub'),
+)
+
+ok(
+  'cert-authority admits a principal it lists',
+  authorized_keys.find(trusted, ada, 'deploy', '127.0.0.1') != nil,
+)
+ok(
+  'and not one it does not',
+  authorized_keys.find(
+        trusted,
+        ssh.parse_public(read('bob-cert.pub')),
+        'bob',
+        '127.0.0.1',
+      ) ==
+      nil,
+)
+ok(
+  'a certificate for someone else is refused',
+  authorized_keys.find(
+        trusted,
+        ssh.parse_public(read('carol-cert.pub')),
+        'ada',
+        '127.0.0.1',
+      ) ==
+      nil,
+)
+
+var signer = ssh.load_private(read('ada'), nil)
+
+ok(
+  'the certified key signs as itself',
+  ada.verify(
+    'the data'.to_bytes(),
+    signer.sign('the data'.to_bytes(), nil),
+    nil,
+  ),
+)
+
+section('written here')
+
+for type in ['ed25519', 'ecdsa', 'rsa'] {
+  var made = ssh.generate(type, nil, 'made here')
+  var text = made.to_openssh(passphrase, nil)
+  var back = ssh.load_private(text, passphrase)
+
+  ok(
+    '${type} written with a passphrase reads back',
+    back.public().equals(made.public(), false),
+  )
+  check('${type} keeps its comment', back.comment, 'made here')
+}
+
+echo ''
+echo '${_passed} passed, ${_failed} failed'

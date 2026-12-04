@@ -1,0 +1,373 @@
+/**
+ * @module authorized_keys
+ *
+ * The `authorized_keys` file: the keys an account can log in with, and
+ * what each may do.
+ *
+ * Each line is a key, with options in front of it that limit it, as
+ * `sshd` reads them:
+ *
+ * | Option | What it does |
+ * | - | - |
+ * | `from="pattern,..."` | Only from matching addresses or host names |
+ * | `expiry-time="YYYYMMDD[HHMM[SS]]"` | Not after this time, in UTC |
+ * | `command="..."` | Run this command, whatever the client asked for |
+ * | `restrict` | No forwarding, terminal or `~/.ssh/rc`, unless permitted again below |
+ * | `no-pty`, `no-port-forwarding`, `no-agent-forwarding`, `no-X11-forwarding` | Each turns one thing off |
+ * | `pty`, `port-forwarding`, `agent-forwarding`, `X11-forwarding` | Each turns one thing back on after `restrict` |
+ * | `permitopen="host:port"`, `permitlisten="[host:]port"` | Which tunnels the key may open and which ports it may listen on |
+ * | `environment="NAME=value"` | A variable for the session |
+ * | `principals="name,..."` | With `cert-authority`, the names a certificate must carry |
+ * | `cert-authority` | The key signs user certificates rather than logging in itself |
+ *
+ * ```zuri
+ * import ssh.authorized_keys
+ *
+ * var keys = authorized_keys.parse('restrict,command="backup" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl backup@vault')
+ * var entry = keys[0]
+ *
+ * echo entry.command
+ * echo entry.allows('pty')
+ * echo entry.key.comment
+ * ```
+ *
+ * ```console
+ * backup
+ * false
+ * backup@vault
+ * ```
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import date
+
+import .known_hosts { match_patterns }
+import .keys { parse_public }
+
+var _SWITCHES = ['pty', 'port-forwarding', 'agent-forwarding', 'x11-forwarding', 'user-rc']
+
+/**
+ * One line of the file: a key and the limits on it.
+ *
+ * @printable
+ */
+class AuthorizedKey {
+
+  /**
+   * The key.
+   * @type PublicKey
+   */
+  var key
+
+  /**
+   * The options as written, keyed in lowercase, each a list of values,
+   * empty for a switch such as `no-pty`.
+   * @type dict
+   */
+  var options
+
+  /**
+   * The command forced on every session, or `nil`.
+   * @type ?string
+   */
+  var command
+
+  /**
+   * Whether the key signs certificates rather than logging in.
+   * @type bool
+   */
+  var cert_authority
+
+  /**
+   * @param PublicKey key
+   * @param dict options
+   */
+  @new(key, options: dict) {
+    self.key = key
+    self.options = options
+    self.command = options.contains('command') ? options.command[0] : nil
+    self.cert_authority = options.contains('cert-authority')
+  }
+
+  /**
+   * Whether the key allows `pty`, `port-forwarding`,
+   * `agent-forwarding`, `x11-forwarding` or `user-rc`.
+   *
+   * @param string what
+   * @returns bool
+   */
+  allows(what: string) {
+    var name = what.lower()
+
+    if self.options.contains('no-${name}') {
+      return false
+    }
+
+    if self.options.contains('restrict') {
+      return self.options.contains(name)
+    }
+
+    return true
+  }
+
+  /**
+   * Whether a client at `address`, or the host name `host`, may use the
+   * key, and whether it has expired.
+   *
+   * @param string address
+   * @param ?string host
+   * @param ?number moment: seconds since the Unix epoch; now when not
+   *    given.
+   * @returns bool
+   */
+  admits(address: string, host: ?string, moment: ?number) {
+    if self.options.contains('from') {
+      var patterns = self.options.from[0]
+
+      if !match_patterns(address, patterns) and (host == nil or !match_patterns(host, patterns)) {
+        return false
+      }
+    }
+
+    if self.options.contains('expiry-time') {
+      var limit = _expiry(self.options['expiry-time'][0])
+
+      if limit == nil or (moment or time()) >= limit {
+        return false
+      }
+    }
+
+    return true
+  }
+
+  /**
+   * Whether the key may open a tunnel to `host` and `port`, by its
+   * `permitopen` options; any, when it has none and allows port
+   * forwarding.
+   *
+   * @param string host
+   * @param number port
+   * @returns bool
+   */
+  permits_open(host: string, port: number) {
+    if !self.allows('port-forwarding') {
+      return false
+    }
+
+    if !self.options.contains('permitopen') {
+      return true
+    }
+
+    for allowed in self.options.permitopen {
+      var colon = allowed.last_index_of(':')
+      var allowed_host = allowed[0, colon]
+      var allowed_port = allowed[colon + 1, allowed.length()]
+
+      if (allowed_host == '*' or allowed_host.lower() == host.lower()) and
+          (allowed_port == '*' or allowed_port.to_number() == port) {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  /**
+   * The variables `environment` sets.
+   *
+   * @returns dict
+   */
+  environment() {
+    var found = {}
+
+    for pair in self.options.get('environment', []) {
+      var equals = pair.index_of('=')
+
+      if equals > 0 {
+        found[pair[0, equals]] = pair[equals + 1, pair.length()]
+      }
+    }
+
+    return found
+  }
+
+  to_string() {
+    return '<AuthorizedKey ${self.key.type} ${self.key.fingerprint(nil)}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+def _expiry(text: string) {
+  var digits = text.trim()
+
+  if !digits.is_number() or (digits.length() != 8 and digits.length() != 12 and digits.length() != 14) {
+    return nil
+  }
+
+  catch {
+    return date.Date(
+      digits[0, 4].to_number(),
+      digits[4, 6].to_number(),
+      digits[6, 8].to_number(),
+      digits.length() >= 12 ? digits[8, 10].to_number() : 0,
+      digits.length() >= 12 ? digits[10, 12].to_number() : 0,
+      digits.length() == 14 ? digits[12, 14].to_number() : 0,
+    ).to_time()
+  } as error {
+    return nil
+  }
+}
+
+# Reads the options at the start of a line, up to the key type, honouring
+# quotes and backslashes in values. Returns the options and where the
+# key starts.
+def _read_options(line: string) {
+  var options = {}
+  var at = 0
+
+  while at < line.length() {
+    var name = ''
+
+    while at < line.length() and line[at] != ',' and line[at] != '=' and line[at] != ' ' and line[at] != '\t' {
+      name += line[at]
+      at++
+    }
+
+    var values = options.get(name.lower(), [])
+
+    if at < line.length() and line[at] == '=' {
+      at++
+
+      var value = ''
+
+      if at < line.length() and line[at] == '"' {
+        at++
+
+        while at < line.length() and line[at] != '"' {
+          if line[at] == '\\' and at + 1 < line.length() {
+            at++
+          }
+
+          value += line[at]
+          at++
+        }
+
+        at++
+      } else {
+        while at < line.length() and line[at] != ',' and line[at] != ' ' {
+          value += line[at]
+          at++
+        }
+      }
+
+      values.append(value)
+    }
+
+    options[name.lower()] = values
+
+    if at < line.length() and line[at] == ',' {
+      at++
+      continue
+    }
+
+    break
+  }
+
+  return { options, rest: line[at, line.length()].trim() }
+}
+
+/**
+ * Reads the text of an `authorized_keys` file. Lines it cannot read
+ * are skipped, as `sshd` skips them.
+ *
+ * @param string text
+ * @returns list of `AuthorizedKey`
+ */
+def parse(text: string) {
+  var found = []
+
+  for raw in text.replace('\r', '').split('\n') {
+    var line = raw.trim()
+
+    if line == '' or line.starts_with('#') {
+      continue
+    }
+
+    # A line that starts with a key type has no options.
+    catch {
+      found.append(AuthorizedKey(parse_public(line), {}))
+      continue
+    } as error {
+      # It has options, or it is not a key at all.
+    }
+
+    catch {
+      var split = _read_options(line)
+
+      found.append(AuthorizedKey(parse_public(split.rest), split.options))
+    } as error {
+      # Not a key this module reads.
+    }
+  }
+
+  return found
+}
+
+/**
+ * Reads an `authorized_keys` file. A missing file has no keys.
+ *
+ * @param string path
+ * @returns list of `AuthorizedKey`
+ */
+def load(path: string) {
+  return file(path).exists() ? parse(file(path).read()) : []
+}
+
+/**
+ * The entry that lets `key` log in from `address`, if any. A
+ * certificate is admitted by a `cert-authority` entry for the key that
+ * signed it, when it is a user certificate, current, names `user` (or
+ * one of the entry's `principals`), and is signed properly.
+ *
+ * @param list entries: from `parse()` or `load()`.
+ * @param PublicKey key
+ * @param string user
+ * @param string address
+ * @returns ?AuthorizedKey
+ */
+def find(entries: list, key, user: string, address: string) {
+  for entry in entries {
+    if !entry.admits(address, nil, nil) {
+      continue
+    }
+
+    if entry.cert_authority {
+      var certificate = key.certificate
+
+      if certificate == nil or certificate.kind != 'user' or !certificate.signature_key.equals(entry.key, true) {
+        continue
+      }
+
+      var names = entry.options.contains('principals') ? entry.options.principals[0].split(',') : [user]
+      var named = certificate.principals.some(@(principal) => names.contains(principal))
+
+      if named and certificate.is_current(nil) and certificate.is_signed() {
+        return entry
+      }
+
+      continue
+    }
+
+    if key.certificate == nil and entry.key.equals(key, true) {
+      return entry
+    }
+  }
+
+  return nil
+}
