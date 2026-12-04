@@ -60,24 +60,45 @@
 
           <div class="install" data-tabs>
             <div class="tabs" role="tablist" aria-label="Install Zuri">
-              <button class="tab" role="tab" id="hero-unix-tab" aria-controls="hero-unix" aria-selected="true">macOS and Linux</button>
-              <button class="tab" role="tab" id="hero-win-tab" aria-controls="hero-win" aria-selected="false" tabindex="-1">Windows</button>
-              <button class="tab" role="tab" id="hero-src-tab" aria-controls="hero-src" aria-selected="false" tabindex="-1">From source</button>
+              <button class="tab" role="tab" id="hero-unix-tab" aria-controls="hero-unix" aria-selected="true">macOS and
+                Linux</button>
+              <button class="tab" role="tab" id="hero-win-tab" aria-controls="hero-win" aria-selected="false"
+                tabindex="-1">Windows</button>
+              <button class="tab" role="tab" id="hero-src-tab" aria-controls="hero-src" aria-selected="false"
+                tabindex="-1">From source</button>
             </div>
 
             <div class="cmd" role="tabpanel" id="hero-unix" aria-labelledby="hero-unix-tab">
               <code><span class="p">$ </span>curl -fsSL https://zurilang.org/install.sh | sh</code>
-              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle"
+                  viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="9" width="12" height="12" rx="2" />
+                  <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5" />
+                </svg></button>
             </div>
 
             <div class="cmd" role="tabpanel" id="hero-win" aria-labelledby="hero-win-tab" hidden>
               <code><span class="p">&gt; </span>powershell -c &quot;irm https://zurilang.org/install.ps1 | iex&quot;</code>
-              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle"
+                  viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="9" width="12" height="12" rx="2" />
+                  <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5" />
+                </svg></button>
             </div>
 
             <div class="cmd" role="tabpanel" id="hero-src" aria-labelledby="hero-src-tab" hidden>
               <code><span class="p">$ </span>git clone https://github.com/zuri-lang/zuri &amp;&amp; cd zuri &amp;&amp; cargo patch-crates &amp;&amp; cargo build --release</code>
-              <button class="copy" type="button" aria-label="Copy the build commands"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+              <button class="copy" type="button" aria-label="Copy the build commands"><svg class="idle"
+                  viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="9" width="12" height="12" rx="2" />
+                  <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5" />
+                </svg></button>
             </div>
           </div>
 
@@ -97,8 +118,8 @@
           <div class="window player" data-player aria-label="A project going from zuri init to a shipped executable">
             <div class="window-bar"><span class="window-title">ada@laptop: ~/weather</span></div>
             <div class="scenes" aria-live="off">
-                <div class="scene" data-scene="init">
-                  <pre class="term"><code><span class="t-path">~ </span><span class="t-p">$ </span><span class="t-c" data-type>zuri init weather --yes</span>
+              <div class="scene" data-scene="init">
+                <pre class="term"><code><span class="t-path">~ </span><span class="t-p">$ </span><span class="t-c" data-type>zuri init weather --yes</span>
 <span class="t-o" data-out>  <span class="t-head">zuri init</span>  weather 0.1.0
 
   <span class="t-ok">added</span>  project.toml
@@ -110,20 +131,20 @@
   <span class="t-ok">added</span>  .gitattributes
 
   Your project is ready.</span></code></pre>
-                </div>
-                <div class="scene" data-scene="install">
-                  <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri install thermo</span>
+              </div>
+              <div class="scene" data-scene="install">
+                <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri install thermo</span>
 <span class="t-o" data-out>Resolving dependencies
 Installing thermo 0.1.0
   <span class="t-ok">+</span> thermo 0.1.0
 Installed 1 package.</span></code></pre>
-                </div>
-                <div class="scene" data-scene="run">
-                  <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri run</span>
+              </div>
+              <div class="scene" data-scene="run">
+                <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri run</span>
 <span class="t-o" data-out>Hello, world!</span></code></pre>
-                </div>
-                <div class="scene" data-scene="test">
-                  <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri test</span>
+              </div>
+              <div class="scene" data-scene="test">
+                <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri test</span>
 <span class="t-o" data-out>
   <span class="t-head">zuri test</span>  1 file in tests
 
@@ -132,20 +153,20 @@ Installed 1 package.</span></code></pre>
   1 file
   <span class="t-ok">2 passed</span>  <span class="t-dim">&bull;</span>  2 total
   <span class="t-dim">time 43ms</span></span></code></pre>
-                </div>
-                <div class="scene" data-scene="fmt">
-                  <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri fmt</span>
-<span class="t-o" data-out>Nothing to do. All 3 files are already formatted.</span></code></pre>
-                </div>
-                <div class="scene" data-scene="bundle">
-                  <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri bundle --format exe</span>
-<span class="t-o" data-out>Built /home/ada/weather/dist/weather-0.1.0-x86_64-unknown-linux-gnu</span></code></pre>
-                </div>
-                <div class="scene" data-scene="ship">
-                  <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>./dist/weather-0.1.0-x86_64-unknown-linux-gnu</span>
-<span class="t-o" data-out>Hello, world!</span></code></pre>
-                </div>
               </div>
+              <div class="scene" data-scene="fmt">
+                <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri fmt</span>
+<span class="t-o" data-out>Nothing to do. All 3 files are already formatted.</span></code></pre>
+              </div>
+              <div class="scene" data-scene="bundle">
+                <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>zuri bundle --format exe</span>
+<span class="t-o" data-out>Built /home/ada/weather/dist/weather-0.1.0-x86_64-unknown-linux-gnu</span></code></pre>
+              </div>
+              <div class="scene" data-scene="ship">
+                <pre class="term"><code><span class="t-path">~/weather </span><span class="t-p">$ </span><span class="t-c" data-type>./dist/weather-0.1.0-x86_64-unknown-linux-gnu</span>
+<span class="t-o" data-out>Hello, world!</span></code></pre>
+              </div>
+            </div>
             <div class="steps" role="group" aria-label="Steps">
               <button class="step" type="button" data-step="init" aria-pressed="true">init</button>
               <button class="step" type="button" data-step="install" aria-pressed="false">install</button>
@@ -228,7 +249,8 @@ server.listen()</code></pre>
 
             <div class="window">
               <div class="window-bar"><span class="window-title">another terminal</span></div>
-              <pre class="term"><code><span class="t-p">$</span> <span class="t-c">curl -X POST localhost:3000/signup -d '{"name":"Ada","email":"ada@example.com"}'</span>
+              <pre
+                class="term"><code><span class="t-p">$</span> <span class="t-c">curl -X POST localhost:3000/signup -d '{"name":"Ada","email":"ada@example.com"}'</span>
 <span class="t-o">{"ok":true}</span>
 
 <span class="t-p">$</span> <span class="t-c">curl -X POST localhost:3000/signup -d '{"name":"Ada","email":"nope"}'</span>
@@ -289,23 +311,68 @@ server.listen()</code></pre>
         <table class="swap">
           <caption class="hidden">What Zuri ships in place of assembled tools</caption>
           <thead>
-            <tr><th scope="col">Usually, you install</th><th scope="col">In Zuri</th></tr>
+            <tr>
+              <th scope="col">Usually, you install</th>
+              <th scope="col">In Zuri</th>
+            </tr>
           </thead>
           <tbody>
-            <tr><td>a package manager and a lockfile</td><td><code>zuri install</code></td></tr>
-            <tr><td>an HTTP framework</td><td><code>import http</code></td></tr>
-            <tr><td>an OAuth and OpenID Connect library</td><td><code>import http.oauth2</code></td></tr>
-            <tr><td>a database driver for each engine</td><td><code>import sql</code></td></tr>
-            <tr><td>an ORM</td><td><code>import sql.model</code></td></tr>
-            <tr><td>a migration tool</td><td><code>zuri migrate</code></td></tr>
-            <tr><td>a validation library</td><td><code>import validate</code></td></tr>
-            <tr><td>a template engine</td><td><code>import wire</code></td></tr>
-            <tr><td>a test runner</td><td><code>zuri test</code></td></tr>
-            <tr><td>a formatter</td><td><code>zuri fmt</code></td></tr>
-            <tr><td>a language server</td><td><code>zuri lsp</code></td></tr>
-            <tr><td>a bundler</td><td><code>zuri bundle</code></td></tr>
-            <tr><td>a package registry</td><td><code>zuri serve</code></td></tr>
-            <tr><td>a documentation generator</td><td><code>zuri doc</code></td></tr>
+            <tr>
+              <td>a package manager and a lockfile</td>
+              <td><code>zuri install</code></td>
+            </tr>
+            <tr>
+              <td>an HTTP framework</td>
+              <td><code>import http</code></td>
+            </tr>
+            <tr>
+              <td>an OAuth and OpenID Connect library</td>
+              <td><code>import http.oauth2</code></td>
+            </tr>
+            <tr>
+              <td>a database driver for each engine</td>
+              <td><code>import sql</code></td>
+            </tr>
+            <tr>
+              <td>an ORM</td>
+              <td><code>import sql.model</code></td>
+            </tr>
+            <tr>
+              <td>a migration tool</td>
+              <td><code>zuri migrate</code></td>
+            </tr>
+            <tr>
+              <td>a validation library</td>
+              <td><code>import validate</code></td>
+            </tr>
+            <tr>
+              <td>a template engine</td>
+              <td><code>import wire</code></td>
+            </tr>
+            <tr>
+              <td>a test runner</td>
+              <td><code>zuri test</code></td>
+            </tr>
+            <tr>
+              <td>a formatter</td>
+              <td><code>zuri fmt</code></td>
+            </tr>
+            <tr>
+              <td>a language server</td>
+              <td><code>zuri lsp</code></td>
+            </tr>
+            <tr>
+              <td>a bundler</td>
+              <td><code>zuri bundle</code></td>
+            </tr>
+            <tr>
+              <td>a package registry</td>
+              <td><code>zuri serve</code></td>
+            </tr>
+            <tr>
+              <td>a documentation generator</td>
+              <td><code>zuri doc</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -324,17 +391,40 @@ server.listen()</code></pre>
         </div>
 
         <ul class="commands">
-          <li><a href="book/ch01-02-hello-world.html"><code>zuri run</code><strong>Run anything</strong><span>Run a script, a package or a whole directory. Run <code>zuri</code> on its own for a REPL, or add <code>-w</code> to run the program again whenever a file changes.</span></a></li>
-          <li><a href="book/ch23-00-testing.html"><code>zuri test</code><strong>Test runner</strong><span>Each test file runs in its own process, as many at a time as <code>--jobs</code> allows. Filters and timeouts are built in, and the report points to the line that failed.</span></a></li>
-          <li><a href="book/ch01-02-hello-world.html#formatting"><code>zuri fmt</code><strong>Formatter</strong><span>Formats every Zuri file the same way. Add <code>--dry-run</code> to use it as a check in a commit hook or a CI job.</span></a></li>
-          <li><a href="book/ch29-00-editors.html"><code>zuri lsp</code><strong>Language server</strong><span>Completion, navigation, diagnostics, refactoring and test running in any editor that supports LSP.</span></a></li>
-          <li><a href="book/ch27-02-installing.html"><code>zuri install</code><strong>Package manager</strong><span>Resolves version ranges into a lockfile with one version of each package. Use <code>zuri publish</code> to share your own, and <code>--dry-run</code> to preview any command that changes a project.</span></a></li>
-          <li><a href="book/ch27-06-nyssa.html"><code>zuri serve</code><strong>Package registry</strong><span>Nyssa is a full package registry with its own website. Host one for your team, your company or the public.</span></a></li>
-          <li><a href="book/ch27-05-bundles.html"><code>zuri bundle</code><strong>Bundler</strong><span>Packages your program and the runtime as a directory, an archive, a single executable or a macOS app. You can build for every platform from one machine.</span></a></li>
-          <li><a href="book/ch30-00-documentation.html"><code>zuri doc</code><strong>Documentation sites</strong><span>Turns a folder of Markdown into a searchable site, and a project's doc comments into an API reference. The book and the library reference on this site are built with it.</span></a></li>
-          <li><a href="book/ch17-02-migrations.html"><code>zuri migrate</code><strong>Migrations</strong><span>Applies, rolls back and lists database migrations, from the same files a program applies with <code>sql.migrate</code>.</span></a></li>
-          <li><a href="book/ch27-05-bundles.html#upgrading-zuri"><code>zuri upgrade</code><strong>Self-update</strong><span>Updates Zuri to a newer release, and checks the download against its published checksum before replacing anything.</span></a></li>
-          <li><a href="book/ch27-04-commands.html"><code>zuri &lt;yours&gt;</code><strong>Your own commands</strong><span>Projects and packages can add their own commands to <code>zuri</code>. They are written in Zuri and appear in <code>zuri --help</code> next to the built-in ones.</span></a></li>
+          <li><a href="book/ch01-02-hello-world.html"><code>zuri run</code><strong>Run anything</strong><span>Run a
+                script, a package or a whole directory. Run <code>zuri</code> on its own for a REPL, or add
+                <code>-w</code> to run the program again whenever a file changes.</span></a></li>
+          <li><a href="book/ch23-00-testing.html"><code>zuri test</code><strong>Test runner</strong><span>Each test file
+                runs in its own process, as many at a time as <code>--jobs</code> allows. Filters and timeouts are built
+                in, and the report points to the line that failed.</span></a></li>
+          <li><a href="book/ch01-02-hello-world.html#formatting"><code>zuri fmt</code><strong>Formatter</strong><span>Formats
+                every Zuri file the same way. Add <code>--dry-run</code> to use it as a check in a commit hook or a CI
+                job.</span></a></li>
+          <li><a href="book/ch29-00-editors.html"><code>zuri lsp</code><strong>Language server</strong><span>Completion,
+                navigation, diagnostics, refactoring and test running in any editor that supports LSP.</span></a></li>
+          <li><a href="book/ch27-02-installing.html"><code>zuri install</code><strong>Package
+                manager</strong><span>Resolves version ranges into a lockfile with one version of each package. Use
+                <code>zuri publish</code> to share your own, and <code>--dry-run</code> to preview any command that
+                changes a project.</span></a></li>
+          <li><a href="book/ch27-06-nyssa.html"><code>zuri serve</code><strong>Package registry</strong><span>Nyssa is a
+                full package registry with its own website. Host one for your team, your company or the
+                public.</span></a></li>
+          <li><a href="book/ch27-05-bundles.html"><code>zuri bundle</code><strong>Bundler</strong><span>Packages your
+                program and the runtime as a directory, an archive, a single executable or a macOS app. You can build
+                for every platform from one machine.</span></a></li>
+          <li><a href="book/ch30-00-documentation.html"><code>zuri doc</code><strong>Documentation
+                sites</strong><span>Turns a folder of Markdown into a searchable site, and a project's doc comments into
+                an API reference. The book and the library reference on this site are built with it.</span></a></li>
+          <li><a href="book/ch17-02-migrations.html"><code>zuri migrate</code><strong>Migrations</strong><span>Applies,
+                rolls back and lists database migrations, from the same files a program applies with
+                <code>sql.migrate</code>.</span></a></li>
+          <li><a
+              href="book/ch27-05-bundles.html#upgrading-zuri"><code>zuri upgrade</code><strong>Self-update</strong><span>Updates
+                Zuri to a newer release, and checks the download against its published checksum before replacing
+                anything.</span></a></li>
+          <li><a href="book/ch27-04-commands.html"><code>zuri &lt;yours&gt;</code><strong>Your own
+                commands</strong><span>Projects and packages can add their own commands to <code>zuri</code>. They are
+                written in Zuri and appear in <code>zuri --help</code> next to the built-in ones.</span></a></li>
         </ul>
       </div>
     </section>
@@ -364,8 +454,8 @@ server.listen()</code></pre>
               tabindex="-1">Authentication</button>
             <button class="tab" role="tab" id="b-images-tab" aria-controls="b-images" aria-selected="false"
               tabindex="-1">Images</button>
-            <button class="tab" role="tab" id="b-ffi-tab" aria-controls="b-ffi" aria-selected="false"
-              tabindex="-1">C and Rust</button>
+            <button class="tab" role="tab" id="b-ffi-tab" aria-controls="b-ffi" aria-selected="false" tabindex="-1">C
+              and Rust</button>
             <button class="tab" role="tab" id="b-testing-tab" aria-controls="b-testing" aria-selected="false"
               tabindex="-1">Testing</button>
           </div>
@@ -738,12 +828,30 @@ var account = Account(&#x27;ada&#x27;)</code></pre>
           </p>
 
           <dl class="features">
-            <div><dt>Completion</dt><dd>Members, names in scope and module exports. Missing imports are added for you.</dd></div>
-            <div><dt>Diagnostics as you type</dt><dd>The same messages the runtime gives, with quick fixes where possible.</dd></div>
-            <div><dt>Navigation</dt><dd>Definitions, references, implementations, call and type hierarchies.</dd></div>
-            <div><dt>Refactoring</dt><dd>Rename across the workspace, extract and inline variables and functions.</dd></div>
-            <div><dt>Hover and signatures</dt><dd>Documentation formatted the same way as in the reference.</dd></div>
-            <div><dt>Tests and formatting</dt><dd>Run a single test from your editor, and format a file or a selection.</dd></div>
+            <div>
+              <dt>Completion</dt>
+              <dd>Members, names in scope and module exports. Missing imports are added for you.</dd>
+            </div>
+            <div>
+              <dt>Diagnostics as you type</dt>
+              <dd>The same messages the runtime gives, with quick fixes where possible.</dd>
+            </div>
+            <div>
+              <dt>Navigation</dt>
+              <dd>Definitions, references, implementations, call and type hierarchies.</dd>
+            </div>
+            <div>
+              <dt>Refactoring</dt>
+              <dd>Rename across the workspace, extract and inline variables and functions.</dd>
+            </div>
+            <div>
+              <dt>Hover and signatures</dt>
+              <dd>Documentation formatted the same way as in the reference.</dd>
+            </div>
+            <div>
+              <dt>Tests and formatting</dt>
+              <dd>Run a single test from your editor, and format a file or a selection.</dd>
+            </div>
           </dl>
 
           <p class="editors">
@@ -803,7 +911,8 @@ var account = Account(&#x27;ada&#x27;)</code></pre>
           <div>
             <h3>Native when it matters</h3>
             <p>When a fast native implementation already exists, call the C or Rust library directly through
-              <code>ffi</code>.</p>
+              <code>ffi</code>.
+            </p>
           </div>
         </div>
 
@@ -824,10 +933,22 @@ var account = Account(&#x27;ada&#x27;)</code></pre>
           </p>
 
           <dl class="formats">
-            <div><dt>Single executable</dt><dd>One file to download and run. <code>--format exe</code></dd></div>
-            <div><dt>macOS app</dt><dd>An application you can open from Finder. <code>--format app</code></dd></div>
-            <div><dt>Archive</dt><dd>A <code>.tar.gz</code>, or a <code>.zip</code> for Windows.</dd></div>
-            <div><dt>Directory</dt><dd>Useful for container images. <code>--format dir</code></dd></div>
+            <div>
+              <dt>Single executable</dt>
+              <dd>One file to download and run. <code>--format exe</code></dd>
+            </div>
+            <div>
+              <dt>macOS app</dt>
+              <dd>An application you can open from Finder. <code>--format app</code></dd>
+            </div>
+            <div>
+              <dt>Archive</dt>
+              <dd>A <code>.tar.gz</code>, or a <code>.zip</code> for Windows.</dd>
+            </div>
+            <div>
+              <dt>Directory</dt>
+              <dd>Useful for container images. <code>--format dir</code></dd>
+            </div>
           </dl>
 
           <ul class="platforms" aria-label="Platforms a bundle targets">
@@ -892,7 +1013,8 @@ Installed 1 package.</span></code></pre>
 
             <ul class="points">
               <li><strong>One version of each package,</strong> resolved from version ranges into a lockfile, so
-                <code>zuri restore</code> gives everyone the same set.</li>
+                <code>zuri restore</code> gives everyone the same set.
+              </li>
               <li><strong>Preview any change</strong> with <code>--dry-run</code>, which every package command that
                 modifies a project supports.</li>
               <li><strong>Packages can include commands,</strong> and tools you install globally are added to your
@@ -937,21 +1059,70 @@ listening on 127.0.0.1:3000, storage in /home/ada/.zuri/nyssa</span></code></pre
         </div>
 
         <dl class="modules">
-          <div><dt>The web</dt><dd><code>http</code> server and client, HTTP/2, WebSockets, server-sent events, sessions, CSRF protection, OAuth 2.0 and OpenID Connect. <code>wire</code> templates. <code>html</code> HTML5 parser, CSS selectors. <code>url</code>, <code>mime</code></dd></div>
-          <div><dt>Mail</dt><dd><code>mail</code> SMTP, IMAP and POP3, clients and servers, DKIM signing</dd></div>
-          <div><dt>Networking</dt><dd><code>net</code> TCP, UDP, TLS, DTLS, polling. <code>rpc</code> JSON-RPC 2.0</dd></div>
-          <div><dt>Databases</dt><dd><code>sql</code> SQLite, PostgreSQL, MySQL, MariaDB, models, migrations, pools, transactions</dd></div>
-          <div><dt>Data formats</dt><dd><code>json</code>, <code>yaml</code>, <code>toml</code>, <code>csv</code>, <code>struct</code>, <code>base64</code>, <code>convert</code></dd></div>
-          <div><dt>Correctness</dt><dd><code>validate</code>, <code>types</code>, <code>enum</code></dd></div>
-          <div><dt>Security</dt><dd><code>crypto</code>, <code>hash</code>, <code>bcrypt</code>, <code>jwt</code>, <code>uuid</code></dd></div>
-          <div><dt>The machine</dt><dd><code>os</code>, <code>env</code>, <code>io</code>, <code>args</code>, <code>log</code>, <code>stat</code>, and <code>date</code> with the IANA time zones</dd></div>
-          <div><dt>Concurrency</dt><dd><code>isolate</code> OS threads, separate heaps, channels</dd></div>
-          <div><dt>Numbers and collections</dt><dd><code>math</code>, <code>array</code> typed arrays, <code>set</code></dd></div>
-          <div><dt>Archives</dt><dd><code>compress</code> gzip, zlib, deflate, bzip2, brotli, zstd, lz4, tar, zip</dd></div>
-          <div><dt>Images and color</dt><dd><code>imagine</code> decode, draw, filter, encode. <code>colors</code> color spaces, terminal color</dd></div>
-          <div><dt>Interop</dt><dd><code>ffi</code> C and Rust libraries, callbacks</dd></div>
-          <div><dt>Testing</dt><dd><code>test</code> suites, expectations, mocks and spies</dd></div>
-          <div><dt>Metaprogramming</dt><dd><code>zuri</code> lexer, parser, compiler, reflection</dd></div>
+          <div>
+            <dt>The web</dt>
+            <dd><code>http</code> server and client, HTTP/2, WebSockets, server-sent events, sessions, CSRF protection,
+              OAuth 2.0 and OpenID Connect. <code>wire</code> templates. <code>html</code> HTML5 parser, CSS selectors.
+              <code>url</code>, <code>mime</code></dd>
+          </div>
+          <div>
+            <dt>Mail</dt>
+            <dd><code>mail</code> SMTP, IMAP and POP3, clients and servers, DKIM signing</dd>
+          </div>
+          <div>
+            <dt>Networking</dt>
+            <dd><code>net</code> TCP, UDP, TLS, DTLS, polling. <code>rpc</code> JSON-RPC 2.0</dd>
+          </div>
+          <div>
+            <dt>Databases</dt>
+            <dd><code>sql</code> SQLite, PostgreSQL, MySQL, MariaDB, models, migrations, pools, transactions</dd>
+          </div>
+          <div>
+            <dt>Data formats</dt>
+            <dd><code>json</code>, <code>yaml</code>, <code>toml</code>, <code>csv</code>, <code>struct</code>,
+              <code>base64</code>, <code>convert</code></dd>
+          </div>
+          <div>
+            <dt>Correctness</dt>
+            <dd><code>validate</code>, <code>types</code>, <code>enum</code></dd>
+          </div>
+          <div>
+            <dt>Security</dt>
+            <dd><code>crypto</code>, <code>hash</code>, <code>bcrypt</code>, <code>jwt</code>, <code>uuid</code></dd>
+          </div>
+          <div>
+            <dt>The machine</dt>
+            <dd><code>os</code>, <code>env</code>, <code>io</code>, <code>args</code>, <code>log</code>,
+              <code>stat</code>, and <code>date</code> with the IANA time zones</dd>
+          </div>
+          <div>
+            <dt>Concurrency</dt>
+            <dd><code>isolate</code> OS threads, separate heaps, channels</dd>
+          </div>
+          <div>
+            <dt>Numbers and collections</dt>
+            <dd><code>math</code>, <code>array</code> typed arrays, <code>set</code></dd>
+          </div>
+          <div>
+            <dt>Archives</dt>
+            <dd><code>compress</code> gzip, zlib, deflate, bzip2, brotli, zstd, lz4, tar, zip</dd>
+          </div>
+          <div>
+            <dt>Images and color</dt>
+            <dd><code>imagine</code> decode, draw, filter, encode. <code>colors</code> color spaces, terminal color</dd>
+          </div>
+          <div>
+            <dt>Interop</dt>
+            <dd><code>ffi</code> C and Rust libraries, callbacks</dd>
+          </div>
+          <div>
+            <dt>Testing</dt>
+            <dd><code>test</code> suites, expectations, mocks and spies</dd>
+          </div>
+          <div>
+            <dt>Metaprogramming</dt>
+            <dd><code>zuri</code> lexer, parser, compiler, reflection</dd>
+          </div>
         </dl>
 
         <p class="closing">
@@ -1008,24 +1179,45 @@ listening on 127.0.0.1:3000, storage in /home/ada/.zuri/nyssa</span></code></pre
         <div class="install-end">
           <div class="install" data-tabs>
             <div class="tabs" role="tablist" aria-label="Install Zuri">
-              <button class="tab" role="tab" id="end-unix-tab" aria-controls="end-unix" aria-selected="true">macOS and Linux</button>
-              <button class="tab" role="tab" id="end-win-tab" aria-controls="end-win" aria-selected="false" tabindex="-1">Windows</button>
-              <button class="tab" role="tab" id="end-src-tab" aria-controls="end-src" aria-selected="false" tabindex="-1">From source</button>
+              <button class="tab" role="tab" id="end-unix-tab" aria-controls="end-unix" aria-selected="true">macOS and
+                Linux</button>
+              <button class="tab" role="tab" id="end-win-tab" aria-controls="end-win" aria-selected="false"
+                tabindex="-1">Windows</button>
+              <button class="tab" role="tab" id="end-src-tab" aria-controls="end-src" aria-selected="false"
+                tabindex="-1">From source</button>
             </div>
 
             <div class="cmd" role="tabpanel" id="end-unix" aria-labelledby="end-unix-tab">
               <code><span class="p">$ </span>curl -fsSL https://zurilang.org/install.sh | sh</code>
-              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle"
+                  viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="9" width="12" height="12" rx="2" />
+                  <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5" />
+                </svg></button>
             </div>
 
             <div class="cmd" role="tabpanel" id="end-win" aria-labelledby="end-win-tab" hidden>
               <code><span class="p">&gt; </span>powershell -c &quot;irm https://zurilang.org/install.ps1 | iex&quot;</code>
-              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+              <button class="copy" type="button" aria-label="Copy the install command"><svg class="idle"
+                  viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="9" width="12" height="12" rx="2" />
+                  <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5" />
+                </svg></button>
             </div>
 
             <div class="cmd" role="tabpanel" id="end-src" aria-labelledby="end-src-tab" hidden>
               <code><span class="p">$ </span>git clone https://github.com/zuri-lang/zuri &amp;&amp; cd zuri &amp;&amp; cargo patch-crates &amp;&amp; cargo build --release</code>
-              <button class="copy" type="button" aria-label="Copy the build commands"><svg class="idle" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg></button>
+              <button class="copy" type="button" aria-label="Copy the build commands"><svg class="idle"
+                  viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="9" y="9" width="12" height="12" rx="2" />
+                  <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+                </svg><svg class="done" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5" />
+                </svg></button>
             </div>
           </div>
           <p class="install-note">
@@ -1047,78 +1239,88 @@ listening on 127.0.0.1:3000, storage in /home/ada/.zuri/nyssa</span></code></pre
             Each link leads to the newest release on GitHub.
           </p>
 
-        <div class="yours" data-yours hidden>
-          <a class="btn primary" data-yours-link href="https://github.com/zuri-lang/zuri/releases/latest"><span>Download
-              for <span data-yours-name></span></span></a>
-          <span class="yours-file" data-yours-file></span>
-        </div>
+          <div class="yours" data-yours hidden>
+            <a class="btn primary" data-yours-link
+              href="https://github.com/zuri-lang/zuri/releases/latest"><span>Download
+                for <span data-yours-name></span></span></a>
+            <span class="yours-file" data-yours-file></span>
+          </div>
 
-        <div class="table-scroll">
-          <table class="downloads">
-            <thead>
-              <tr>
-                <th scope="col">System</th>
-                <th scope="col">Processor</th>
-                <th scope="col">Archive</th>
-                <th scope="col" class="size">Size</th>
-                <th scope="col">Checksum</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr data-target="aarch64-apple-darwin" data-name="macOS on Apple silicon">
-                <td>macOS</td>
-                <td>Apple silicon</td>
-                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">aarch64-apple-darwin.tar.gz</a></td>
-                <td class="size" data-size></td>
-                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
-              </tr>
-              <tr data-target="x86_64-apple-darwin" data-name="macOS on Intel">
-                <td>macOS</td>
-                <td>Intel</td>
-                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-apple-darwin.tar.gz</a></td>
-                <td class="size" data-size></td>
-                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
-              </tr>
-              <tr data-target="x86_64-unknown-linux-gnu" data-name="Linux on x86-64">
-                <td>Linux <small>glibc 2.28 or later</small></td>
-                <td>x86-64</td>
-                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-unknown-linux-gnu.tar.gz</a></td>
-                <td class="size" data-size></td>
-                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
-              </tr>
-              <tr data-target="aarch64-unknown-linux-gnu" data-name="Linux on ARM">
-                <td>Linux <small>glibc 2.28 or later</small></td>
-                <td>ARM64</td>
-                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">aarch64-unknown-linux-gnu.tar.gz</a></td>
-                <td class="size" data-size></td>
-                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
-              </tr>
-              <tr data-target="x86_64-unknown-linux-musl" data-name="Linux with musl on x86-64">
-                <td>Linux <small>musl, such as Alpine</small></td>
-                <td>x86-64</td>
-                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-unknown-linux-musl.tar.gz</a></td>
-                <td class="size" data-size></td>
-                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
-              </tr>
-              <tr data-target="aarch64-unknown-linux-musl" data-name="Linux with musl on ARM">
-                <td>Linux <small>musl, such as Alpine</small></td>
-                <td>ARM64</td>
-                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">aarch64-unknown-linux-musl.tar.gz</a></td>
-                <td class="size" data-size></td>
-                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
-              </tr>
-              <tr data-target="x86_64-pc-windows-msvc" data-name="Windows">
-                <td>Windows</td>
-                <td>x86-64</td>
-                <td><a data-archive href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-pc-windows-msvc.zip</a></td>
-                <td class="size" data-size></td>
-                <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+          <div class="table-scroll">
+            <table class="downloads">
+              <thead>
+                <tr>
+                  <th scope="col">System</th>
+                  <th scope="col">Processor</th>
+                  <th scope="col">Archive</th>
+                  <th scope="col" class="size">Size</th>
+                  <th scope="col">Checksum</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-target="aarch64-apple-darwin" data-name="macOS on Apple silicon">
+                  <td>macOS</td>
+                  <td>Apple silicon</td>
+                  <td><a data-archive
+                      href="https://github.com/zuri-lang/zuri/releases/latest">aarch64-apple-darwin.tar.gz</a></td>
+                  <td class="size" data-size></td>
+                  <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+                </tr>
+                <tr data-target="x86_64-apple-darwin" data-name="macOS on Intel">
+                  <td>macOS</td>
+                  <td>Intel</td>
+                  <td><a data-archive
+                      href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-apple-darwin.tar.gz</a></td>
+                  <td class="size" data-size></td>
+                  <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+                </tr>
+                <tr data-target="x86_64-unknown-linux-gnu" data-name="Linux on x86-64">
+                  <td>Linux <small>glibc 2.28 or later</small></td>
+                  <td>x86-64</td>
+                  <td><a data-archive
+                      href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-unknown-linux-gnu.tar.gz</a></td>
+                  <td class="size" data-size></td>
+                  <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+                </tr>
+                <tr data-target="aarch64-unknown-linux-gnu" data-name="Linux on ARM">
+                  <td>Linux <small>glibc 2.28 or later</small></td>
+                  <td>ARM64</td>
+                  <td><a data-archive
+                      href="https://github.com/zuri-lang/zuri/releases/latest">aarch64-unknown-linux-gnu.tar.gz</a></td>
+                  <td class="size" data-size></td>
+                  <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+                </tr>
+                <tr data-target="x86_64-unknown-linux-musl" data-name="Linux with musl on x86-64">
+                  <td>Linux <small>musl, such as Alpine</small></td>
+                  <td>x86-64</td>
+                  <td><a data-archive
+                      href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-unknown-linux-musl.tar.gz</a></td>
+                  <td class="size" data-size></td>
+                  <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+                </tr>
+                <tr data-target="aarch64-unknown-linux-musl" data-name="Linux with musl on ARM">
+                  <td>Linux <small>musl, such as Alpine</small></td>
+                  <td>ARM64</td>
+                  <td><a data-archive
+                      href="https://github.com/zuri-lang/zuri/releases/latest">aarch64-unknown-linux-musl.tar.gz</a>
+                  </td>
+                  <td class="size" data-size></td>
+                  <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+                </tr>
+                <tr data-target="x86_64-pc-windows-msvc" data-name="Windows">
+                  <td>Windows</td>
+                  <td>x86-64</td>
+                  <td><a data-archive
+                      href="https://github.com/zuri-lang/zuri/releases/latest">x86_64-pc-windows-msvc.zip</a></td>
+                  <td class="size" data-size></td>
+                  <td><a data-sum href="https://github.com/zuri-lang/zuri/releases/latest">SHA-256</a></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
 
-          <p class="after"><a class="more" href="https://github.com/zuri-lang/zuri/releases">Every release, with its notes</a></p>
+          <p class="after"><a class="more" href="https://github.com/zuri-lang/zuri/releases">Every release, with its
+              notes</a></p>
         </div>
       </div>
     </section>
@@ -1223,7 +1425,8 @@ listening on 127.0.0.1:3000, storage in /home/ada/.zuri/nyssa</span></code></pre
     </div>
 
     <div class="wrap">
-      <p class="legal">Zuri is released under the <a href="https://github.com/zuri-lang/zuri/blob/main/LICENSE">BSD 2-Clause license</a>.</p>
+      <p class="legal">Zuri is released under the <a href="https://github.com/zuri-lang/zuri/blob/main/LICENSE">BSD
+          2-Clause license</a>.</p>
     </div>
   </footer>
 </body>
