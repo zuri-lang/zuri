@@ -1346,19 +1346,22 @@ fn argon2_hash_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
     .map_err(|e| crypto_err("invalid argon2 parameters", e))?;
   let argon2 = Argon2::new(algorithm, Argon2Version::V0x13, params);
 
+  // Raw output goes past the 64 bytes the encoded form can hold, for
+  // formats such as PuTTY's that derive several keys at once.
+  if return_bytes {
+    let mut raw = vec![0u8; hash_len];
+    argon2
+      .hash_password_into(password.as_bytes(), &salt_bytes, &mut raw)
+      .map_err(|e| crypto_err("hashing failed", e))?;
+    return Ok(ctx.heap().alloc_bytes(raw));
+  }
+
   let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| crypto_err("invalid salt", e))?;
   let hash = argon2
     .hash_password(password.as_bytes(), &salt)
     .map_err(|e| crypto_err("hashing failed", e))?;
 
-  if return_bytes {
-    let raw = hash
-      .hash
-      .ok_or_else(|| "argon2_hash(): hasher produced no output".to_string())?;
-    Ok(ctx.heap().alloc_bytes(raw.as_bytes().to_vec()))
-  } else {
-    Ok(ctx.heap().alloc_string(hash.to_string()))
-  }
+  Ok(ctx.heap().alloc_string(hash.to_string()))
 }
 
 fn argon2_verify_fn(ctx: &mut ZuriContext) -> Result<Value, String> {

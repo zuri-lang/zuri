@@ -689,6 +689,38 @@ assert !crypto.argon2.verify(a2_hash, a2_wrong_pw),
     'argon2.verify() must not accept wrong password against first hash'
 ok('cross-hash password rejection')
 
+# Raw output longer than the 64 bytes an encoded hash holds, against the
+# reference implementation's `argon2 somesalt1234 -t 2 -k 64 -p 1 -l 80 -r`.
+var a2_expected = {
+  argon2id:
+      '650ac853a149863d219177b410af099538374e4e53d4dd5760385bd7411c1e70' +
+      'e928b04f11cc8c1858632eb0b25ac29cbadd4f1b5c6f7f90d21d1f97e9dc0824' +
+      '92427b876fb3822be394c6778bbaa70a',
+  argon2i:
+      '8173b29112eef6c9947a9fba1c11e23e8d91f5ea8ee85e1e5d9206029096bfd0' +
+      '456d3551682282afeec4ebd0b63f427a714a7fbf625477c444789f85ccc10a2a' +
+      '5c1f93753b98288406f4f9639569ad60',
+  argon2d:
+      'c29d4161d35e38c3f56c64ec398743b687b38b1f672ee7f5a7fe959bb8e51af2' +
+      '96906ac2ccffe9f4f2c4b93c15d3912c1cd0c710f56cc18c9f6b3c3ad2a5bc90' +
+      '5f5c567475e334f28ad2942f85f20ee6',
+}
+
+for variant, expected in a2_expected {
+  var raw = crypto.argon2.hash('password', 'somesalt1234'.to_bytes(), {
+    t_cost: 2,
+    m_cost: 64,
+    threads: 1,
+    hash_len: 80,
+    variant,
+  }, true)
+
+  assert convert.bytes_to_hex(raw) == expected,
+      '${variant} raw output must match the reference implementation'
+}
+
+ok('raw output of 80 bytes matches the reference, in each variant')
+
 # ===========================================================================
 # 12. HKDF
 # ===========================================================================

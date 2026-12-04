@@ -994,7 +994,7 @@ class _Argon2 {
    * | t_cost   | number | 3       | Number of iterations                 |
    * | m_cost   | number | 65536   | Memory usage in KiB (min 8)          |
    * | threads  | number | 4       | Degree of parallelism                |
-   * | hash_len | number | 32      | Length of the raw output hash        |
+   * | hash_len | number | 32      | Length of the hash in bytes: at most 64 for an encoded string, any length with `return_bytes` |
    * | variant  | string | `argon2id` | `argon2i` or `argon2d` for formats that name them |
    *
    * @param string password
