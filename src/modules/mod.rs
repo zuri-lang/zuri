@@ -59,6 +59,20 @@ thread_local! {
   static READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Repeats a blocking socket call that a signal interrupted before it
+/// did anything, as `read_exact` and `write_all` already do. The call
+/// is still wanted; only the signal's arrival stopped it.
+pub(crate) fn retry_interrupted<T>(
+  mut call: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+  loop {
+    match call() {
+      Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+      other => return other,
+    }
+  }
+}
+
 /// Runs a read of at most `length` bytes and returns the bytes that
 /// arrived.
 ///

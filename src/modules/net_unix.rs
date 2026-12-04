@@ -26,6 +26,8 @@ use crate::builtins::enforce::{
 };
 #[cfg(unix)]
 use crate::enforce_arg_count;
+#[cfg(unix)]
+use crate::modules::retry_interrupted;
 use crate::modules::{BuiltinModuleDef, native, read_partial};
 use crate::vm::object::ZuriContext;
 use crate::vm::value::Value;
@@ -335,7 +337,7 @@ fn unix_accept(ctx: &mut ZuriContext) -> Result<Value, String> {
       .as_ref()
       .ok_or("Socket is not bound to a path")?;
 
-    match listener.accept() {
+    match retry_interrupted(|| listener.accept()) {
       Ok((stream, _)) => stream,
       // Nothing waiting on a non-blocking listener is the answer to
       // "is anyone there", not a failure.
@@ -522,7 +524,7 @@ fn unix_read(ctx: &mut ZuriContext) -> Result<Value, String> {
     let stream = socket.stream_mut()?;
 
     read_partial(length, |buffer| {
-      stream.read(buffer).map_err(|e| e.to_string())
+      retry_interrupted(|| stream.read(buffer)).map_err(|e| e.to_string())
     })?
   };
 
@@ -603,12 +605,10 @@ fn unix_write(ctx: &mut ZuriContext) -> Result<Value, String> {
 
   let val = ctx.args[1];
   let written = if val.is_string() {
-    stream
-      .write(val.as_str().as_bytes())
-      .map_err(|e| e.to_string())?
+    retry_interrupted(|| stream.write(val.as_str().as_bytes())).map_err(|e| e.to_string())?
   } else {
     val
-      .with_bytes(|b| stream.write(b))
+      .with_bytes(|b| retry_interrupted(|| stream.write(b)))
       .map_err(|e| e.to_string())?
   };
 

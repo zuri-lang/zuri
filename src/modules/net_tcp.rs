@@ -7,7 +7,9 @@ use crate::builtins::enforce::{
   enforce_method_arg_type_any_of,
 };
 use crate::enforce_arg_count;
-use crate::modules::{BuiltinModuleDef, native, optional_number, read_partial, socket_error};
+use crate::modules::{
+  BuiltinModuleDef, native, optional_number, read_partial, retry_interrupted, socket_error,
+};
 use crate::vm::object::ZuriContext;
 use crate::vm::value::Value;
 use crate::vm::vm::VM;
@@ -291,7 +293,7 @@ impl ZuriTcp {
 
   fn peek(&self, buf: &mut [u8]) -> Result<usize, String> {
     if let Some(stream) = &self.stream {
-      stream.peek(buf).map_err(|e| e.to_string())
+      retry_interrupted(|| stream.peek(buf)).map_err(|e| e.to_string())
     } else {
       Err(INVALID_STREAM_ERR.to_string())
     }
@@ -359,7 +361,7 @@ impl ZuriTcp {
 
   fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
     if let Some(stream) = &mut self.stream {
-      stream.read(buf).map_err(socket_error)
+      retry_interrupted(|| stream.read(buf)).map_err(socket_error)
     } else {
       Err(INVALID_STREAM_ERR.to_string())
     }
@@ -408,7 +410,7 @@ impl ZuriTcp {
 
   fn write(&mut self, buf: &[u8]) -> Result<usize, String> {
     if let Some(stream) = &mut self.stream {
-      stream.write(buf).map_err(socket_error)
+      retry_interrupted(|| stream.write(buf)).map_err(socket_error)
     } else {
       Err(INVALID_STREAM_ERR.to_string())
     }
@@ -441,7 +443,7 @@ impl ZuriTcp {
       return Err("".to_string());
     };
 
-    match listener.accept() {
+    match retry_interrupted(|| listener.accept()) {
       Ok(pair) => Ok(Some(pair)),
       Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
       Err(e) => Err(e.to_string()),
