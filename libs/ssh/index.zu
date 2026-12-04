@@ -38,6 +38,7 @@
  * | `Channel` | one stream of a connection: a command, a shell or a tunnel |
  * | `SshServer` | the receiving side of SSH |
  * | `SshSession` | one connection to the server, and who logged in |
+ * | `SessionState` | what a session channel asked for: a terminal and variables |
  * | `PublicKey`, `PrivateKey` | keys, read, written, made and used to sign |
  * | `Certificate` | an OpenSSH certificate, a key signed by another |
  * | `load_private()`, `parse_public()`, `generate()` | reading keys from text, and making new ones |
@@ -232,7 +233,7 @@ import @.client { SshClient, ExecResult }
 import @.connection { Channel }
 import @.known_hosts { KnownHosts }
 import @.agent { AgentClient, KeyAgent }
-import @.server { SshServer, SshSession }
+import @.server { SshServer, SshSession, SessionState }
 import @.authorized_keys
 import @.keys
 import @.known_hosts

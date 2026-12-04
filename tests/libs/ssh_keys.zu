@@ -243,6 +243,102 @@ ok(
   ),
 )
 
+section('authorized_keys options')
+
+check(
+  'an IPv4 block',
+  authorized_keys.match_address('10.1.2.3', '10.0.0.0/8'),
+  true,
+)
+check(
+  'outside it',
+  authorized_keys.match_address('11.1.2.3', '10.0.0.0/8'),
+  false,
+)
+check(
+  'an IPv6 block',
+  authorized_keys.match_address('2001:db8::7', '2001:db8::/32'),
+  true,
+)
+check(
+  'IPv4 is not in an IPv6 block',
+  authorized_keys.match_address('10.1.2.3', '::/0'),
+  false,
+)
+check(
+  'a negated block wins',
+  authorized_keys.match_address('10.1.2.3', '10.0.0.0/8,!10.1.0.0/16'),
+  false,
+)
+check(
+  'a pattern',
+  authorized_keys.match_address('192.168.1.20', '192.168.1.*'),
+  true,
+)
+check(
+  'from= takes blocks',
+  authorized_keys
+      .parse('from="10.0.0.0/8" ${read('ed25519.pub')}')[0]
+      .admits('10.9.9.9', nil, nil),
+  true,
+)
+
+var listen = authorized_keys.parse(
+  'permitlisten="localhost:8080",permitlisten="9000" ${read('ed25519.pub')}',
+)[0]
+
+check(
+  'permitlisten on its host and port',
+  listen.permits_listen('localhost', 8080),
+  true,
+)
+check('on another port', listen.permits_listen('localhost', 8081), false)
+check(
+  'a port with no host, on any address',
+  listen.permits_listen('0.0.0.0', 9000),
+  true,
+)
+check(
+  'restrict without port-forwarding listens nowhere',
+  authorized_keys
+      .parse('restrict ${read('ed25519.pub')}')[0]
+      .permits_listen('', 9000),
+  false,
+)
+
+def problem(name, address) {
+  return authorized_keys.certificate_problem(
+    ssh.parse_public(read(name)).certificate,
+    address,
+  )
+}
+
+check(
+  'force-command is a known option',
+  problem('ada-forced-cert.pub', '127.0.0.1'),
+  nil,
+)
+check(
+  'source-address leaves out other addresses',
+  problem('ada-source-cert.pub', '127.0.0.1'),
+  'the certificate may not be used from 127.0.0.1',
+)
+check('and lets its own in', problem('ada-source-cert.pub', '10.20.30.40'), nil)
+check(
+  'an option nobody knows is a problem',
+  problem('ada-critical-cert.pub', '127.0.0.1'),
+  'the certificate has the critical option made-up@example.com, which this server does not know',
+)
+check(
+  'extensions come from the certificate',
+  ssh
+      .parse_public(read('ada-nopty-cert.pub'))
+      .certificate
+      .extensions
+      .contains('permit-pty'),
+  false,
+)
+
 section('written here')
 
 for type in ['ed25519', 'ecdsa', 'rsa'] {

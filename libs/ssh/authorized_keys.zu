@@ -9,7 +9,7 @@
  *
  * | Option | What it does |
  * | - | - |
- * | `from="pattern,..."` | Only from matching addresses or host names |
+ * | `from="pattern,..."` | Only from matching addresses, CIDR blocks or host names |
  * | `expiry-time="YYYYMMDD[HHMM[SS]]"` | Not after this time, in UTC |
  * | `command="..."` | Run this command, whatever the client asked for |
  * | `restrict` | No forwarding, terminal or `~/.ssh/rc`, unless permitted again below |
@@ -43,11 +43,150 @@
 #! part of the ssh module
 
 import date
+import net
 
 import .known_hosts { match_patterns }
 import .keys { parse_public }
 
-var _SWITCHES = ['pty', 'port-forwarding', 'agent-forwarding', 'x11-forwarding', 'user-rc']
+# The bits of an address, most significant first: 32 for IPv4 and 128
+# for IPv6.
+def _bits(ip) {
+  var parts = ip.to_list()
+  var width = parts.length() == 4 ? 8 : 16
+  var bits = []
+
+  for part in parts {
+    iter var shift = width - 1; shift >= 0; shift-- {
+      bits.append((part >> shift) & 1)
+    }
+  }
+
+  return bits
+}
+
+# Whether `address` is in the block `cidr`, written `address/length`.
+def _in_block(address, cidr: string) {
+  var slash = cidr.index_of('/')
+  var network = nil
+  var length = nil
+
+  catch {
+    network = net.Ip.parse(cidr[0, slash])
+    length = cidr[slash + 1, cidr.length()].to_number()
+  } as error {
+    return false
+  }
+
+  var mine = _bits(address)
+  var theirs = _bits(network)
+
+  if mine.length() != theirs.length() or length < 0 or length > mine.length() {
+    return false
+  }
+
+  return mine[0, length] == theirs[0, length]
+}
+
+/**
+ * Whether `address` matches a comma-separated list of addresses, CIDR
+ * blocks such as `10.0.0.0/8` or `2001:db8::/32`, and patterns with `*`
+ * and `?`, as `from=` and a certificate's `source-address` are
+ * written. An entry starting with `!` excludes the addresses it
+ * matches, whatever else matches them.
+ *
+ * ```zuri
+ * import ssh.authorized_keys
+ *
+ * echo authorized_keys.match_address('10.1.2.3', '10.0.0.0/8')
+ * echo authorized_keys.match_address('10.1.2.3', '10.0.0.0/8,!10.1.0.0/16')
+ * echo authorized_keys.match_address('192.168.1.20', '192.168.1.*')
+ * ```
+ * ```
+ * true
+ * false
+ * true
+ * ```
+ *
+ * @param string address
+ * @param string list
+ * @returns bool
+ */
+def match_address(address: string, list: string) {
+  var ip = nil
+
+  catch {
+    ip = net.Ip.parse(address)
+  } as error {
+    ip = nil
+  }
+
+  var matched = false
+
+  for raw in list.split(',') {
+    var entry = raw.trim()
+    var negated = entry.starts_with('!')
+
+    if negated {
+      entry = entry[1, entry.length()]
+    }
+
+    var hit = entry.contains('/')
+        ? ip != nil and _in_block(ip, entry)
+        : match_patterns(address, entry)
+
+    if hit and negated {
+      return false
+    }
+
+    if hit {
+      matched = true
+    }
+  }
+
+  return matched
+}
+
+/**
+ * The critical options of a user certificate a server knows how to
+ * enforce. A certificate with any other is refused, as OpenSSH
+ * refuses it.
+ *
+ * @type list
+ */
+var CRITICAL_OPTIONS = ['force-command', 'source-address', 'verify-required']
+
+/**
+ * Why a user certificate may not log in from `address`, or `nil` when
+ * it may: an unknown critical option, or a `source-address` the
+ * address is not in.
+ *
+ * @param Certificate certificate
+ * @param string address
+ * @returns ?string
+ */
+def certificate_problem(certificate, address: string) {
+  for name, value in certificate.critical_options {
+    if !CRITICAL_OPTIONS.contains(name) {
+      return 'the certificate has the critical option ${name}, which this server does not know'
+    }
+  }
+
+  var sources = certificate.critical_options.get('source-address', nil)
+
+  if sources != nil and !match_address(address, sources) {
+    return 'the certificate may not be used from ${address}'
+  }
+
+  return nil
+}
+
+var _SWITCHES = [
+  'pty',
+  'port-forwarding',
+  'agent-forwarding',
+  'x11-forwarding',
+  'user-rc',
+]
 
 /**
  * One line of the file: a key and the limits on it.
@@ -127,7 +266,8 @@ class AuthorizedKey {
     if self.options.contains('from') {
       var patterns = self.options.from[0]
 
-      if !match_patterns(address, patterns) and (host == nil or !match_patterns(host, patterns)) {
+      if !match_address(address, patterns) and
+          (host == nil or !match_patterns(host, patterns)) {
         return false
       }
     }
@@ -176,6 +316,46 @@ class AuthorizedKey {
   }
 
   /**
+   * Whether the key may have the server listen on `host` and `port`
+   * for a remote forward, by its `permitlisten` options; anywhere, when
+   * it has none and allows port forwarding.
+   *
+   * @param string host: the address asked for, which may be empty.
+   * @param number port: the port asked for, 0 for any.
+   * @returns bool
+   */
+  permits_listen(host: string, port: number) {
+    if !self.allows('port-forwarding') {
+      return false
+    }
+
+    if !self.options.contains('permitlisten') {
+      return true
+    }
+
+    for allowed in self.options.permitlisten {
+      var colon = allowed.last_index_of(':')
+      var allowed_host = colon < 0
+          ? nil
+          : allowed[0, colon].replace('[', '', false).replace(']', '', false)
+      var allowed_port = colon < 0
+          ? allowed
+          : allowed[colon + 1, allowed.length()]
+      var host_ok = allowed_host == nil or
+          allowed_host == '*' or
+          allowed_host.lower() == host.lower()
+      var port_ok = allowed_port == '*' or
+          (allowed_port.is_number() and allowed_port.to_number() == port)
+
+      if host_ok and port_ok {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  /**
    * The variables `environment` sets.
    *
    * @returns dict
@@ -206,7 +386,10 @@ class AuthorizedKey {
 def _expiry(text: string) {
   var digits = text.trim()
 
-  if !digits.is_number() or (digits.length() != 8 and digits.length() != 12 and digits.length() != 14) {
+  if !digits.is_number() or
+      (digits.length() != 8 and
+          digits.length() != 12 and
+          digits.length() != 14) {
     return nil
   }
 
@@ -234,7 +417,11 @@ def _read_options(line: string) {
   while at < line.length() {
     var name = ''
 
-    while at < line.length() and line[at] != ',' and line[at] != '=' and line[at] != ' ' and line[at] != '\t' {
+    while at < line.length() and
+        line[at] != ',' and
+        line[at] != '=' and
+        line[at] != ' ' and
+        line[at] != '\t' {
       name += line[at]
       at++
     }
@@ -350,12 +537,18 @@ def find(entries: list, key, user: string, address: string) {
     if entry.cert_authority {
       var certificate = key.certificate
 
-      if certificate == nil or certificate.kind != 'user' or !certificate.signature_key.equals(entry.key, true) {
+      if certificate == nil or
+          certificate.kind != 'user' or
+          !certificate.signature_key.equals(entry.key, true) {
         continue
       }
 
-      var names = entry.options.contains('principals') ? entry.options.principals[0].split(',') : [user]
-      var named = certificate.principals.some(@(principal) => names.contains(principal))
+      var names = entry.options.contains('principals')
+          ? entry.options.principals[0].split(',')
+          : [user]
+      var named = certificate.principals.some(
+        @(principal) => names.contains(principal),
+      )
 
       if named and certificate.is_current(nil) and certificate.is_signed() {
         return entry

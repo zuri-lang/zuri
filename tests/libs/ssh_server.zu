@@ -174,6 +174,135 @@ check(
 check('the server served every connection', channel.recv(), 'done')
 task.join(nil)
 
+section('user certificates')
+
+var limited = isolate.channel()
+var limits_task = isolate.spawn(ssh_server_app.limits, limited, 9)
+var limits_port = limited.recv()
+var limits_hosts = known('[127.0.0.1]:${limits_port} ${plain.to_openssh()}')
+var ada_key = file(os.join_paths(fixtures, 'ada')).read()
+
+# Logs in as `user` with the key `ada` and a certificate for it, runs
+# `hello`, and says what came back or what was raised.
+def with_certificate(user, name, options) {
+  var given = {
+    agent: false,
+    key_files: [],
+    keys: [ada_key],
+    certificates: [read(name)],
+    known_hosts: limits_hosts,
+  }
+
+  for key, value in options {
+    given[key] = value
+  }
+
+  var client = nil
+
+  catch {
+    client = ssh.connect('${user}@127.0.0.1:${limits_port}', given)
+
+    var output = client
+        .exec('hello', given.get('exec', nil))
+        .stdout
+        .to_string()
+        .trim()
+
+    client.close()
+
+    return output
+  } as error {
+    if client != nil {
+      client.close()
+    }
+
+    return typeof(error)
+  }
+}
+
+check(
+  'a trusted authority logs in an account its certificate names',
+  with_certificate('ada', 'ada-cert.pub', {}),
+  'ran hello, asked -',
+)
+check(
+  'and no other',
+  with_certificate('carol', 'ada-cert.pub', {}),
+  'AuthenticationError',
+)
+check(
+  'force-command runs in place of what was asked',
+  with_certificate('ada', 'ada-forced-cert.pub', {}),
+  'ran echo forced, asked hello',
+)
+check(
+  'source-address keeps it to those addresses',
+  with_certificate('ada', 'ada-source-cert.pub', {}),
+  'AuthenticationError',
+)
+check(
+  'an unknown critical option refuses it',
+  with_certificate('ada', 'ada-critical-cert.pub', {}),
+  'AuthenticationError',
+)
+check(
+  'without permit-pty there is no terminal',
+  with_certificate('ada', 'ada-nopty-cert.pub', {
+    exec: { pty: true },
+  }),
+  'ChannelError',
+)
+check(
+  'with it there is',
+  with_certificate('ada', 'ada-cert.pub', {
+    exec: { pty: true },
+  }),
+  'ran hello, asked -',
+)
+
+section('limits')
+
+var started = time()
+
+check(
+  'a wrong password is refused',
+  raised(
+    @() => ssh.connect('ada@127.0.0.1:${limits_port}', {
+      agent: false,
+      key_files: [],
+      password: 'wrong',
+      known_hosts: limits_hosts,
+    }),
+  ),
+  'AuthenticationError',
+)
+check('after the delay', time() - started >= 0.2, true)
+
+var busy = ssh.connect('ada@127.0.0.1:${limits_port}', {
+  agent: false,
+  key_files: [],
+  password: 'secret',
+  known_hosts: limits_hosts,
+})
+var first = busy.open_session()
+var second = busy.open_session()
+
+check(
+  'a third session at once is refused',
+  raised(@() => busy.open_session()),
+  'ChannelError',
+)
+second.close()
+check(
+  'one can open once another closes',
+  typeof(busy.open_session()),
+  'Channel',
+)
+busy.close()
+
+check('every connection was served', limited.recv(), 'done')
+limits_task.join(nil)
+
 section('certificates the server takes')
 
 var server = ssh.SshServer({ port: 0 })

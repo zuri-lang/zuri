@@ -49,7 +49,7 @@ import net.unix
 import os
 
 import .agent { AgentClient }
-import .authorized_keys { AuthorizedKey }
+import .authorized_keys { AuthorizedKey, certificate_problem }
 import .ciphers { CIPHERS, MACS }
 import .connection { Channel, Connection, OPEN_FAILURES }
 import .errors {
@@ -92,6 +92,16 @@ var _WINDOWS_ENVIRONMENT = [
   'PROCESSOR_ARCHITECTURE',
   'TZ',
 ]
+
+# What a user certificate must carry, as an extension, for a session to
+# have each thing `SshSession.allows()` asks about.
+var _CERT_EXTENSIONS = {
+  pty: 'permit-pty',
+  'port-forwarding': 'permit-port-forwarding',
+  'agent-forwarding': 'permit-agent-forwarding',
+  'x11-forwarding': 'permit-X11-forwarding',
+  'user-rc': 'permit-user-rc',
+}
 
 # The channel a server opens to reach a client's forwarded agent, and
 # the request a client makes to forward it.
@@ -148,6 +158,14 @@ class SshSession {
      * @type bool
      */
     self.agent_forwarded = false
+
+    /**
+     * The command every session runs, whatever the client asks for:
+     * from the `authorized_keys` line's `command`, or the certificate's
+     * `force-command`.
+     * @type ?string
+     */
+    self.forced_command = nil
   }
 
   /**
@@ -176,7 +194,17 @@ class SshSession {
    * @returns bool
    */
   allows(what: string) {
-    return self.authorized == nil or self.authorized.allows(what)
+    if self.authorized != nil and !self.authorized.allows(what) {
+      return false
+    }
+
+    var certificate = self.key == nil ? nil : self.key.certificate
+
+    if certificate != nil and _CERT_EXTENSIONS.contains(what) {
+      return certificate.extensions.contains(_CERT_EXTENSIONS[what])
+    }
+
+    return true
   }
 
   to_string() {
@@ -189,19 +217,47 @@ class SshSession {
 }
 
 /**
- * What a session channel carries: a command, a shell or a subsystem,
- * with the terminal and variables asked for before it started.
+ * What a session channel has asked for before its command, shell or
+ * subsystem started: a terminal and variables. Handlers get the
+ * `Channel`, and this is its `channel.state.session`.
  *
- * Handlers get the `Channel` itself; this is on `channel.state.session`.
- *
- * @internal
+ * @printable
  */
-class _SessionState {
+class SessionState {
+
   @new() {
+    /**
+     * The terminal asked for, as `term`, `cols` and `rows`, or `nil`.
+     * @type ?dict
+     */
     self.pty = nil
+
+    /**
+     * The variables the client set that `accept_env` allows, and
+     * `SSH_ORIGINAL_COMMAND` when a command is forced.
+     * @type dict
+     */
     self.env = {}
+
+    /**
+     * The process running for the channel, with `run_commands`.
+     * @type ?Process
+     */
     self.process = nil
+
+    /**
+     * Whether a command, shell or subsystem has started.
+     * @type bool
+     */
     self.started = false
+  }
+
+  to_string() {
+    return '<SessionState${self.started ? ' started' : ''}>'
+  }
+
+  @to_string() {
+    return self.to_string()
   }
 }
 
@@ -218,6 +274,10 @@ class _SessionState {
  * | `login_grace` | `120000` | Milliseconds a client has to log in |
  * | `idle_timeout` | none | Milliseconds a logged-in connection may stay silent |
  * | `max_auth_tries` | `6` | Failed attempts before the connection is dropped |
+ * | `login_delay` | `1000` | Milliseconds to wait before answering a wrong password or keyboard-interactive answer |
+ * | `trusted_user_ca_keys` | none | Authorities, as `PublicKey` objects or their text, whose user certificates log in any account the certificate names, as OpenSSH's `TrustedUserCAKeys` |
+ * | `max_sessions` | `10` | Session channels open at once on one connection |
+ * | `max_channels` | `100` | Channels of every kind open at once on one connection |
  * | `run_commands` | `false` | Run `exec` and `shell` requests as processes, as the server's own user |
  * | `shell` | `$SHELL` or `/bin/sh` | The shell for `run_commands` |
  * | `accept_env` | `LANG`, `LC_*` | Variables a client may set |
@@ -242,6 +302,12 @@ class SshServer {
     self.login_grace = given.get('login_grace', 120000)
     self.idle_timeout = given.get('idle_timeout', nil)
     self.max_auth_tries = given.get('max_auth_tries', _MAX_AUTH_TRIES)
+    self.login_delay = given.get('login_delay', 1000)
+    self.max_sessions = given.get('max_sessions', 10)
+    self.max_channels = given.get('max_channels', 100)
+    self.trusted_user_ca_keys = given
+        .get('trusted_user_ca_keys', [])
+        .map(@(key) => is_string(key) ? parse_public(key) : key)
     self.run_commands = given.get('run_commands', false)
     self.shell = given.get('shell', nil) or
         os.get_env('SHELL', nil) or
@@ -374,6 +440,11 @@ class SshServer {
    * Called with the session, the channel and the command for each
    * `exec` request. The handler writes the output to the channel and
    * calls `channel.exit()`.
+   *
+   * When the key or certificate the client logged in with forces a
+   * command, the handler gets that command for every `exec`, `shell`
+   * and `subsystem` request, and the one the client asked for is in
+   * `channel.state.session.env.SSH_ORIGINAL_COMMAND`.
    *
    * @param function(3) handler
    * @returns SshServer itself.
@@ -667,7 +738,7 @@ class SshServer {
   _methods() {
     var methods = []
 
-    if self._on_publickey != nil {
+    if self._on_publickey != nil or !self.trusted_user_ca_keys.is_empty() {
       methods.append('publickey')
     }
 
@@ -744,7 +815,7 @@ class SshServer {
       catch {
         if (method == 'publickey' or
                 method == 'publickey-hostbound-v00@openssh.com') and
-            self._on_publickey != nil {
+            self._methods().contains('publickey') {
           outcome = self._publickey(
             session,
             reader,
@@ -785,6 +856,13 @@ class SshServer {
         failures++
       }
 
+      # A wrong password costs a guesser time; a key that is refused
+      # does not, since a client offers each of its keys in turn.
+      if (method == 'password' or method == 'keyboard-interactive') and
+          self.login_delay > 0 {
+        os.sleep(self.login_delay / 1000)
+      }
+
       if failures >= self.max_auth_tries {
         transport.disconnect(14, 'too many authentication failures')
 
@@ -819,12 +897,52 @@ class SshServer {
       return false
     }
 
-    var decide = self._on_publickey
-    var verdict = decide(session, key)
+    var verdict = self._trusted(session, key)
+
+    if verdict != true and self._on_publickey != nil {
+      var decide = self._on_publickey
+
+      verdict = decide(session, key)
+    }
+
     var allowed = verdict == true or instance_of(verdict, AuthorizedKey)
 
     if !allowed {
       return false
+    }
+
+    # A certificate's own limits hold however it was accepted.
+    var forced = instance_of(verdict, AuthorizedKey) ? verdict.command : nil
+
+    if key.certificate != nil {
+      var problem = certificate_problem(key.certificate, session.peer)
+
+      if problem != nil {
+        self._report(AuthenticationError(problem, nil), session)
+
+        return false
+      }
+
+      var from_certificate = key.certificate.critical_options.get(
+        'force-command',
+        nil,
+      )
+
+      if from_certificate != nil {
+        if forced != nil and forced != from_certificate {
+          self._report(
+            AuthenticationError(
+              'the certificate and the authorized_keys line force different commands',
+              nil,
+            ),
+            session,
+          )
+
+          return false
+        }
+
+        forced = from_certificate
+      }
     }
 
     if !signed {
@@ -848,12 +966,31 @@ class SshServer {
     }
 
     session.key = key
+    session.forced_command = forced
 
     if instance_of(verdict, AuthorizedKey) {
       session.authorized = verdict
     }
 
     return true
+  }
+
+  # Whether `key` is a user certificate from one of the trusted
+  # authorities, current, and naming the account.
+  _trusted(session, key) {
+    var certificate = key.certificate
+
+    if certificate == nil or
+        certificate.kind != 'user' or
+        !self.trusted_user_ca_keys.some(
+          @(authority) => authority.equals(certificate.signature_key, true),
+        ) {
+      return false
+    }
+
+    return certificate.principals.contains(session.username) and
+        certificate.is_current(nil) and
+        certificate.is_signed()
   }
 
   _password(session, reader) {
@@ -946,6 +1083,11 @@ class SshServer {
       var address = reader.text()
       var port = reader.uint32()
 
+      if session.authorized != nil and
+          !session.authorized.permits_listen(address, port) {
+        return false
+      }
+
       return session.state.loop.listen(address, port)
     }
 
@@ -960,8 +1102,28 @@ class SshServer {
   }
 
   _open(session, type: string, channel, reader) {
+    var open = session.connection.channels().filter(
+      @(one) => one != channel and !one.closed,
+    )
+
+    if open.length() >= self.max_channels {
+      return {
+        reason: OPEN_FAILURES.resource_shortage,
+        message: 'too many channels are open',
+      }
+    }
+
+    if type == 'session' and
+        open.filter(@(one) => one.type == 'session').length() >=
+            self.max_sessions {
+      return {
+        reason: OPEN_FAILURES.resource_shortage,
+        message: 'too many sessions are open',
+      }
+    }
+
     if type == 'session' {
-      channel.state.session = _SessionState()
+      channel.state.session = SessionState()
       channel.on_request(@(opened, name, want_reply, request) {
         catch {
           return self._request(session, opened, name, request)
@@ -1103,7 +1265,7 @@ class SshServer {
       return false
     }
 
-    var forced = session.authorized != nil ? session.authorized.command : nil
+    var forced = session.forced_command
 
     if name == 'exec' {
       var command = reader.text()
@@ -1113,27 +1275,17 @@ class SshServer {
       if forced != nil {
         state.env.SSH_ORIGINAL_COMMAND = command
 
-        return self._start(session, channel, forced)
+        return self._command(session, channel, forced)
       }
 
-      if self._on_exec != nil {
-        self._defer(session, channel, @() {
-          var handler = self._on_exec
-
-          handler(session, channel, command)
-        })
-
-        return true
-      }
-
-      return self.run_commands and self._start(session, channel, command)
+      return self._command(session, channel, command)
     }
 
     if name == 'shell' {
       state.started = true
 
       if forced != nil {
-        return self._start(session, channel, forced)
+        return self._command(session, channel, forced)
       }
 
       if self._on_shell != nil {
@@ -1156,7 +1308,7 @@ class SshServer {
         state.started = true
         state.env.SSH_ORIGINAL_COMMAND = subsystem
 
-        return self._start(session, channel, forced)
+        return self._command(session, channel, forced)
       }
 
       if !self._subsystems.contains(subsystem) {
@@ -1173,6 +1325,23 @@ class SshServer {
     }
 
     return false
+  }
+
+  # A command goes to the `on_exec` handler when there is one, and runs
+  # as a process when `run_commands` is set. A forced command takes the
+  # same way, with the client's own in `SSH_ORIGINAL_COMMAND`.
+  _command(session, channel, command: string) {
+    if self._on_exec != nil {
+      self._defer(session, channel, @() {
+        var handler = self._on_exec
+
+        handler(session, channel, command)
+      })
+
+      return true
+    }
+
+    return self.run_commands and self._start(session, channel, command)
   }
 
   # A handler runs after the request's reply has gone out, so the client
@@ -1196,7 +1365,7 @@ class SshServer {
   # Runs a command, or the shell, as a process, on a terminal when one
   # was asked for.
   _start(session, channel, command: ?string) {
-    if !self.run_commands and command == nil {
+    if !self.run_commands {
       return false
     }
 

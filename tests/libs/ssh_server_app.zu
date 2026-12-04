@@ -96,3 +96,35 @@ def forwarding(channel, rounds) {
 
   channel.send('done')
 }
+
+/**
+ * A server that trusts the user certificate authority `ca.pub`, waits
+ * after a wrong password, and allows two sessions at a time. Its
+ * `exec` handler says what it ran and what the client asked for.
+ */
+def limits(channel, rounds) {
+  var server = ssh.SshServer({
+    port: 0,
+    host_keys: [ssh.load_private(_read('host_ed25519'), nil)],
+    trusted_user_ca_keys: [_read('ca.pub')],
+    login_delay: 200,
+    max_sessions: 2,
+  })
+
+  server.on_password(@(session, password) => password == 'secret')
+  server.on_exec(@(session, channel, command) {
+    var asked = channel.state.session.env.get('SSH_ORIGINAL_COMMAND', '-')
+
+    channel.write('ran ${command}, asked ${asked}\n')
+    channel.exit(0)
+  })
+
+  server.bind()
+  channel.send(server.address().port())
+
+  iter var i = 0; i < rounds; i++ {
+    server.accept()
+  }
+
+  channel.send('done')
+}
