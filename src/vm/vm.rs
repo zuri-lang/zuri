@@ -55,6 +55,10 @@ const MAX_DEOPT_REENTRANCY: u32 = 64;
 const TIERUP_RECHECK: u32 = 1024;
 
 const MAX_JIT_INVALIDATIONS: u32 = 3;
+/// How many times a young closure is entered interpreted before it is
+/// relocated so its compiled code can run: see
+/// `VM::declines_young_entry`.
+const YOUNG_CLOSURE_ENTRIES: u32 = 64;
 /// How many calls deep the optimizing tier's feedback follows callees.
 const TIER2_CALLEE_DEPTH: usize = crate::jit::ir::build::MAX_INLINE_DEPTH;
 /// How much callee bytecode one compile's feedback covers, twice what the
@@ -3884,7 +3888,9 @@ impl VM {
       .set(proto.jit.call_count.get().saturating_add(1));
     self.record_call_feedback(proto);
     let proto_value = closure_val.as_closure().function;
-    if let Some(entry) = self.tiered_entry(proto, proto_value) {
+    if let Some(entry) = self.tiered_entry(proto, proto_value)
+      && !self.declines_young_entry(closure_val)
+    {
       return self.invoke_compiled(entry, closure_val, -1);
     }
     self.run_until(stop_depth)
@@ -4162,6 +4168,40 @@ impl VM {
     let new_val = self.pinned(mark);
     self.unpin(mark);
     new_val
+  }
+
+  /// Whether this call should run `closure_val` interpreted rather than
+  /// enter its compiled code.
+  ///
+  /// Compiled code needs its closure to stay put for the whole call, and
+  /// a young closure can only be made to by a minor collection that
+  /// promotes everything (`relocate_for_compiled_entry`), which walks
+  /// every remembered object in full. A closure made for one call, such
+  /// as a callback built inside a function and handed to `list.map`,
+  /// would pay for that collection on every call of the function, at a
+  /// cost that grows with whatever large lists the program is filling.
+  /// So a young closure runs interpreted until the same closure has been
+  /// entered `YOUNG_CLOSURE_ENTRIES` times. One called that often is
+  /// worth relocating, and a loop inside it reaches compiled code
+  /// sooner, through on-stack replacement, which relocates it then.
+  #[inline]
+  pub(crate) fn declines_young_entry(&self, closure_val: Value) -> bool {
+    Heap::is_young(closure_val.as_obj()) && Self::counts_young_entry(closure_val)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn counts_young_entry(closure_val: Value) -> bool {
+    let jit = &closure_val.as_closure().function.as_func().jit;
+    let bits = closure_val.to_bits();
+    if jit.young_closure.get() != bits {
+      jit.young_closure.set(bits);
+      jit.young_entries.set(1);
+      return true;
+    }
+    let entries = jit.young_entries.get().saturating_add(1);
+    jit.young_entries.set(entries);
+    entries <= YOUNG_CLOSURE_ENTRIES
   }
 
   /// Runs the current top frame as compiled machine code from `osr_id`
@@ -5350,7 +5390,9 @@ impl VM {
             .call_count
             .set(callee_fn.jit.call_count.get().saturating_add(1));
           self.record_call_feedback(callee_fn);
-          if let Some(entry) = self.tiered_entry(callee_fn, callee_closure.function) {
+          if let Some(entry) = self.tiered_entry(callee_fn, callee_closure.function)
+            && !self.declines_young_entry(callee)
+          {
             let ret = self.invoke_compiled(entry, callee, -1)?;
             self.set_reg(base, dst, ret);
           }
@@ -5443,7 +5485,9 @@ impl VM {
         .call_count
         .set(callee_fn.jit.call_count.get().saturating_add(1));
       self.record_call_feedback(callee_fn);
-      if let Some(entry) = self.tiered_entry(callee_fn, callee_closure.function) {
+      if let Some(entry) = self.tiered_entry(callee_fn, callee_closure.function)
+        && !self.declines_young_entry(callee)
+      {
         let ret = self.invoke_compiled(entry, callee, -1)?;
         self.set_reg(base, dst, ret);
       }

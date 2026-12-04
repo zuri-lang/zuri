@@ -1271,6 +1271,12 @@ pub struct JitInfo {
   /// Where tier 2 stands for this function; one of the `TIER2_*`
   /// constants.
   pub tier2: Cell<u8>,
+  /// The last young closure of this prototype that a call ran
+  /// interpreted instead of entering its compiled code, and how many
+  /// times that same closure has been entered since: see
+  /// `VM::declines_young_entry`.
+  pub young_closure: Cell<u64>,
+  pub young_entries: Cell<u32>,
 }
 
 /// Tier 2 has not been asked for, or its code was thrown away and the
@@ -1316,6 +1322,8 @@ impl JitInfo {
       feedback_samples: Cell::new(0),
       global_slot_cache: vec![Cell::new(-1i64); code_len].into_boxed_slice(),
       frame_registers: Cell::new(0),
+      young_closure: Cell::new(0),
+      young_entries: Cell::new(0),
     }
   }
 }
