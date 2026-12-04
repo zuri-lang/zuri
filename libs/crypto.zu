@@ -255,29 +255,36 @@ var aes_gcm = _AesGcm()
 class _AesCbc {
 
   /**
-   * Encrypts plaintext with AES-CBC and PKCS#7 padding.
+   * Encrypts plaintext with AES-CBC, adding PKCS#7 padding unless
+   * `padding` is `false`.
    *
    * @param bytes key 16, 24, or 32 bytes.
    * @param bytes iv Exactly 16 bytes.
    * @param bytes plaintext
+   * @param ?bool padding `true` by default. With `false`, the plaintext
+   *    must be a multiple of 16 bytes, for formats that pad it
+   *    themselves, such as PuTTY's key files.
    * @return bytes
    * @throws CryptoError
    */
-  encrypt(key, iv, plaintext) {
-    return _crypto.aes_cbc_encrypt(key, iv, plaintext)
+  encrypt(key, iv, plaintext, padding: ?bool) {
+    return _crypto.aes_cbc_encrypt(key, iv, plaintext, padding)
   }
 
   /**
-   * Decrypts AES-CBC ciphertext and strips PKCS#7 padding.
+   * Decrypts AES-CBC ciphertext, removing PKCS#7 padding unless
+   * `padding` is `false`.
    *
    * @param bytes key The same key used to encrypt.
    * @param bytes iv The same IV used to encrypt.
    * @param bytes ciphertext
+   * @param ?bool padding `true` by default. With `false`, nothing is
+   *    removed, and the ciphertext must be a multiple of 16 bytes.
    * @return bytes
    * @throws CryptoError
    */
-  decrypt(key, iv, ciphertext) {
-    return _crypto.aes_cbc_decrypt(key, iv, ciphertext)
+  decrypt(key, iv, ciphertext, padding: ?bool) {
+    return _crypto.aes_cbc_decrypt(key, iv, ciphertext, padding)
   }
 }
 

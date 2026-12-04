@@ -27,6 +27,7 @@
  *   14. Error / invalid-argument handling
  */
 
+import convert
 import crypto
 
 # ---------------------------------------------------------------------------
@@ -240,6 +241,28 @@ var cbc_block_rt = crypto.aes_cbc.decrypt(cbc_key, cbc_iv, cbc_block_ct)
 assert bytes_equal(cbc_block_rt, cbc_block_pt),
     'AES-CBC must handle plaintext exactly one block long'
 ok('plaintext == one block (PKCS#7 full-block padding)')
+
+# NIST SP 800-38A, F.2.1 and F.2.2: CBC-AES128 without padding
+var nist_key = convert.hex_to_bytes('2b7e151628aed2a6abf7158809cf4f3c')
+var nist_iv = convert.hex_to_bytes('000102030405060708090a0b0c0d0e0f')
+var nist_pt = convert.hex_to_bytes(
+  '6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51',
+)
+var nist_ct = crypto.aes_cbc.encrypt(nist_key, nist_iv, nist_pt, false)
+
+assert convert.bytes_to_hex(nist_ct) ==
+    '7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2',
+    'AES-CBC without padding must match the NIST vector'
+assert bytes_equal(
+  crypto.aes_cbc.decrypt(nist_key, nist_iv, nist_ct, false),
+  nist_pt,
+),
+    'AES-CBC without padding must decrypt the NIST vector'
+assert raises(@() {
+  crypto.aes_cbc.encrypt(nist_key, nist_iv, 'abc'.to_bytes(), false)
+}),
+    'AES-CBC without padding must refuse data that is not whole blocks'
+ok('padding: false (NIST SP 800-38A CBC-AES128)')
 
 # ===========================================================================
 # 4. ChaCha20-Poly1305

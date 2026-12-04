@@ -24,7 +24,8 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::{
   Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
 };
-use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::block_padding::{NoPadding, Padding, Pkcs7};
+use cbc::cipher::consts::U16;
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use ecdsa::signature::{Signer as EcdsaSigner, Verifier as EcdsaVerifier};
 use ed25519_dalek::pkcs8::{
@@ -41,7 +42,7 @@ use sha2::{Sha256, Sha384, Sha512};
 
 use crate::builtins::enforce::ArgType;
 use crate::modules::crypto_util as util;
-use crate::modules::{BuiltinModuleDef, native};
+use crate::modules::{BuiltinModuleDef, native, optional_bool};
 use crate::vm::object::ZuriContext;
 use crate::vm::value::Value;
 use crate::vm::vm::VM;
@@ -73,11 +74,11 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
     // AES-CBC
     (
       "aes_cbc_encrypt",
-      native(vm, "aes_cbc_encrypt", 3, false, aes_cbc_encrypt_fn),
+      native(vm, "aes_cbc_encrypt", 3, true, aes_cbc_encrypt_fn),
     ),
     (
       "aes_cbc_decrypt",
-      native(vm, "aes_cbc_decrypt", 3, false, aes_cbc_decrypt_fn),
+      native(vm, "aes_cbc_decrypt", 3, true, aes_cbc_decrypt_fn),
     ),
     // ChaCha20-Poly1305
     (
@@ -446,7 +447,11 @@ fn aes_gcm_decrypt_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
 /// least one full block of padding is always added), decryption can
 /// reuse the ciphertext's own length as an upper bound (padding removal
 /// only ever shrinks it).
-fn aes_cbc_encrypt_bytes(key: &[u8], iv: &[u8], pt: &[u8]) -> Result<Vec<u8>, String> {
+fn aes_cbc_encrypt_bytes<P: Padding<U16>>(
+  key: &[u8],
+  iv: &[u8],
+  pt: &[u8],
+) -> Result<Vec<u8>, String> {
   use aes::{Aes128, Aes192, Aes256};
   use cbc::Encryptor;
 
@@ -462,17 +467,17 @@ fn aes_cbc_encrypt_bytes(key: &[u8], iv: &[u8], pt: &[u8]) -> Result<Vec<u8>, St
   let ct_len = match key.len() {
     16 => Encryptor::<Aes128>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .encrypt_padded_mut::<Pkcs7>(&mut buf, pt.len())
+      .encrypt_padded_mut::<P>(&mut buf, pt.len())
       .map_err(|_| pad_err())?
       .len(),
     24 => Encryptor::<Aes192>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .encrypt_padded_mut::<Pkcs7>(&mut buf, pt.len())
+      .encrypt_padded_mut::<P>(&mut buf, pt.len())
       .map_err(|_| pad_err())?
       .len(),
     32 => Encryptor::<Aes256>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .encrypt_padded_mut::<Pkcs7>(&mut buf, pt.len())
+      .encrypt_padded_mut::<P>(&mut buf, pt.len())
       .map_err(|_| pad_err())?
       .len(),
     n => {
@@ -486,7 +491,11 @@ fn aes_cbc_encrypt_bytes(key: &[u8], iv: &[u8], pt: &[u8]) -> Result<Vec<u8>, St
   Ok(buf)
 }
 
-fn aes_cbc_decrypt_bytes(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, String> {
+fn aes_cbc_decrypt_bytes<P: Padding<U16>>(
+  key: &[u8],
+  iv: &[u8],
+  ct: &[u8],
+) -> Result<Vec<u8>, String> {
   use aes::{Aes128, Aes192, Aes256};
   use cbc::Decryptor;
 
@@ -499,17 +508,17 @@ fn aes_cbc_decrypt_bytes(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, St
   let pt_len = match key.len() {
     16 => Decryptor::<Aes128>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .decrypt_padded_mut::<Pkcs7>(&mut buf)
+      .decrypt_padded_mut::<P>(&mut buf)
       .map_err(|_| fail())?
       .len(),
     24 => Decryptor::<Aes192>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .decrypt_padded_mut::<Pkcs7>(&mut buf)
+      .decrypt_padded_mut::<P>(&mut buf)
       .map_err(|_| fail())?
       .len(),
     32 => Decryptor::<Aes256>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .decrypt_padded_mut::<Pkcs7>(&mut buf)
+      .decrypt_padded_mut::<P>(&mut buf)
       .map_err(|_| fail())?
       .len(),
     n => {
@@ -523,27 +532,57 @@ fn aes_cbc_decrypt_bytes(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, St
   Ok(buf)
 }
 
+/// The optional fourth argument says whether PKCS#7 padding is added on
+/// encryption and removed on decryption. Without it the data must be a
+/// whole number of blocks, as in formats that pad it themselves.
+fn aes_cbc_padding(ctx: &ZuriContext, length: usize) -> Result<bool, String> {
+  let padded = optional_bool(ctx, 3, true)?;
+
+  if !padded && length % 16 != 0 {
+    return Err(format!(
+      "aes_cbc: without padding the data must be a multiple of 16 bytes, got {}",
+      length
+    ));
+  }
+
+  Ok(padded)
+}
+
 fn aes_cbc_encrypt_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_count!(ctx, 3);
+  enforce_arg_range!(ctx, 3, 4);
   enforce_arg_type!(ctx, 0, ArgType::Bytes);
   enforce_arg_type!(ctx, 1, ArgType::Bytes);
   enforce_arg_type!(ctx, 2, ArgType::Bytes);
 
   let key = ctx.args[0].as_bytes();
   let iv = ctx.args[1].as_bytes();
-  let ct = ctx.args[2].with_bytes(|pt| aes_cbc_encrypt_bytes(&key, &iv, pt))?;
+  let padded = aes_cbc_padding(ctx, ctx.args[2].as_bytes().len())?;
+  let ct = ctx.args[2].with_bytes(|pt| {
+    if padded {
+      aes_cbc_encrypt_bytes::<Pkcs7>(&key, &iv, pt)
+    } else {
+      aes_cbc_encrypt_bytes::<NoPadding>(&key, &iv, pt)
+    }
+  })?;
   Ok(ctx.heap().alloc_bytes(ct))
 }
 
 fn aes_cbc_decrypt_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_count!(ctx, 3);
+  enforce_arg_range!(ctx, 3, 4);
   enforce_arg_type!(ctx, 0, ArgType::Bytes);
   enforce_arg_type!(ctx, 1, ArgType::Bytes);
   enforce_arg_type!(ctx, 2, ArgType::Bytes);
 
   let key = ctx.args[0].as_bytes();
   let iv = ctx.args[1].as_bytes();
-  let pt = ctx.args[2].with_bytes(|ct| aes_cbc_decrypt_bytes(&key, &iv, ct))?;
+  let padded = aes_cbc_padding(ctx, ctx.args[2].as_bytes().len())?;
+  let pt = ctx.args[2].with_bytes(|ct| {
+    if padded {
+      aes_cbc_decrypt_bytes::<Pkcs7>(&key, &iv, ct)
+    } else {
+      aes_cbc_decrypt_bytes::<NoPadding>(&key, &iv, ct)
+    }
+  })?;
   Ok(ctx.heap().alloc_bytes(pt))
 }
 
