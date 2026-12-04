@@ -195,6 +195,7 @@ class SshClient {
     self.method = settings.method
     self._settings = settings
     self._agent = settings.get('agent', nil)
+    self._own_agent = settings.get('own_agent', false)
     self._forwards = {}
     self._jump = settings.get('jump', nil)
 
@@ -326,7 +327,10 @@ class SshClient {
     }
 
     port = port or 22
-    username = username or os.user_name()
+    username = username or
+        os.get_env('USER', nil) or
+        os.get_env('USERNAME', nil) or
+        os.get_env('LOGNAME', nil)
 
     var timeout = given.get('timeout', 30000)
     var hosts = SshClient.known_hosts(given)
@@ -340,15 +344,24 @@ class SshClient {
       macs: given.get('macs', nil) or MACS,
       host_key_algorithms:
           given.get('host_key_algorithms', nil) or
-          SshClient.host_key_order(host, port, hosts, given.get('host_key', nil)),
+          SshClient.host_key_order(
+            host,
+            port,
+            hosts,
+            given.get('host_key', nil),
+          ),
       compression: given.get('compression', false),
       verify_host_key: @(key) => SshClient.verify_host(host, port, key, given),
     })
 
+    # An agent the client connects to itself is closed with it. One the
+    # caller passed in stays open.
+    var agent = nil
+    var own_agent = !instance_of(given.get('agent', nil), AgentClient)
+
     catch {
       transport.start()
-
-      var agent = SshClient.find_agent(given)
+      agent = SshClient.find_agent(given)
       var keys = given.get('keys', []).clone()
 
       for path in given.get('key_files', nil) or
@@ -389,11 +402,17 @@ class SshClient {
         username,
         method,
         agent,
+        own_agent,
         forward_agent: given.get('forward_agent', false),
         jump: given.get('jump_client', nil),
       })
     } as error {
       transport.close()
+
+      if own_agent and agent != nil {
+        agent.close()
+      }
+
       raise error
     }
   }
@@ -592,7 +611,12 @@ class SshClient {
     # A certificate no authority vouches for is recorded as the plain key
     # it certifies, as OpenSSH records it.
     if check == 'accept-new' {
-      hosts.add(host, port, key.certificate != nil ? key.certificate.key : key, true)
+      hosts.add(
+        host,
+        port,
+        key.certificate != nil ? key.certificate.key : key,
+        true,
+      )
 
       if hosts.path != nil {
         hosts.save()
@@ -984,6 +1008,14 @@ class SshClient {
    */
   close() {
     self.transport.disconnect(11, 'closed by the client')
+
+    if self._own_agent and self._agent != nil {
+      catch {
+        self._agent.close()
+      } as error {
+        # The agent has gone already.
+      }
+    }
 
     if self._jump != nil {
       self._jump.close()
