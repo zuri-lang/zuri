@@ -1,0 +1,58 @@
+# @platform: windows
+#
+# A round trip through a real Windows named pipe: PowerShell serves a
+# pipe that echoes five bytes back, and a `PipeStream` connects to it.
+#
+# Gated to Windows: named pipes of this kind exist nowhere else.
+
+import net
+import os
+
+var name = '\\\\.\\pipe\\zuri-net-pipe-test-${os.pid()}'
+var server = os.spawn(
+  'powershell',
+  [
+    '-NoProfile',
+    '-Command',
+    "$p = New-Object System.IO.Pipes.NamedPipeServerStream('zuri-net-pipe-test-${os.pid()}', [System.IO.Pipes.PipeDirection]::InOut); " +
+        '$p.WaitForConnection(); ' +
+        '$b = New-Object byte[] 5; ' +
+        '$n = $p.Read($b, 0, 5); ' +
+        '$p.Write($b, 0, $n); ' +
+        '$p.Flush(); ' +
+        '$p.WaitForPipeDrain(); ' +
+        '$p.Dispose()',
+  ],
+  { stdout: 'null', stderr: 'null' },
+)
+
+# PowerShell takes a while to start, and the pipe only exists once it
+# has.
+var pipe = net.PipeStream()
+var waited = 0
+
+while !pipe.is_connected() {
+  catch {
+    pipe.connect(name, nil)
+  } as error {
+    if waited > 30000 {
+      raise error
+    }
+
+    os.sleep(0.1)
+    waited += 100
+  }
+}
+
+pipe.write_all('hello'.to_bytes())
+
+var echoed = bytes(0)
+
+while echoed.length() < 5 {
+  echoed.extend(pipe.read(5 - echoed.length()))
+}
+
+echo echoed.to_string()
+echo pipe.read(1).length()
+pipe.close()
+server.wait(nil)

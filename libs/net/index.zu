@@ -8,6 +8,8 @@
  * - `UdpSocket` communicates over UDP.
  * - `UnixStream` communicates over a Unix domain socket, which is a
  *   path on the filesystem instead of an address on the network.
+ * - `PipeStream` connects to a Windows named pipe, where Windows
+ *   services take local connections.
  * - `Ip` parses, formats and classifies IP addresses.
  * - `SocketAddr` combines an IP address with a port.
  * - `net.tls` wraps a `TcpStream` in Transport Layer Security.
@@ -23,6 +25,8 @@
 import @.tcp { * }
 import @.udp { * }
 import @.unix { * }
+import @.pipe { PipeStream }
+import @.pipe
 import @.ip { * }
 import @.addr { * }
 import @.poll { * }

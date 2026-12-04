@@ -20,9 +20,10 @@
  * }
  * ```
  *
- * Agents are reached through the Unix socket named by `SSH_AUTH_SOCK`.
- * On Windows, OpenSSH's agent listens on a named pipe instead, which
- * this module does not open.
+ * Agents are reached through the Unix socket `SSH_AUTH_SOCK` names. On
+ * Windows, where OpenSSH's agent listens on the named pipe
+ * `\\.\pipe\openssh-ssh-agent`, that pipe is used when
+ * `SSH_AUTH_SOCK` is not set, and `SSH_AUTH_SOCK` may name a pipe too.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
@@ -57,6 +58,37 @@ var _RSA_SHA512 = 4
 
 # The longest message either side accepts, as OpenSSH's agent does.
 var _MAX_MESSAGE = 262144
+
+/**
+ * The pipe OpenSSH's agent for Windows listens on.
+ *
+ * @type string
+ */
+var WINDOWS_AGENT = '\\\\.\\pipe\\openssh-ssh-agent'
+
+/**
+ * Whether `path` names a Windows named pipe, as `\\.\pipe\name` or
+ * with forward slashes, rather than a Unix socket.
+ *
+ * ```zuri
+ * import ssh.agent
+ *
+ * echo agent.is_pipe('//./pipe/openssh-ssh-agent')
+ * echo agent.is_pipe('/tmp/ssh-XXXXXX/agent.123')
+ * ```
+ * ```
+ * true
+ * false
+ * ```
+ *
+ * @param string path
+ * @returns bool
+ */
+def is_pipe(path: string) {
+  var normal = path.replace('/', '\\', false).lower()
+
+  return normal.starts_with('\\\\') and normal.contains('\\pipe\\')
+}
 
 def _read_message(stream) {
   var header = _read_exact(stream, 4)
@@ -118,22 +150,34 @@ class AgentClient {
 
   /**
    * Connects to the agent at `path`, or the one `SSH_AUTH_SOCK` names.
+   * On Windows, with neither, it connects to OpenSSH's agent on the
+   * pipe `\\.\pipe\openssh-ssh-agent`. A path that names a pipe is
+   * opened as one.
    *
-   * @param ?string path
+   * @param ?string path: a Unix socket's path, or a pipe's name.
    * @returns AgentClient
    * @throws AgentError if no agent is running.
    */
   static connect(path: ?string) {
     var socket_path = path or os.get_env('SSH_AUTH_SOCK', nil)
 
+    if (socket_path == nil or socket_path == '') and os.platform == 'windows' {
+      socket_path = WINDOWS_AGENT
+    }
+
     if socket_path == nil or socket_path == '' {
       raise AgentError('no agent: SSH_AUTH_SOCK is not set', nil)
     }
 
-    var socket = net.UnixStream()
+    var pipe = is_pipe(socket_path)
+    var socket = pipe ? net.PipeStream() : net.UnixStream()
 
     catch {
-      socket.connect(socket_path)
+      if pipe {
+        socket.connect(socket_path, nil)
+      } else {
+        socket.connect(socket_path)
+      }
     } as error {
       raise AgentError(
         'cannot reach the agent at ${socket_path}: ${error.message}',

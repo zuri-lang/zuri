@@ -219,7 +219,7 @@ class SshClient {
    * | `key_files` | `~/.ssh/id_*` when nothing else is given | Paths of key files |
    * | `passphrase` | none | For encrypted key files |
    * | `certificates` | none | Certificates for the keys, as `PublicKey` or text |
-   * | `agent` | `true` when `SSH_AUTH_SOCK` is set | Use the agent, or an `AgentClient` |
+   * | `agent` | `true` when `SSH_AUTH_SOCK` is set, and on Windows | Use the agent: `true`, a socket's path or a pipe's name, or an `AgentClient` |
    * | `forward_agent` | `false` | Let the server use the agent |
    * | `on_prompt` | none | Answers keyboard-interactive prompts |
    * | `on_banner` | none | Called with a banner the server shows |
@@ -498,7 +498,9 @@ class SshClient {
       return is_string(choice) ? AgentClient.connect(choice) : choice
     }
 
-    if os.get_env('SSH_AUTH_SOCK', nil) == nil {
+    # On Windows, OpenSSH's agent is on its pipe whether or not
+    # SSH_AUTH_SOCK is set.
+    if os.get_env('SSH_AUTH_SOCK', nil) == nil and os.platform != 'windows' {
       return nil
     }
 
