@@ -1,0 +1,14 @@
+/**
+ * Run by a command `ssh_agent.zu` has the server start: lists the keys
+ * of the agent `SSH_AUTH_SOCK` names.
+ */
+
+import ssh.agent { AgentClient }
+
+var agent = AgentClient.connect(nil)
+
+for key in agent.identities() {
+  echo '${key.fingerprint(nil)} ${key.comment}'
+}
+
+agent.close()

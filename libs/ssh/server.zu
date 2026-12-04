@@ -31,18 +31,34 @@
  * that acts for one account, such as a deployment target or a test
  * fixture, not one that serves many system users.
  *
+ * As with OpenSSH's `sshd`, a command does not inherit the server's
+ * environment. It gets `USER`, `LOGNAME`, `HOME`, `SHELL`, and the
+ * server's `PATH` and `TZ`, then `SSH_CLIENT`, `SSH_CONNECTION`,
+ * `TERM` on a terminal, `SSH_AUTH_SOCK` when the client forwarded its
+ * agent, the variables `accept_env` lets the client set, and those an
+ * `authorized_keys` line gives. On Windows it also gets the system
+ * variables programs there need to start, such as `SystemRoot`.
+ *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
 #! part of the ssh module
 
 import net
+import net.unix
 import os
 
+import .agent { AgentClient }
 import .authorized_keys { AuthorizedKey }
 import .ciphers { CIPHERS, MACS }
 import .connection { Channel, Connection, OPEN_FAILURES }
-import .errors { AuthenticationError, ConnectionClosed, ProtocolError, SshError }
+import .errors {
+  AgentError,
+  AuthenticationError,
+  ConnectionClosed,
+  ProtocolError,
+  SshError,
+}
 import .kex { METHODS }
 import .keys { SIGNATURE_ALGORITHMS, from_blob, parse_public }
 import .known_hosts { match_patterns }
@@ -50,6 +66,37 @@ import .transport { Transport }
 import .wire { Reader, Writer }
 
 var _MAX_AUTH_TRIES = 6
+
+# The variables a process on Windows needs from the server to start and
+# find its files, beyond the account's own.
+var _WINDOWS_ENVIRONMENT = [
+  'PATH',
+  'PATHEXT',
+  'SystemRoot',
+  'SystemDrive',
+  'windir',
+  'ComSpec',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'ProgramData',
+  'ProgramFiles',
+  'ProgramFiles(x86)',
+  'CommonProgramFiles',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'COMPUTERNAME',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'TZ',
+]
+
+# The channel a server opens to reach a client's forwarded agent, and
+# the request a client makes to forward it.
+var _AGENT_CHANNEL = 'auth-agent@openssh.com'
+var _AGENT_REQUEST = 'auth-agent-req@openssh.com'
 
 # The signals SSH's `signal` request names, by number. Only USR1 and
 # USR2 differ between Linux and the BSDs.
@@ -95,6 +142,30 @@ class SshSession {
     self.transport = nil
     self.connection = nil
     self.state = {}
+
+    /**
+     * Whether the client has forwarded its agent to this connection.
+     * @type bool
+     */
+    self.agent_forwarded = false
+  }
+
+  /**
+   * The client's agent, when it forwarded one: an `AgentClient` that
+   * lists the client's keys and signs with them, over a channel of its
+   * own. A server that logs in somewhere else on the client's behalf,
+   * as a jump host does, signs with this.
+   *
+   * @returns AgentClient
+   * @throws AgentError if the client has not forwarded its agent, or
+   *    the server does not allow it.
+   */
+  agent() {
+    if !self.agent_forwarded or self.connection == nil {
+      raise AgentError('the client has not forwarded its agent', nil)
+    }
+
+    return AgentClient(self.connection.open_channel(_AGENT_CHANNEL, nil))
   }
 
   /**
@@ -151,6 +222,7 @@ class _SessionState {
  * | `shell` | `$SHELL` or `/bin/sh` | The shell for `run_commands` |
  * | `accept_env` | `LANG`, `LC_*` | Variables a client may set |
  * | `allow_tcp_forwarding` | `false` | Allow `direct-tcpip` tunnels and remote forwards |
+ * | `allow_agent_forwarding` | `false` | Let clients forward their agent. Commands then get `SSH_AUTH_SOCK`, and handlers reach it with `session.agent()` |
  * | `kex`, `ciphers`, `macs` | the defaults | Algorithms, in order |
  * | `compression` | `false` | Offer compression |
  *
@@ -171,9 +243,12 @@ class SshServer {
     self.idle_timeout = given.get('idle_timeout', nil)
     self.max_auth_tries = given.get('max_auth_tries', _MAX_AUTH_TRIES)
     self.run_commands = given.get('run_commands', false)
-    self.shell = given.get('shell', nil) or os.get_env('SHELL', nil) or '/bin/sh'
+    self.shell = given.get('shell', nil) or
+        os.get_env('SHELL', nil) or
+        '/bin/sh'
     self.accept_env = given.get('accept_env', ['LANG', 'LC_*'])
     self.allow_tcp_forwarding = given.get('allow_tcp_forwarding', false)
+    self.allow_agent_forwarding = given.get('allow_agent_forwarding', false)
 
     self._host_keys = given.get('host_keys', []).clone()
     self._host_certificates = []
@@ -396,7 +471,11 @@ class SshServer {
   bind() {
     if self._listener == nil {
       self._listener = net.TcpStream()
-      self._listener.bind(self.host.contains(':') ? '[${self.host}]:${self.port}' : '${self.host}:${self.port}')
+      self._listener.bind(
+        self.host.contains(':')
+            ? '[${self.host}]:${self.port}'
+            : '${self.host}:${self.port}',
+      )
       self._acceptor = net.Acceptor(self._listener)
     }
 
@@ -483,7 +562,11 @@ class SshServer {
    * @param string reason: `busy` or `address`.
    */
   static refuse(socket, reason: string) {
-    socket.write_all(reason == 'busy' ? 'Too many connections; try again later.\r\n' : 'Too many connections from your address.\r\n')
+    socket.write_all(
+      reason == 'busy'
+          ? 'Too many connections; try again later.\r\n'
+          : 'Too many connections from your address.\r\n',
+    )
   }
 
   /**
@@ -600,7 +683,9 @@ class SshServer {
   }
 
   _fail(session, partial: bool) {
-    session.transport.send(Writer().byte(51).name_list(self._methods()).boolean(partial).to_bytes())
+    session.transport.send(
+      Writer().byte(51).name_list(self._methods()).boolean(partial).to_bytes(),
+    )
   }
 
   _authenticate(session) {
@@ -649,17 +734,27 @@ class SshServer {
 
       if !banner_sent and self.banner != nil {
         banner_sent = true
-        transport.send(Writer().byte(53).string(self.banner).string('').to_bytes())
+        transport.send(
+          Writer().byte(53).string(self.banner).string('').to_bytes(),
+        )
       }
 
       var outcome = false
 
       catch {
-        if (method == 'publickey' or method == 'publickey-hostbound-v00@openssh.com') and self._on_publickey != nil {
-          outcome = self._publickey(session, reader, payload, method != 'publickey')
+        if (method == 'publickey' or
+                method == 'publickey-hostbound-v00@openssh.com') and
+            self._on_publickey != nil {
+          outcome = self._publickey(
+            session,
+            reader,
+            payload,
+            method != 'publickey',
+          )
         } else if method == 'password' and self._on_password != nil {
           outcome = self._password(session, reader)
-        } else if method == 'keyboard-interactive' and self._on_keyboard != nil {
+        } else if method == 'keyboard-interactive' and
+            self._on_keyboard != nil {
           outcome = self._keyboard(session)
         } else if method == 'none' {
           outcome = false
@@ -733,15 +828,22 @@ class SshServer {
     }
 
     if !signed {
-      session.transport.send(Writer().byte(60).string(algorithm).string(blob).to_bytes())
+      session.transport.send(
+        Writer().byte(60).string(algorithm).string(blob).to_bytes(),
+      )
 
       return 'answered'
     }
 
     var signature = reader.string()
-    var data = Writer().string(session.transport.session_id).raw(payload[0, payload.length() - 4 - signature.length()]).to_bytes()
+    var data = Writer()
+        .string(session.transport.session_id)
+        .raw(payload[0, payload.length() - 4 - signature.length()])
+        .to_bytes()
 
-    if !key.verify(data, signature, [algorithm.replace('-cert-v01@openssh.com', '', false)]) {
+    if !key.verify(data, signature, [
+      algorithm.replace('-cert-v01@openssh.com', '', false),
+    ]) {
       return false
     }
 
@@ -821,8 +923,17 @@ class SshServer {
 
     session.connection = connection
     session.state.loop = loop
-    connection.on_open(@(conn, type, channel, reader) => self._open(session, type, channel, reader))
-    connection.on_global_request(@(name, want_reply, reader) => self._global(session, name, reader))
+    connection.on_open(
+      @(conn, type, channel, reader) => self._open(
+        session,
+        type,
+        channel,
+        reader,
+      ),
+    )
+    connection.on_global_request(
+      @(name, want_reply, reader) => self._global(session, name, reader),
+    )
     loop.run()
   }
 
@@ -867,9 +978,11 @@ class SshServer {
     if type == 'direct-tcpip' {
       var host = reader.text()
       var port = reader.uint32()
-      var allowed = self.allow_tcp_forwarding and session.allows('port-forwarding')
+      var allowed = self.allow_tcp_forwarding and
+          session.allows('port-forwarding')
 
-      if session.authorized != nil and !session.authorized.permits_open(host, port) {
+      if session.authorized != nil and
+          !session.authorized.permits_open(host, port) {
         allowed = false
       }
 
@@ -880,15 +993,24 @@ class SshServer {
       }
 
       if !allowed {
-        return { reason: OPEN_FAILURES.administratively_prohibited, message: 'tunnels are not allowed' }
+        return {
+          reason: OPEN_FAILURES.administratively_prohibited,
+          message: 'tunnels are not allowed',
+        }
       }
 
       var socket = net.TcpStream()
 
       catch {
-        socket.connect(host.contains(':') ? '[${host}]:${port}' : '${host}:${port}', 10000)
+        socket.connect(
+          host.contains(':') ? '[${host}]:${port}' : '${host}:${port}',
+          10000,
+        )
       } as error {
-        return { reason: OPEN_FAILURES.connect_failed, message: 'cannot connect to ${host}:${port}' }
+        return {
+          reason: OPEN_FAILURES.connect_failed,
+          message: 'cannot connect to ${host}:${port}',
+        }
       }
 
       session.state.loop.splice(socket, channel)
@@ -896,7 +1018,10 @@ class SshServer {
       return true
     }
 
-    return { reason: OPEN_FAILURES.unknown_channel_type, message: '${type} channels are not offered' }
+    return {
+      reason: OPEN_FAILURES.unknown_channel_type,
+      message: '${type} channels are not offered',
+    }
   }
 
   _request(session, channel, name: string, reader) {
@@ -940,7 +1065,10 @@ class SshServer {
         state.pty.rows = rows
       }
 
-      if state.process != nil and state.process.has_pty() and cols > 0 and rows > 0 {
+      if state.process != nil and
+          state.process.has_pty() and
+          cols > 0 and
+          rows > 0 {
         state.process.resize(cols, rows)
       }
 
@@ -952,6 +1080,20 @@ class SshServer {
 
       if state.process != nil and _SIGNALS.contains(signal) {
         state.process.kill(_SIGNALS[signal])
+      }
+
+      return true
+    }
+
+    if name == _AGENT_REQUEST {
+      if !self.allow_agent_forwarding or !session.allows('agent-forwarding') {
+        return false
+      }
+
+      session.agent_forwarded = true
+
+      if unix.is_supported() {
+        session.state.loop.agent_socket()
       }
 
       return true
@@ -1060,9 +1202,27 @@ class SshServer {
 
     var state = channel.state.session
     var arguments = command == nil ? ['-l'] : ['-c', command]
-    var environment = state.env.clone()
+    var environment = self._environment()
+
+    for name, value in state.env {
+      environment[name] = value
+    }
 
     environment.SSH_CLIENT = '${session.peer} ${session.peer_port} ${self.port}'
+
+    catch {
+      var local = session.transport.stream.local_address()
+
+      environment.SSH_CONNECTION = '${session.peer} ${session.peer_port} ${local.ip()} ${local.port()}'
+    } as error {
+      # Only a socket has a local address.
+    }
+
+    var agent = session.state.loop.agent_path()
+
+    if agent != nil {
+      environment.SSH_AUTH_SOCK = agent
+    }
 
     if session.authorized != nil {
       for name, value in session.authorized.environment() {
@@ -1070,7 +1230,12 @@ class SshServer {
       }
     }
 
-    var options = { env: environment, notify: true, stdin: 'pipe' }
+    var options = {
+      env: environment,
+      env_replace: true,
+      notify: true,
+      stdin: 'pipe',
+    }
 
     if state.pty != nil {
       # A client with no terminal of its own, such as `ssh -tt` in a
@@ -1093,6 +1258,43 @@ class SshServer {
     session.state.loop.attach(state.process, channel)
 
     return true
+  }
+
+  # What a command's environment starts from: the account, and nothing
+  # else of the server's own, so the server's secrets and its own agent
+  # stay out of reach.
+  _environment() {
+    var user = os.get_env('USER', nil) or
+        os.get_env('USERNAME', nil) or
+        os.get_env('LOGNAME', nil)
+    var environment = { SHELL: self.shell }
+
+    if user != nil {
+      environment.USER = user
+      environment.LOGNAME = user
+    }
+
+    catch {
+      environment.HOME = os.home_dir()
+    } as error {
+      # No home directory to give.
+    }
+
+    var kept = os.platform == 'windows' ? _WINDOWS_ENVIRONMENT : ['PATH', 'TZ']
+
+    for name in kept {
+      var value = os.get_env(name, nil)
+
+      if value != nil {
+        environment[name] = value
+      }
+    }
+
+    if !environment.contains('PATH') and os.platform != 'windows' {
+      environment.PATH = '/usr/local/bin:/usr/bin:/bin'
+    }
+
+    return environment
   }
 
   _cleanup(session) {
@@ -1125,6 +1327,7 @@ class _Loop {
     self._next = 1
     self._pending = []
     self._listeners = {}
+    self._agent = nil
     self._done = false
 
     self._poller.add(session.transport.stream, 0, net.READABLE)
@@ -1163,7 +1366,14 @@ class _Loop {
 
     # Its bytes only say "look again", and reading them must never wait.
     notifier.set_non_blocking(true)
-    var token = self._add(notifier, { kind: 'process', process, channel, notifier, stdout_done: false, stderr_done: process.has_pty() })
+    var token = self._add(notifier, {
+      kind: 'process',
+      process,
+      channel,
+      notifier,
+      stdout_done: false,
+      stderr_done: process.has_pty(),
+    })
 
     channel.state.on_data = @(opened) {
       var data = opened.take_available(false)
@@ -1225,17 +1435,30 @@ class _Loop {
 
   listen(address: string, port: number) {
     var listener = net.TcpStream()
-    var bind_host = address == '' or address == '0.0.0.0' or address == 'localhost' ? (address == 'localhost' ? '127.0.0.1' : '0.0.0.0') : address
+    var bind_host = address == '' or
+            address == '0.0.0.0' or
+            address == 'localhost'
+        ? (address == 'localhost' ? '127.0.0.1' : '0.0.0.0')
+        : address
 
     catch {
-      listener.bind(bind_host.contains(':') ? '[${bind_host}]:${port}' : '${bind_host}:${port}')
+      listener.bind(
+        bind_host.contains(':')
+            ? '[${bind_host}]:${port}'
+            : '${bind_host}:${port}',
+      )
       listener.set_non_blocking(true)
     } as error {
       return false
     }
 
     var bound = listener.local_address().port()
-    var token = self._add(listener, { kind: 'listener', listener, address, port: bound })
+    var token = self._add(listener, {
+      kind: 'listener',
+      listener,
+      address,
+      port: bound,
+    })
 
     self._listeners['${address}:${bound}'] = token
 
@@ -1259,8 +1482,47 @@ class _Loop {
     return true
   }
 
+  # The Unix socket the commands of this connection reach the client's
+  # agent through, made the first time a session asks for it, in a
+  # directory only the server's user can enter.
+  agent_socket() {
+    if self._agent != nil {
+      return self._agent.path
+    }
+
+    var folder = os.create_temp_dir('zuri-ssh-agent')
+
+    os.chmod(folder, 0c700)
+
+    var path = os.join_paths(folder, 'agent.sock')
+    var listener = net.UnixStream()
+
+    listener.bind(path)
+    listener.set_non_blocking(true)
+
+    var token = self._add(listener, { kind: 'agent', listener })
+
+    self._agent = { path, folder, listener, token }
+
+    return path
+  }
+
+  # The agent socket's path, once one has been made.
+  agent_path() {
+    return self._agent == nil ? nil : self._agent.path
+  }
+
   stop() {
     self._done = true
+
+    if self._agent != nil {
+      catch {
+        self._agent.listener.close()
+        os.remove_dir(self._agent.folder, true)
+      } as error {
+        # Removed already.
+      }
+    }
 
     for token, source in self._sources.clone() {
       if source.kind == 'process' {
@@ -1347,6 +1609,20 @@ class _Loop {
       } else {
         source.channel.write(data)
       }
+    } else if source.kind == 'agent' {
+      var client = source.listener.accept()
+
+      if client == nil {
+        return
+      }
+
+      client.set_non_blocking(false)
+
+      catch {
+        self.splice(client, self._connection.open_channel(_AGENT_CHANNEL, nil))
+      } as error {
+        client.close()
+      }
     } else if source.kind == 'listener' {
       var client = source.listener.accept()
 
@@ -1361,7 +1637,12 @@ class _Loop {
       catch {
         var channel = self._connection.open_channel(
           'forwarded-tcpip',
-          Writer().string(source.address).uint32(source.port).string(peer.ip().to_string()).uint32(peer.port()).to_bytes(),
+          Writer()
+              .string(source.address)
+              .uint32(source.port)
+              .string(peer.ip().to_string())
+              .uint32(peer.port())
+              .to_bytes(),
         )
 
         self.splice(client, channel)

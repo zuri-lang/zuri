@@ -2,6 +2,7 @@
  * The server `ssh_server.zu` runs, in an isolate of its own.
  */
 
+import net
 import os
 import ssh
 
@@ -30,6 +31,61 @@ def serve(channel, rounds) {
     channel.write('ran ${command}\n')
     channel.exit(0)
   })
+
+  server.bind()
+  channel.send(server.address().port())
+
+  iter var i = 0; i < rounds; i++ {
+    server.accept()
+  }
+
+  channel.send('done')
+}
+
+/**
+ * An agent holding the fixture key `ada`, on a Unix socket at `path`,
+ * for one client connection.
+ */
+def agent(channel, path) {
+  var keys = ssh.KeyAgent()
+  var listener = net.UnixStream()
+
+  keys.add(ssh.load_private(_read('ada'), nil))
+  listener.bind(path)
+  channel.send('ready')
+
+  var client = listener.accept()
+
+  keys.handle(client)
+  client.close()
+  listener.close()
+}
+
+/**
+ * A server that lets clients forward their agent, and runs commands as
+ * processes. Its `agent-keys` subsystem lists the keys of the agent the
+ * client forwarded, through `session.agent()`.
+ */
+def forwarding(channel, rounds) {
+  var server = ssh.SshServer({
+    port: 0,
+    host_keys: [ssh.load_private(_read('host_ed25519'), nil)],
+    allow_agent_forwarding: true,
+    run_commands: true,
+  })
+
+  server.on_publickey(@(session, key) => true)
+  server.add_subsystem('agent-keys', @(session, channel) {
+    var agent = session.agent()
+
+    for key in agent.identities() {
+      channel.write('${key.fingerprint(nil)} ${key.comment}\n')
+    }
+
+    agent.close()
+    channel.exit(0)
+  })
+  server.on_error(@(error, session) => channel.send(error.message))
 
   server.bind()
   channel.send(server.address().port())
