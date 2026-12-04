@@ -22,6 +22,10 @@ PermissionDenied
 a.txt file 3
 [a.txt /docs/a.txt]
 1709555696
+ne
+(6e 65 00 00)
+NotFound
+PermissionDenied
 [b.txt]
 0
 true
@@ -40,6 +44,10 @@ PermissionDenied
 a.txt file 3
 [a.txt /docs/a.txt]
 1709555696
+ne
+(6e 65 00 00)
+NotFound
+PermissionDenied
 [b.txt]
 0
 true
@@ -52,6 +60,8 @@ ok shared
 PermissionDenied
 -- memory capacity
 QuotaExceeded
+QuotaExceeded
+ok nil
 -- permissions
 list true true false true
 read true true false true

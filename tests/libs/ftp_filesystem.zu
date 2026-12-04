@@ -90,6 +90,13 @@ for kind in ['local', 'memory'] {
   files.set_times('/docs/a.txt', 1709555696, 1709555696, true)
   echo files.stat('/docs/a.txt', true).modified
 
+  files.truncate('/docs/a.txt', 2)
+  echo read_all(files.open_read('/docs/a.txt', 0))
+  files.truncate('/docs/a.txt', 4)
+  echo files.open_read('/docs/a.txt', 0).gets(4)
+  echo outcome(@() => files.truncate('/docs/missing.txt', 0))
+  echo outcome(@() => files.truncate('/docs', 0))
+
   files.rename('/docs/a.txt', '/docs/b.txt', false)
   echo files.list('/docs').map(@(one) => one.name)
   files.remove('/docs/b.txt')
@@ -144,6 +151,8 @@ var small = ftp.MemoryFileSystem(10)
 
 write_all(small.open_write('/full.bin', {}), '0123456789')
 echo outcome(@() => small.open_write('/more.bin', {}))
+echo outcome(@() => small.truncate('/full.bin', 11))
+echo outcome(@() => small.truncate('/full.bin', 4))
 
 echo '-- permissions'
 

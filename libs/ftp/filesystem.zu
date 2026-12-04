@@ -236,6 +236,7 @@ class Permissions {
  * | `open_read(path, offset)` | An open file to read from, positioned at `offset`: anything with `gets(length)` and `close()`, as `file()` and `io.BytesIO` have |
  * | `open_write(path, options)` | An open file to write to, with `puts(data)` and `close()`. `options` has `append`, `offset`, `truncate` and `exclusive`. |
  * | `sync(path)` | Waits until what was written to a file has reached storage |
+ * | `truncate(path, size)` | Cuts a file to `size` bytes, or pads it with zero bytes to that size |
  * | `remove(path)` | Deletes a file or link |
  * | `rename(from, to, overwrite)` | Renames, replacing `to` only when `overwrite` is set |
  * | `mkdir(path, mode)` | Creates one directory |
@@ -298,6 +299,14 @@ class FileSystem {
    * @param string path
    */
   sync(path: string) {}
+
+  /**
+   * @param string path
+   * @param number size
+   */
+  truncate(path: string, size: number) {
+    self._unsupported('change the size of files', path)
+  }
 
   /**
    * @param string path
@@ -742,6 +751,24 @@ class LocalFileSystem < FileSystem {
   sync(path: string) {
     catch {
       os.sync_file(self._native(path, true))
+    } as error {
+      raise _translate(error, path)
+    }
+  }
+
+  truncate(path: string, size: number) {
+    var native = self._native(path, true)
+
+    catch {
+      if os.is_dir(native) {
+        raise PermissionDenied('${path} is a directory', { path })
+      }
+
+      if !file(native).exists() {
+        raise NotFound('${path} does not exist', { path })
+      }
+
+      file(native).truncate(size)
     } as error {
       raise _translate(error, path)
     }
@@ -1216,6 +1243,30 @@ class MemoryFileSystem < FileSystem {
     }
 
     place[0].children.remove(place[1])
+  }
+
+  truncate(path: string, size: number) {
+    var node = self._find(path, true)
+
+    if node.type != 'file' {
+      raise PermissionDenied('${path} is not a file', { path })
+    }
+
+    if size <= node.data.length() {
+      node.data = node.data[0, size]
+    } else {
+      if self._capacity != nil and
+          self._used(self._root) + size - node.data.length() > self._capacity {
+        raise QuotaExceeded('the filesystem is full', { path })
+      }
+
+      var grown = node.data.clone()
+
+      grown.extend(bytes(size - node.data.length()))
+      node.data = grown
+    }
+
+    node.modified = time()
   }
 
   set_times(path: string, accessed: number, modified: number, follow: bool) {
