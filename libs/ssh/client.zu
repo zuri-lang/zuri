@@ -40,7 +40,7 @@ import .errors {
 }
 import .kex { METHODS }
 import .known_hosts { KnownHosts }
-import .keys { SIGNATURE_ALGORITHMS, load_private, parse_public }
+import .keys { HOST_KEY_ALGORITHMS, load_private, parse_public }
 import .transport { Transport }
 import .wire { Reader, Writer }
 
@@ -225,14 +225,15 @@ class SshClient {
    * | `known_hosts` | `~/.ssh/known_hosts` | A path, or a `KnownHosts` |
    * | `host_key_check` | `strict` | `strict` refuses an unknown host, `accept-new` records its key, and `off` lets it through without recording it. A key that differs from the one recorded, or is marked `@revoked`, is refused in every case. |
    * | `host_key` | none | The one key, or its `SHA256:` fingerprint, to accept |
-   * | `on_host_key` | none | Called as `(key, status)` to decide; status is what `KnownHosts.check()` returns |
+   * | `on_host_key` | none | Called as `(key, 'unknown')` for a host `known_hosts` does not list, and returns `true` to go on |
    * | `config` | `false` | `true` or a path to read `ssh_config` settings for the host |
    * | `port` | `22` | The port, when the target has none |
    * | `timeout` | `30000` | Milliseconds to connect and for each read |
    * | `proxy` | none | A SOCKS or HTTP proxy, as `net.proxy` takes it |
    * | `proxy_jump` | none | A host to go through first, as `ssh -J` takes it, or a connected `SshClient` |
    * | `proxy_command` | none | A command whose input and output carry the connection |
-   * | `kex`, `ciphers`, `macs`, `host_key_algorithms` | the defaults | Algorithms, in order |
+   * | `kex`, `ciphers`, `macs` | the defaults | Algorithms, in order |
+   * | `host_key_algorithms` | `HOST_KEY_ALGORITHMS`, with the types `known_hosts` lists for the host first | Host key algorithms, in order |
    * | `compression` | `false` | Ask for compression |
    *
    * @param string target
@@ -308,7 +309,7 @@ class SshClient {
             ciphers: CIPHERS,
             kex: METHODS,
             macs: MACS,
-            host_key_algorithms: SIGNATURE_ALGORITHMS,
+            host_key_algorithms: HOST_KEY_ALGORITHMS,
           }[name]
 
           given[name] = config.algorithms(defaults, settings[keyword])
@@ -328,13 +329,18 @@ class SshClient {
     username = username or os.user_name()
 
     var timeout = given.get('timeout', 30000)
+    var hosts = SshClient.known_hosts(given)
+
+    given.known_hosts = hosts
+
     var stream = SshClient.open_stream(host, port, timeout, given)
     var transport = Transport(stream, 'client', {
       kex: given.get('kex', nil) or METHODS,
       ciphers: given.get('ciphers', nil) or CIPHERS,
       macs: given.get('macs', nil) or MACS,
       host_key_algorithms:
-          given.get('host_key_algorithms', nil) or SIGNATURE_ALGORITHMS,
+          given.get('host_key_algorithms', nil) or
+          SshClient.host_key_order(host, port, hosts, given.get('host_key', nil)),
       compression: given.get('compression', false),
       verify_host_key: @(key) => SshClient.verify_host(host, port, key, given),
     })
@@ -485,6 +491,48 @@ class SshClient {
   }
 
   /**
+   * The `known_hosts` a connection checks against: the `known_hosts`
+   * option as a `KnownHosts` or a path, or `~/.ssh/known_hosts`.
+   *
+   * @param dict given: the options of `connect()`.
+   * @returns KnownHosts
+   */
+  static known_hosts(given: dict) {
+    var hosts = given.get('known_hosts', nil)
+
+    if hosts == nil {
+      return KnownHosts.load(
+        os.join_paths(os.home_dir() or '.', '.ssh', 'known_hosts'),
+      )
+    }
+
+    return is_string(hosts) ? KnownHosts.load(hosts) : hosts
+  }
+
+  /**
+   * The host key algorithms to offer a host: `HOST_KEY_ALGORITHMS`,
+   * with the types `known_hosts` can check for that host first, and a
+   * pinned key's own algorithms before those.
+   *
+   * @param string host
+   * @param number port
+   * @param KnownHosts hosts
+   * @param any pinned: the `host_key` option.
+   * @returns list
+   */
+  static host_key_order(host: string, port: number, hosts, pinned) {
+    var order = hosts.preferred_algorithms(host, port, HOST_KEY_ALGORITHMS)
+
+    if pinned != nil and !is_string(pinned) {
+      var own = pinned.algorithms()
+
+      order = own + order.filter(@(name) => !own.contains(name))
+    }
+
+    return order
+  }
+
+  /**
    * @internal
    */
   static verify_host(host: string, port: number, key, given: dict) {
@@ -506,25 +554,12 @@ class SshClient {
     }
 
     var check = given.get('host_key_check', 'strict')
-    var hosts = given.get('known_hosts', nil)
-
-    if hosts == nil {
-      hosts = KnownHosts.load(
-        os.join_paths(os.home_dir() or '.', '.ssh', 'known_hosts'),
-      )
-    } else if is_string(hosts) {
-      hosts = KnownHosts.load(hosts)
-    }
-
+    var hosts = SshClient.known_hosts(given)
     var status = hosts.check(host, port, key)
-    var decide = given.get('on_host_key', nil)
 
-    if decide != nil {
-      return decide(key, status) == true ? true : 'the host key was refused'
-    }
-
-    # A revoked or changed key is refused whatever the option says, as
-    # OpenSSH refuses it. `off` only lets an unknown host through.
+    # A revoked or changed key is refused whatever the options say, as
+    # OpenSSH refuses it. `off` and `on_host_key` only decide about a
+    # host that is not known.
     if status == 'revoked' {
       raise RevokedHostKey(
         'the host key ${key.fingerprint(nil)} of ${host} has been revoked',
@@ -540,18 +575,37 @@ class SshClient {
       )
     }
 
-    if status == 'known' or check == 'off' {
+    if status == 'known' {
       return true
     }
 
+    var decide = given.get('on_host_key', nil)
+
+    if decide != nil {
+      return decide(key, status) == true ? true : 'the host key was refused'
+    }
+
+    if check == 'off' {
+      return true
+    }
+
+    # A certificate no authority vouches for is recorded as the plain key
+    # it certifies, as OpenSSH records it.
     if check == 'accept-new' {
-      hosts.add(host, port, key, true)
+      hosts.add(host, port, key.certificate != nil ? key.certificate.key : key, true)
 
       if hosts.path != nil {
         hosts.save()
       }
 
       return true
+    }
+
+    if key.certificate != nil {
+      raise UnknownHostKey(
+        'the host certificate of ${host}, for ${key.fingerprint(nil)}, is not signed by a known authority for that name, and its key is not known',
+        key,
+      )
     }
 
     raise UnknownHostKey(

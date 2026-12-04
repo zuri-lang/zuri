@@ -40,7 +40,7 @@ import .errors {
   SshError,
 }
 import .kex { METHODS, SUPPORTED, Exchange, derive }
-import .keys { SIGNATURE_ALGORITHMS, from_blob }
+import .keys { HOST_KEY_ALGORITHMS, SIGNATURE_ALGORITHMS, from_blob }
 import .wire { Reader, Writer }
 
 /**
@@ -69,6 +69,7 @@ var MESSAGES = {
  */
 var VERSION = 'SSH-2.0-Zuri_SSH_1.0'
 
+var _CERT_SUFFIX = '-cert-v01@openssh.com'
 var _STRICT_CLIENT = 'kex-strict-c-v00@openssh.com'
 var _STRICT_SERVER = 'kex-strict-s-v00@openssh.com'
 
@@ -101,7 +102,10 @@ def _first_common(ours: list, theirs: list, what: string) {
  * | `kex` | `kex.METHODS` | Key exchange methods, in order of preference |
  * | `ciphers` | `ciphers.CIPHERS` | Ciphers, from `ciphers.SUPPORTED_CIPHERS` |
  * | `macs` | `ciphers.MACS` | MACs for ciphers without one of their own, from `ciphers.SUPPORTED_MACS` |
- * | `host_key_algorithms` | every one a key can use | On a client, the host key types to accept |
+ * | `host_key_algorithms` | `keys.HOST_KEY_ALGORITHMS` | On a client, the host key algorithms to accept, in order. On a server, `ssh-rsa` in the list lets RSA host keys sign with SHA-1 |
+ * | `verify_host_key` | none | On a client, called with the server's `PublicKey`; anything but `true` ends the connection with a `HostKeyError` |
+ * | `host_keys` | none | On a server, the `PrivateKey` objects it proves itself with |
+ * | `host_certificates` | none | On a server, certificates for some of those keys, as `PublicKey` objects; each key with one is offered in its certificate form too |
  * | `compression` | `false` | `true` offers `zlib@openssh.com`, which starts once the client has logged in, and `zlib`, which starts at once; a list offers those named |
  * | `rekey_bytes` | 1 GiB | Exchange new keys after this many bytes either way |
  * | `rekey_seconds` | 3600 | Or after this long |
@@ -138,14 +142,15 @@ class Transport {
         .filter(@(name) => SUPPORTED_MACS.contains(name))
     self._host_key_algorithms = given.get(
       'host_key_algorithms',
-      SIGNATURE_ALGORITHMS,
+      role == 'client' ? HOST_KEY_ALGORITHMS : SIGNATURE_ALGORITHMS,
     )
     self._compression = given.get('compression', false)
     self._rekey_bytes = given.get('rekey_bytes', _REKEY_BYTES)
     self._rekey_seconds = given.get('rekey_seconds', _REKEY_SECONDS)
 
-    # Server only: the host keys, and how to check a client's.
+    # Server only: the host keys, and certificates for some of them.
     self._host_keys = given.get('host_keys', [])
+    self._host_certificates = given.get('host_certificates', [])
 
     # Client only: decides whether to trust the server's key.
     self._verify_host_key = given.get('verify_host_key', nil)
@@ -508,9 +513,14 @@ class Transport {
     var names = []
 
     for key in self._host_keys {
-      for name in key.public().algorithms() {
+      var certificate = self._certificate_of(key)
+      var offered = certificate != nil
+          ? certificate.algorithms() + key.public().algorithms()
+          : key.public().algorithms()
+
+      for name in offered {
         if !names.contains(name) and
-            (name != 'ssh-rsa' or
+            (name.replace(_CERT_SUFFIX, '', false) != 'ssh-rsa' or
                 self._host_key_algorithms.contains('ssh-rsa')) {
           names.append(name)
         }
@@ -518,6 +528,19 @@ class Transport {
     }
 
     return names
+  }
+
+  # The certificate given for a host key, if any.
+  _certificate_of(key) {
+    var public = key.public()
+
+    for certificate in self._host_certificates {
+      if certificate.certificate.key.equals(public, true) {
+        return certificate
+      }
+    }
+
+    return nil
   }
 
   _send_kexinit() {
@@ -722,7 +745,7 @@ class Transport {
         type,
         reader,
         @(digest) => self._sign(digest),
-        self._host_key().public().blob(),
+        self.host_key_blob(),
       )
     }
 
@@ -748,26 +771,39 @@ class Transport {
     self._switch_sending()
   }
 
-  _host_key() {
+  # The host key for the algorithm agreed on, and what it is shown to
+  # the client as: the key itself, or its certificate.
+  _host_key_and_shown() {
     var wanted = self.algorithms.host_key
 
     for key in self._host_keys {
-      if key.public().algorithms().contains(wanted) {
-        return key
+      if wanted.ends_with(_CERT_SUFFIX) {
+        var certificate = self._certificate_of(key)
+
+        if certificate != nil and certificate.algorithms().contains(wanted) {
+          return { key, shown: certificate }
+        }
+      } else if key.public().algorithms().contains(wanted) {
+        return { key, shown: key.public() }
       }
     }
 
     raise KeyExchangeError('no host key for ${wanted}', 3)
   }
 
+  _host_key() {
+    return self._host_key_and_shown().key
+  }
+
   /**
    * On a server, the blob of the host key this connection proved itself
-   * with.
+   * with: the certificate's, when the client chose a certificate
+   * algorithm.
    *
    * @returns bytes
    */
   host_key_blob() {
-    return self._host_key().public().blob()
+    return self._host_key_and_shown().shown.blob()
   }
 
   _sign(digest: bytes) {

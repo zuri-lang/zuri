@@ -1,0 +1,270 @@
+/**
+ * `known_hosts`: which keys it knows for a host, the `@cert-authority`
+ * and `@revoked` markers, hashed names, ports other than 22, and the
+ * order a client offers host key algorithms in.
+ *
+ * The host certificates in `ssh_fixture` were signed by `ssh-keygen -s`
+ * with the key whose public half is `host_ca.pub`: one for
+ * `localhost,127.0.0.1`, one for `example.com`, and one that was valid
+ * for one day in 2024.
+ */
+
+import os
+import ssh
+import ssh.known_hosts { KnownHosts, match_patterns }
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def section(title) {
+  echo ''
+  echo '== ${title} =='
+}
+
+var fixtures = os.join_paths(os.dir_name(__file__), 'ssh_fixture')
+
+def read(name) {
+  return file(os.join_paths(fixtures, name)).read().trim()
+}
+
+def hosts(text) {
+  return KnownHosts(nil).read(text)
+}
+
+var host = ssh.parse_public(read('host_ed25519.pub'))
+var other = ssh.parse_public(read('ed25519.pub'))
+var ecdsa = ssh.parse_public(read('ecdsa-256.pub'))
+var authority = read('host_ca.pub')
+var certified = ssh.parse_public(read('host_ed25519-cert.pub'))
+var elsewhere = ssh.parse_public(read('host_ed25519-other-cert.pub'))
+var expired = ssh.parse_public(read('host_ed25519-expired-cert.pub'))
+
+section('patterns')
+
+check(
+  'a plain name',
+  match_patterns('build.example.com', 'build.example.com'),
+  true,
+)
+check('a wildcard', match_patterns('build.example.com', '*.example.com'), true)
+check('one character', match_patterns('web7', 'web?'), true)
+check(
+  'a negation wins',
+  match_patterns('db.example.com', '*.example.com,!db.*'),
+  false,
+)
+check(
+  'case does not matter',
+  match_patterns('Build.Example.COM', 'build.example.com'),
+  true,
+)
+
+section('plain keys')
+
+var file_text = 'build.example.com,10.0.0.5 ${host.to_openssh()}\n' +
+    '[build.example.com]:2222 ${ecdsa.to_openssh()}\n'
+var listed = hosts(file_text)
+
+check('a listed key', listed.check('build.example.com', 22, host), 'known')
+check('by address', listed.check('10.0.0.5', 22, host), 'known')
+check(
+  'another key for the host',
+  listed.check('build.example.com', 22, other),
+  'changed',
+)
+check('a host not listed', listed.check('db.example.com', 22, host), 'unknown')
+check(
+  'port 22 is not port 2222',
+  listed.check('build.example.com', 2222, host),
+  'changed',
+)
+check(
+  'the key for port 2222',
+  listed.check('build.example.com', 2222, ecdsa),
+  'known',
+)
+check(
+  'a certificate for a listed key counts as that key',
+  listed.check('build.example.com', 22, certified),
+  'known',
+)
+
+section('hashed names')
+
+var hashed = KnownHosts(nil).add('build.example.com', 22, host, true)
+
+check('the name is hashed', hashed.entries[0].hosts.starts_with('|1|'), true)
+check('and still found', hashed.check('build.example.com', 22, host), 'known')
+check(
+  'a hashed port',
+  KnownHosts(nil)
+      .add('build.example.com', 2222, host, true)
+      .check('build.example.com', 2222, host),
+  'known',
+)
+check('and nothing else', hashed.check('db.example.com', 22, host), 'unknown')
+
+var reread = hosts(hashed.entries[0].to_line())
+
+check('read back', reread.check('build.example.com', 22, host), 'known')
+
+section('certificate authorities')
+
+var trusted = hosts('@cert-authority *.example.com,127.0.0.1 ${authority}')
+
+check(
+  'a certificate the authority signed',
+  trusted.check('127.0.0.1', 22, certified),
+  'known',
+)
+check(
+  'for a name the line does not cover',
+  trusted.check('localhost', 22, certified),
+  'unknown',
+)
+check(
+  'for a name the certificate does not list',
+  trusted.check('build.example.com', 22, certified),
+  'unknown',
+)
+check(
+  'a certificate for example.com',
+  trusted.check('example.com', 22, elsewhere),
+  'unknown',
+)
+check(
+  'an expired certificate',
+  trusted.check('127.0.0.1', 22, expired),
+  'unknown',
+)
+check(
+  'the plain key, with only an authority listed',
+  trusted.check('127.0.0.1', 22, host),
+  'unknown',
+)
+
+section('revoked keys')
+
+var revoked = hosts(
+  '127.0.0.1 ${host.to_openssh()}\n' + '@revoked * ${other.to_openssh()}\n',
+)
+
+check('a revoked key', revoked.check('127.0.0.1', 22, other), 'revoked')
+check(
+  'whatever host it comes from',
+  revoked.check('db.example.com', 22, other),
+  'revoked',
+)
+
+var revoked_authority = hosts(
+  '@cert-authority * ${authority}\n' + '@revoked * ${authority}\n',
+)
+
+check(
+  'a certificate from a revoked authority',
+  revoked_authority.check('127.0.0.1', 22, certified),
+  'revoked',
+)
+
+section('the order of a client\'s offer')
+
+var defaults = ssh.keys.HOST_KEY_ALGORITHMS
+
+check(
+  'certificates first, as OpenSSH offers them',
+  [defaults[0], defaults[defaults.length() - 1]],
+  ['ssh-ed25519-cert-v01@openssh.com', 'rsa-sha2-256'],
+)
+check(
+  'nothing known keeps the default order',
+  hosts('').preferred_algorithms('db.example.com', 22, defaults),
+  defaults,
+)
+check(
+  'a host known by its ECDSA key is asked for ECDSA first',
+  hosts('db.example.com ${ecdsa.to_openssh()}')
+      .preferred_algorithms('db.example.com', 22, defaults)[0, 2],
+  ['ecdsa-sha2-nistp256-cert-v01@openssh.com', 'ecdsa-sha2-nistp256'],
+)
+check(
+  'an RSA key brings every RSA algorithm forward',
+  hosts('db.example.com ${read('rsa.pub')}')
+      .preferred_algorithms('db.example.com', 22, defaults)[0, 4],
+  [
+    'rsa-sha2-512-cert-v01@openssh.com',
+    'rsa-sha2-256-cert-v01@openssh.com',
+    'rsa-sha2-512',
+    'rsa-sha2-256',
+  ],
+)
+
+var by_authority = hosts('@cert-authority *.example.com ${authority}')
+    .preferred_algorithms('db.example.com', 22, defaults)
+
+check(
+  'an authority for the host brings the certificates forward',
+  by_authority
+      .filter(@(name) => name.ends_with('-cert-v01@openssh.com'))
+      .length(),
+  8,
+)
+check(
+  'and leaves them in order',
+  by_authority[0],
+  'ssh-ed25519-cert-v01@openssh.com',
+)
+check(
+  'a key listed for another port does not count',
+  hosts('[db.example.com]:2222 ${ecdsa.to_openssh()}')
+      .preferred_algorithms('db.example.com', 22, defaults),
+  defaults,
+)
+
+section('saving')
+
+var folder = os.create_temp_dir('zuri-ssh-known-hosts')
+var path = os.join_paths(folder, 'known_hosts')
+
+file(path, 'w').write('# kept as it was\n127.0.0.1 ${host.to_openssh()}\n')
+
+var saved = KnownHosts.load(path)
+
+saved.add('db.example.com', 22, ecdsa, false).save()
+
+var lines = file(path).read().trim().split('\n')
+
+check('the comment stays', lines[0], '# kept as it was')
+check(
+  'the new line comes last',
+  lines[lines.length() - 1],
+  'db.example.com ${ecdsa.to_openssh()}',
+)
+check(
+  'and is found',
+  KnownHosts.load(path).check('db.example.com', 22, ecdsa),
+  'known',
+)
+check(
+  'a missing file reads as empty',
+  KnownHosts.load(os.join_paths(folder, 'none')).entries.length(),
+  0,
+)
+
+os.remove_dir(folder, true)
+
+echo ''
+echo '${_passed} passed, ${_failed} failed'

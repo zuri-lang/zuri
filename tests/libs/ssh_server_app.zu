@@ -1,0 +1,42 @@
+/**
+ * The server `ssh_server.zu` runs, in an isolate of its own.
+ */
+
+import os
+import ssh
+
+var _fixtures = os.join_paths(os.dir_name(__file__), 'ssh_fixture')
+
+def _read(name) {
+  return file(os.join_paths(_fixtures, name)).read()
+}
+
+/**
+ * Serves `rounds` connections with the fixture host key, its host
+ * certificate and an ECDSA key of its own, then says it is done.
+ */
+def serve(channel, rounds) {
+  var server = ssh.SshServer({
+    port: 0,
+    host_keys: [
+      ssh.load_private(_read('host_ed25519'), nil),
+      ssh.generate('ecdsa', nil, nil),
+    ],
+    host_certificates: [_read('host_ed25519-cert.pub')],
+  })
+
+  server.on_password(@(session, password) => password == 'secret')
+  server.on_exec(@(session, channel, command) {
+    channel.write('ran ${command}\n')
+    channel.exit(0)
+  })
+
+  server.bind()
+  channel.send(server.address().port())
+
+  iter var i = 0; i < rounds; i++ {
+    server.accept()
+  }
+
+  channel.send('done')
+}

@@ -44,7 +44,7 @@ import .ciphers { CIPHERS, MACS }
 import .connection { Channel, Connection, OPEN_FAILURES }
 import .errors { AuthenticationError, ConnectionClosed, ProtocolError, SshError }
 import .kex { METHODS }
-import .keys { SIGNATURE_ALGORITHMS, from_blob }
+import .keys { SIGNATURE_ALGORITHMS, from_blob, parse_public }
 import .known_hosts { match_patterns }
 import .transport { Transport }
 import .wire { Reader, Writer }
@@ -142,6 +142,7 @@ class _SessionState {
  * | `host` | `127.0.0.1` | The address to bind to |
  * | `port` | `22` | The port to bind to |
  * | `host_keys` | none | `PrivateKey` objects to prove the server's identity with |
+ * | `host_certificates` | none | Host certificates for those keys, as `PublicKey` objects or their text, as OpenSSH's `HostCertificate` gives them |
  * | `banner` | none | Text shown to clients before they log in |
  * | `login_grace` | `120000` | Milliseconds a client has to log in |
  * | `idle_timeout` | none | Milliseconds a logged-in connection may stay silent |
@@ -175,6 +176,12 @@ class SshServer {
     self.allow_tcp_forwarding = given.get('allow_tcp_forwarding', false)
 
     self._host_keys = given.get('host_keys', []).clone()
+    self._host_certificates = []
+
+    for certificate in given.get('host_certificates', []) {
+      self.add_host_certificate(certificate)
+    }
+
     self._transport_options = {
       kex: given.get('kex', METHODS),
       ciphers: given.get('ciphers', CIPHERS),
@@ -205,6 +212,28 @@ class SshServer {
    */
   add_host_key(key) {
     self._host_keys.append(key)
+
+    return self
+  }
+
+  /**
+   * Adds a certificate for one of the host keys, signed by an authority
+   * that clients list with `@cert-authority` in `known_hosts`, as
+   * `ssh-keygen -s ca -h` makes one. A client that asks for the
+   * certificate form of the key's type is shown the certificate.
+   *
+   * @param {PublicKey|string} certificate
+   * @returns SshServer itself.
+   * @throws ValueError if it is not a host certificate.
+   */
+  add_host_certificate(certificate) {
+    var key = is_string(certificate) ? parse_public(certificate) : certificate
+
+    if key.certificate == nil or key.certificate.kind != 'host' {
+      raise ValueError('${key.type} is not a host certificate')
+    }
+
+    self._host_certificates.append(key)
 
     return self
   }
@@ -494,9 +523,27 @@ class SshServer {
       }
     }
 
+    for certificate in self._host_certificates {
+      var key = certificate.certificate.key
+
+      if !self._host_keys.some(@(one) => one.public().equals(key, true)) {
+        self._report(
+          SshError(
+            'no host key for the certificate of ${key.fingerprint(nil)}',
+            nil,
+          ),
+          session,
+        )
+        socket.close()
+
+        return self
+      }
+    }
+
     var options = self._transport_options.clone()
 
     options.host_keys = self._host_keys
+    options.host_certificates = self._host_certificates
 
     var transport = Transport(socket, 'server', options)
 

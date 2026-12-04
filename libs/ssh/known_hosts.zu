@@ -26,7 +26,9 @@ import base64
 import crypto
 import os
 
-import .keys { parse_public }
+import .keys { key_type, parse_public }
+
+var _CERT_SUFFIX = '-cert-v01@openssh.com'
 
 # Whether `name` matches one pattern, with `*` for any run of characters
 # and `?` for any one, compared without regard to case.
@@ -309,6 +311,54 @@ class KnownHosts {
     }
 
     return listed ? 'changed' : 'unknown'
+  }
+
+  /**
+   * Puts the host key algorithms this file can check for a host first,
+   * keeping the order of `algorithms` otherwise, as OpenSSH orders its
+   * offer.
+   *
+   * A server picks the first algorithm in the client's list that it
+   * has a key for. If a host is listed with only its ECDSA key and the
+   * client asks for Ed25519 first, the server proves itself with a key
+   * the file does not have, and the check reports it as changed. So the
+   * types listed for the host go first, and when an `@cert-authority`
+   * line names the host, so do all the certificate forms.
+   *
+   * @param string host
+   * @param ?number port
+   * @param list algorithms
+   * @returns list
+   */
+  preferred_algorithms(host: string, port: ?number, algorithms: list) {
+    var types = []
+    var authority = false
+
+    for entry in self.entries {
+      if entry.marker == 'revoked' or !entry.names(host, port) {
+        continue
+      }
+
+      if entry.marker == 'cert-authority' {
+        authority = true
+      } else {
+        types.append(entry.key.base_type())
+      }
+    }
+
+    var first = []
+    var last = []
+
+    for name in algorithms {
+      if (authority and name.ends_with(_CERT_SUFFIX)) or
+          types.contains(key_type(name)) {
+        first.append(name)
+      } else {
+        last.append(name)
+      }
+    }
+
+    return first + last
   }
 
   /**

@@ -93,6 +93,43 @@ var SIGNATURE_ALGORITHMS = [
   'rsa-sha2-256',
 ]
 
+/**
+ * The host key algorithms a client offers, most preferred first: each
+ * signature algorithm's certificate form, then the plain ones, in
+ * OpenSSH's order. A server with a host certificate proves itself with
+ * the certificate, which `known_hosts` trusts through an
+ * `@cert-authority` line.
+ *
+ * @type list
+ */
+var HOST_KEY_ALGORITHMS = SIGNATURE_ALGORITHMS.map(
+  @(name) => name + _CERT_SUFFIX,
+) +
+    SIGNATURE_ALGORITHMS
+
+/**
+ * The plain key type an algorithm name signs with: `ssh-rsa` for the
+ * RSA signature algorithms, and the name itself, without any
+ * certificate suffix, for the others.
+ *
+ * ```zuri
+ * import ssh.keys
+ *
+ * echo keys.key_type('rsa-sha2-512-cert-v01@openssh.com')
+ * ```
+ * ```
+ * ssh-rsa
+ * ```
+ *
+ * @param string algorithm
+ * @returns string
+ */
+def key_type(algorithm: string) {
+  var name = algorithm.replace(_CERT_SUFFIX, '', false)
+
+  return name.starts_with('rsa-sha2-') ? 'ssh-rsa' : name
+}
+
 def _unsigned(value: bytes) {
   var at = 0
 

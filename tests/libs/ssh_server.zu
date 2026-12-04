@@ -1,0 +1,188 @@
+/**
+ * An `SshClient` and an `SshServer` over loopback: the host key a
+ * client is shown and how it decides whether to go on, with host
+ * certificates, plain keys, revoked keys and changed keys.
+ *
+ * The server runs in a spawned isolate (see `ssh_server_app.zu`). The
+ * host certificate in `ssh_fixture` was signed by `ssh-keygen -s` with
+ * the key whose public half is `host_ca.pub`, for `127.0.0.1`.
+ */
+
+import isolate
+import os
+import ssh
+import ssh.known_hosts { KnownHosts }
+
+import .ssh_server_app
+
+isolate.configure(2)
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def raised(body) {
+  catch {
+    body()
+
+    return nil
+  } as error {
+    return typeof(error)
+  }
+}
+
+def section(title) {
+  echo ''
+  echo '== ${title} =='
+}
+
+var fixtures = os.join_paths(os.dir_name(__file__), 'ssh_fixture')
+
+def read(name) {
+  return file(os.join_paths(fixtures, name)).read().trim()
+}
+
+var authority = read('host_ca.pub')
+var plain = ssh.parse_public(read('host_ed25519.pub'))
+var stranger = ssh.parse_public(read('ed25519.pub'))
+
+var channel = isolate.channel()
+var task = isolate.spawn(ssh_server_app.serve, channel, 10)
+var port = channel.recv()
+var where = '[127.0.0.1]:${port}'
+
+# Connects, runs one command, and says which key the server was known
+# by, or what was raised.
+def visit(options) {
+  var given = { password: 'secret', agent: false }
+
+  for name, value in options {
+    given[name] = value
+  }
+
+  catch {
+    var client = ssh.connect('ada@127.0.0.1:${port}', given)
+    var key = client.host_key()
+    var output = client.exec('hello', nil).stdout.to_string().trim()
+
+    client.close()
+
+    return '${key.type} ${output}'
+  } as error {
+    return typeof(error)
+  }
+}
+
+def known(text) {
+  return KnownHosts(nil).read(text)
+}
+
+section('host certificates')
+
+check(
+  'an authority for the host is enough',
+  visit({ known_hosts: known('@cert-authority ${where} ${authority}') }),
+  'ssh-ed25519-cert-v01@openssh.com ran hello',
+)
+check(
+  'an authority for other hosts is not',
+  visit({ known_hosts: known('@cert-authority example.com ${authority}') }),
+  'UnknownHostKey',
+)
+check(
+  'the plain key the certificate is for is enough too',
+  visit({ known_hosts: known('${where} ${plain.to_openssh()}') }),
+  'ssh-ed25519-cert-v01@openssh.com ran hello',
+)
+check(
+  'a revoked authority is refused',
+  visit({
+    known_hosts: known(
+      '@cert-authority * ${authority}\n@revoked * ${authority}',
+    ),
+  }),
+  'RevokedHostKey',
+)
+check(
+  'asking for plain keys only gets the plain key',
+  visit({
+    known_hosts: known('${where} ${plain.to_openssh()}'),
+    host_key_algorithms: ['ssh-ed25519'],
+  }),
+  'ssh-ed25519 ran hello',
+)
+
+section('what the options decide')
+
+check(
+  'a changed key is refused even with checking off',
+  visit({
+    known_hosts: known('${where} ${stranger.to_openssh()}'),
+    host_key_check: 'off',
+  }),
+  'HostKeyMismatch',
+)
+check(
+  'off lets an unknown host through',
+  visit({ known_hosts: known(''), host_key_check: 'off' }),
+  'ssh-ed25519-cert-v01@openssh.com ran hello',
+)
+
+var recorded = known('')
+
+visit({ known_hosts: recorded, host_key_check: 'accept-new' })
+check(
+  'accept-new records the plain key under the certificate',
+  [recorded.entries.length(), recorded.entries[0].key.equals(plain, true)],
+  [1, true],
+)
+
+var asked = []
+
+check(
+  'on_host_key decides about an unknown host',
+  visit({
+    known_hosts: known(''),
+    on_host_key: @(key, status) {
+      asked.append(status)
+
+      return true
+    },
+  }),
+  'ssh-ed25519-cert-v01@openssh.com ran hello',
+)
+check('and is told it is unknown', asked, ['unknown'])
+check(
+  'a pinned key is asked for by its own algorithm',
+  visit({ known_hosts: known(''), host_key: plain }),
+  'ssh-ed25519 ran hello',
+)
+
+check('the server served every connection', channel.recv(), 'done')
+task.join(nil)
+
+section('certificates the server takes')
+
+var server = ssh.SshServer({ port: 0 })
+
+check(
+  'a user certificate is not a host certificate',
+  raised(@() => server.add_host_certificate(read('ada-cert.pub'))),
+  'ValueError',
+)
+
+echo ''
+echo '${_passed} passed, ${_failed} failed'
