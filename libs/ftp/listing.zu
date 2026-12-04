@@ -175,7 +175,7 @@ def parse_facts(line: string) {
 def parse_list(text: string, options: ?dict) {
   var given = options == nil ? {} : options
   var entries = []
-  var lines = text.replace('\r\n', '\n').split('\n')
+  var lines = text.replace('\r\n', '\n', false).split('\n')
   var pending = nil
 
   for line in lines {

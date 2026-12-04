@@ -1,15 +1,27 @@
 /**
  * @module ftp
  *
- * File transfer over FTP and FTPS, as a client and as a server.
+ * The `ftp` module transfers files over FTP, FTPS, SFTP and SCP. It
+ * has a client and a server for each protocol, and the parts they
+ * share.
  *
- * The client speaks FTP as RFC 959 defines it, with the extensions
- * servers use today: TLS (RFC 4217), machine-readable listings and
- * modification times (RFC 3659), IPv6 (RFC 2428), UTF-8 file names
- * (RFC 2640), virtual hosts (RFC 7151), compression and checksums. It
- * reads the listings of Unix, Windows, VMS and mainframe servers that
- * predate all of that. The server is the other side of the same
- * protocol, serving files from a `FileSystem`.
+ * The FTP client speaks the protocol as RFC 959 defines it, with the
+ * extensions servers use today: TLS (RFC 4217), machine-readable
+ * listings and modification times (RFC 3659), IPv6 (RFC 2428), UTF-8
+ * file names (RFC 2640), virtual hosts (RFC 7151), compression and
+ * checksums. It reads the listings of Unix, Windows, VMS and mainframe
+ * servers that predate all of that.
+ *
+ * SFTP runs over SSH, from the `ssh` module. The client asks for
+ * version 6 of the protocol and works with any server from version 3
+ * up. The server speaks version 3 with OpenSSH's extensions, as
+ * OpenSSH's own server does. SCP, the older way of copying files over
+ * SSH, is there for servers that offer nothing else, and the SFTP
+ * server can answer it too, for `scp -O`.
+ *
+ * The servers serve files from a `FileSystem`, and the clients
+ * describe files as `Entry` objects, so the same code lists, fetches
+ * or serves files over any of these protocols.
  *
  * ```zuri,ignore
  * import ftp
@@ -25,9 +37,13 @@
  * | `download()` | fetches one file, opening and closing the connection |
  * | `upload()` | sends one file, opening and closing the connection |
  * | `FtpClient` | a connection to an FTP server |
- * | `RemoteFile` | a file on the server, read or written in pieces |
+ * | `RemoteFile` | a file on an FTP server, read or written in pieces |
  * | `Entry` | one file or directory, as a listing describes it |
  * | `FtpServer` | the receiving side of FTP and FTPS |
+ * | `SftpClient` | a connection to an SFTP server, over SSH |
+ * | `SftpFile` | a file on an SFTP server, read or written in pieces |
+ * | `SftpServer` | the receiving side of SFTP, and of SCP, over an `SshServer` |
+ * | `ScpClient` | copies files with SCP, for servers without SFTP |
  * | `FileSystem` | where a server keeps its files |
  * | `LocalFileSystem` | a directory on disk, served as the whole tree |
  * | `MemoryFileSystem` | files held in memory |
@@ -62,12 +78,20 @@
  * session of its control connection, so nobody else can connect to a
  * passive port and take a transfer over.
  *
+ * An `sftp://` connection is encrypted from the start, and checks the
+ * server's host key against `known_hosts`, refusing a server it has no
+ * key for unless `host_key_check` says otherwise.
+ *
  * ### Running a server
  *
  * `FtpServer` serves one connection at a time with `listen()`, and
  * `ftp.pool` serves many at once on a pool of isolates. Who may log in
  * and what each account sees is decided by `add_user()`, or by an
  * `on_auth` handler for anything else.
+ *
+ * `SftpServer` works the same way, with `add_user()` taking keys as
+ * well as passwords, and `on_session` in place of `on_auth`, since SSH
+ * has already logged the account in by the time SFTP starts.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
@@ -86,6 +110,11 @@ import @.filesystem {
   Permissions,
 }
 import @.server { FtpServer, FtpSession }
+import @.sftp { SftpClient, SftpFile }
+import @.sftp
+import @.sftp_server { SftpServer, SftpSession }
+import @.scp { ScpClient }
+import @.scp
 import @.transfer { TransferRecord }
 import @.listing
 import @.pool
@@ -93,29 +122,72 @@ import @.pool
 /**
  * Opens a connection to the server a URL names, and logs in.
  *
- * `ftp://` and `ftps://` URLs open an `FtpClient`. The options are
- * those of `FtpClient.connect()`.
+ * `ftp://` and `ftps://` URLs open an `FtpClient`, with the options of
+ * `FtpClient.connect()`. `sftp://` URLs open an `SftpClient`, and
+ * `scp://` URLs an `ScpClient`, with the options of their own
+ * `connect()`.
  *
  * @param string address
  * @param ?dict options
- * @returns FtpClient
+ * @returns {FtpClient|SftpClient|ScpClient}
  * @throws ValueError if the scheme is not one this module speaks.
  * @throws AuthenticationError if the login is refused.
  * @throws ConnectionClosed if the server can't be reached.
  */
 def connect(address: string, options: ?dict) {
+  if _is_sftp(address) {
+    return SftpClient.connect(address, options)
+  }
+
+  if _is_scp(address) {
+    return ScpClient.connect(address, options)
+  }
+
   return FtpClient.connect(address, options)
+}
+
+def _is_sftp(address: string) {
+  return address.lower().starts_with('sftp://')
+}
+
+def _is_scp(address: string) {
+  return address.lower().starts_with('scp://')
 }
 
 # The file a URL names, or an error saying the URL names none.
 def _file_of(address: string) {
-  var path = client.url_path(url.parse(address).path)
+  var given = url.parse(address).path
+  var path = _is_sftp(address) or _is_scp(address)
+      ? sftp.url_path(given)
+      : client.url_path(given)
 
   if path == nil {
     raise ValueError('${address} does not name a file')
   }
 
   return path
+}
+
+# Where to log in for a URL that names a file. An SFTP client would
+# take the file's path as a directory to start in, so it goes.
+def _server_of(address: string) {
+  if !_is_sftp(address) and !_is_scp(address) {
+    return address
+  }
+
+  var parsed = url.parse(address)
+
+  parsed.path = ''
+
+  return parsed.to_string()
+}
+
+def _finish(session) {
+  if instance_of(session, SftpClient) or instance_of(session, ScpClient) {
+    session.close()
+  } else {
+    session.quit()
+  }
 }
 
 /**
@@ -132,8 +204,11 @@ def _file_of(address: string) {
  * })
  * ```
  *
- * A path in a URL is relative to the directory the login starts in, as
- * RFC 1738 has it. Start it with `%2F` to make it absolute.
+ * In an `ftp://` or `ftps://` URL, the path is relative to the
+ * directory the login starts in, as RFC 1738 has it; start it with
+ * `%2F` to make it absolute. In an `sftp://` or `scp://` URL it is
+ * absolute, and `/~/` at the start makes it relative to the login
+ * directory.
  *
  * @param string address
  * @param string local: where to write the file.
@@ -142,12 +217,12 @@ def _file_of(address: string) {
  */
 def download(address: string, local: string, options: ?dict) {
   var path = _file_of(address)
-  var session = connect(address, options)
+  var session = connect(_server_of(address), options)
 
   catch {
     var remote = session.download(path, local, options)
 
-    session.quit()
+    _finish(session)
 
     return remote
   } as error {
@@ -168,11 +243,11 @@ def download(address: string, local: string, options: ?dict) {
  */
 def upload(local: string, address: string, options: ?dict) {
   var path = _file_of(address)
-  var session = connect(address, options)
+  var session = connect(_server_of(address), options)
 
   catch {
     session.upload(local, path, options)
-    session.quit()
+    _finish(session)
   } as error {
     session.close()
     raise error

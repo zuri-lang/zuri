@@ -1,0 +1,105 @@
+/**
+ * The servers `ftp_scp.zu` runs, each in an isolate of its own.
+ */
+
+import ftp
+import ftp.scp
+import ssh
+
+/**
+ * SCP over memory, through `SftpServer`, with a read-only account. It
+ * serves until the account `stop` starts a session, then sends what its
+ * handlers saw back down the channel.
+ */
+def files_server(channel) {
+  var files = ftp.MemoryFileSystem(nil)
+  var writer = files.open_write('/readme.txt', {})
+
+  writer.puts('Read me.\n')
+  writer.close()
+
+  var server = ftp.SftpServer({
+    port: 0,
+    scp: true,
+    host_keys: [ssh.generate('ed25519', nil, nil)],
+  })
+  var seen = { transfers: [], changes: [], errors: [] }
+
+  server.add_user('ada', 'secret', { filesystem: files })
+  server.add_user('guest', 'guest', {
+    filesystem: files,
+    permissions: ftp.Permissions.read_only(),
+  })
+  server.add_user('stop', 'stop', { filesystem: files })
+
+  server.on_session(@(session) {
+    if session.username == 'stop' {
+      server.close()
+
+      return false
+    }
+  })
+
+  server.on_transfer(@(session, record) {
+    seen.transfers.append(
+      '${record.direction} ${record.path} ${record.bytes} ${record.protocol}',
+    )
+  })
+
+  server.on_change(@(session, change) {
+    seen.changes.append('${change.action} ${change.path}')
+  })
+
+  server.on_error(@(error, session) {
+    seen.errors.append(error.message)
+  })
+
+  channel.send(server.address().port())
+  server.listen()
+  channel.send(seen)
+}
+
+/**
+ * A server that answers every download with something other than what
+ * was asked for, the way CVE-2019-6111 describes. It serves one
+ * connection.
+ */
+def hostile_server(channel) {
+  var server = ssh.SshServer({
+    port: 0,
+    host_keys: [ssh.generate('ed25519', nil, nil)],
+  })
+
+  server.on_password(@(session, password) => true)
+  server.on_exec(@(session, opened, command) {
+    var wanted = scp.parse_command(command).paths[0].text
+    var answers = {
+      'escape.txt': 'C0644 4 ../escape.txt\n',
+      'slash.txt': 'C0644 4 sub/slash.txt\n',
+      'swap.txt': 'C0644 4 authorized_keys\n',
+      'folder.txt': 'D0755 0 folder.txt\n',
+    }
+
+    # The client's go-ahead.
+    opened.read(1)
+
+    catch {
+      opened.write(answers[wanted])
+      opened.write('evil')
+      opened.write(bytes([0]))
+      opened.read(1)
+    } as error {
+      # The client hung up, as it should.
+    }
+
+    catch {
+      opened.exit(0)
+    } as error {
+      # Gone already.
+    }
+  })
+
+  channel.send(server.address().port())
+  server.accept()
+  channel.send(true)
+}

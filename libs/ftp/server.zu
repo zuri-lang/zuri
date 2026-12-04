@@ -2558,7 +2558,7 @@ class FtpServer {
           lines.append(
             parsed.path == '' or !target.is_dir()
                 ? entry.name
-                : '${parsed.path.rtrim()}/${entry.name}'.replace('//', '/'),
+                : '${parsed.path.rtrim()}/${entry.name}'.replace('//', '/', false),
           )
         }
       }

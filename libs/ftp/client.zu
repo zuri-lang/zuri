@@ -1912,7 +1912,7 @@ class FtpClient {
         target,
       )
 
-      for line in text.replace('\r\n', '\n').split('\n') {
+      for line in text.replace('\r\n', '\n', false).split('\n') {
         if line.trim() == '' {
           continue
         }
@@ -1957,7 +1957,7 @@ class FtpClient {
     )
     var found = []
 
-    for line in text.replace('\r\n', '\n').split('\n') {
+    for line in text.replace('\r\n', '\n', false).split('\n') {
       if line.trim() != '' {
         found.append(line)
       }

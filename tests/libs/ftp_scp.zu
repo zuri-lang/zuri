@@ -1,0 +1,312 @@
+/**
+ * SCP: the commands a server is asked to run, the client against the
+ * SCP side of `SftpServer` over real sockets, and the client against a
+ * server that sends what it was not asked for.
+ *
+ * The servers run in spawned isolates (see `ftp_scp_app.zu`) so that
+ * both ends live in one test process.
+ */
+
+import ftp
+import ftp.scp
+import isolate
+import os
+import ssh
+
+import .ftp_scp_app
+
+isolate.configure(4)
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def ok(label, condition) {
+  check(label, condition, true)
+}
+
+def raised(body) {
+  catch {
+    body()
+
+    return nil
+  } as error {
+    return error
+  }
+}
+
+def section(title) {
+  echo ''
+  echo '== ${title} =='
+}
+
+section('commands')
+
+check('quote', scp.quote('reports/q3 final.csv'), '\'reports/q3 final.csv\'')
+check('quote a quote', scp.quote('it\'s'), '\'it\'\\\'\'s\'')
+
+var upload = scp.parse_command('scp -v -r -p -t -- /srv/upload')
+
+check(
+  'scp -t receives',
+  [upload.sink, upload.recursive, upload.preserve, upload.paths[0].text],
+  [true, true, true, '/srv/upload'],
+)
+
+var odd = scp.parse_command('scp -f \'odd $(touch x) name.txt\'')
+
+check(
+  'a quoted path is taken as written',
+  [odd.sink, odd.paths[0].text, odd.paths[0].glob],
+  [false, 'odd $(touch x) name.txt', false],
+)
+ok(
+  'wildcards outside quotes are seen',
+  scp.parse_command('scp -f logs/*.gz').paths[0].glob,
+)
+ok(
+  'wildcards inside quotes are not',
+  !scp.parse_command('scp -f \'logs/*.gz\'').paths[0].glob,
+)
+ok('a leading ~ is seen', scp.parse_command('scp -f ~/notes.txt').paths[0].home)
+check(
+  'double quotes and backslashes',
+  scp.parse_command('scp -t "a \\"b\\"" ').paths[0].text,
+  'a "b"',
+)
+check('combined flags', scp.parse_command('scp -rpt dir').recursive, true)
+check('other commands are not SCP', scp.parse_command('ls -l'), nil)
+check(
+  '-t takes one target',
+  typeof(raised(@() => scp.parse_command('scp -t a b'))),
+  'ValueError',
+)
+check(
+  'unknown options are refused',
+  typeof(raised(@() => scp.parse_command('scp -Z -t x'))),
+  'ValueError',
+)
+
+section('scp to SftpServer')
+
+var channel = isolate.channel()
+var task = isolate.spawn(ftp_scp_app.files_server, channel)
+var port = channel.recv()
+var login = { password: 'secret', host_key_check: 'off', agent: false }
+var local = os.create_temp_dir('zuri-ftp-scp')
+
+def local_path(name) {
+  return os.join_paths(local, name)
+}
+
+file(local_path('notes.txt'), 'w').write('Some notes.\n')
+os.set_times(local_path('notes.txt'), 1709555696, 1709555696, true)
+os.create_dir(local_path('tree'), nil, false)
+os.create_dir(local_path(os.join_paths('tree', 'inner')), nil, false)
+file(local_path(os.join_paths('tree', 'a.txt')), 'w').write('a\n')
+file(local_path(os.join_paths('tree', 'inner', 'b.txt')), 'w').write('bb\n')
+
+var failure = raised(@() {
+  var client = ftp.ScpClient.connect('scp://ada@127.0.0.1:${port}', login)
+
+  client.upload(local_path('notes.txt'), 'notes.txt', nil)
+
+  var fetched = client.download('notes.txt', local_path('back.txt'), nil)
+
+  check(
+    'a file goes up and comes back',
+    file(local_path('back.txt')).read(),
+    'Some notes.\n',
+  )
+  check(
+    'download describes it',
+    [fetched.name, fetched.size, fetched.type],
+    ['notes.txt', 12, 'file'],
+  )
+
+  client.upload(local_path('notes.txt'), 'kept.txt', { preserve: true })
+  client.download('kept.txt', local_path('kept.txt'), { preserve: true })
+  check(
+    'preserve keeps the modification time both ways',
+    os.stat(local_path('kept.txt'), true).mtime,
+    1709555696,
+  )
+
+  client.upload(local_path('tree'), '/', { recursive: true })
+  client.download('/tree', local_path('copy'), { recursive: true })
+  check(
+    'a directory goes up and comes back',
+    [
+      file(local_path(os.join_paths('copy', 'a.txt'))).read(),
+      file(local_path(os.join_paths('copy', 'inner', 'b.txt'))).read(),
+    ],
+    ['a\n', 'bb\n'],
+  )
+
+  os.create_dir(local_path('globbed'), nil, false)
+  client.download('/tree/*.txt', local_path('globbed'), { glob: true })
+  check(
+    'the server expands wildcards when asked',
+    os
+        .read_dir(local_path('globbed'), false)
+        .filter(@(name) => !name.starts_with('.')),
+    ['a.txt'],
+  )
+
+  check(
+    'a directory needs recursive',
+    typeof(raised(@() => client.upload(local_path('tree'), 'x', nil))),
+    'ValueError',
+  )
+  check(
+    'a missing file is an error from the server',
+    raised(@() => client.download('missing.txt', local_path('m.txt'), nil))
+        .message,
+    'scp: /missing.txt: /missing.txt does not exist',
+  )
+  check(
+    'a directory is not sent without recursive',
+    raised(@() => client.download('/tree', local_path('t'), nil)).message,
+    'scp: tree: not a regular file',
+  )
+  client.close()
+
+  section('urls')
+
+  ftp.upload(
+    local_path('notes.txt'),
+    'scp://ada:secret@127.0.0.1:${port}/~/by-url.txt',
+    { host_key_check: 'off', agent: false },
+  )
+  ftp.download(
+    'scp://ada:secret@127.0.0.1:${port}/by-url.txt',
+    local_path('by-url.txt'),
+    { host_key_check: 'off', agent: false },
+  )
+  check(
+    'ftp.upload and ftp.download take scp://',
+    file(local_path('by-url.txt')).read(),
+    'Some notes.\n',
+  )
+
+  section('the server keeps names inside the target')
+
+  var raw = ssh.connect('ada@127.0.0.1:${port}', login)
+  var sink = raw.open_exec('scp -t /', nil)
+
+  sink.read(1)
+  sink.write('C0644 4 ../escape.txt\n')
+
+  var answer = sink.read(nil)
+
+  check('it refuses a name that climbs out', answer[0], 2)
+  ok('and says why', answer.to_string().contains('unexpected file name'))
+  sink.close_quietly()
+  raw.close()
+
+  section('a read-only account')
+
+  var guest = ftp.ScpClient.connect('scp://guest@127.0.0.1:${port}', {
+    password: 'guest',
+    host_key_check: 'off',
+    agent: false,
+  })
+
+  check(
+    'it may not upload',
+    raised(@() => guest.upload(local_path('notes.txt'), 'new.txt', nil))
+        .message,
+    'scp: /new.txt: Permission denied',
+  )
+  guest.download('readme.txt', local_path('readme.txt'), nil)
+  check('it may download', file(local_path('readme.txt')).read(), 'Read me.\n')
+  guest.close()
+})
+
+if failure != nil {
+  _failed++
+  echo '  [FAIL] the session raised ${typeof(failure)}: ${failure.message}'
+}
+
+# Starting a session as `stop` shuts the server down, once this
+# connection ends.
+var stopper = ftp.ScpClient.connect('scp://stop@127.0.0.1:${port}', {
+  password: 'stop',
+  host_key_check: 'off',
+  agent: false,
+})
+
+raised(@() => stopper.download('readme.txt', local_path('stop.txt'), nil))
+stopper.close()
+
+var seen = channel.recv()
+
+task.join(nil)
+
+section('a server that sends what was not asked for')
+
+var hostile_channel = isolate.channel()
+var hostile_task = isolate.spawn(ftp_scp_app.hostile_server, hostile_channel)
+var hostile_port = hostile_channel.recv()
+var inside = local_path('inside')
+
+os.create_dir(inside, nil, false)
+
+var hostile = ftp.ScpClient.connect('scp://ada@127.0.0.1:${hostile_port}', {
+  password: 'any',
+  host_key_check: 'off',
+  agent: false,
+})
+
+for name in ['escape.txt', 'slash.txt', 'swap.txt', 'folder.txt'] {
+  check(
+    'the client refuses what it gets for ${name}',
+    typeof(raised(@() => hostile.download(name, inside, nil))),
+    'ProtocolError',
+  )
+}
+
+check(
+  'nothing was written',
+  os.read_dir(inside, false).filter(@(name) => !name.starts_with('.')),
+  [],
+)
+ok('nothing escaped', !file(local_path('escape.txt')).exists())
+hostile.close()
+hostile_channel.recv()
+hostile_task.join(nil)
+
+section('what the server saw')
+
+check('no errors', seen.errors, [])
+ok(
+  'uploads are recorded as scp',
+  seen.transfers.contains('upload /notes.txt 12 scp'),
+)
+ok(
+  'downloads are recorded as scp',
+  seen.transfers.contains('download /readme.txt 9 scp'),
+)
+ok(
+  'directories made and times kept are recorded',
+  seen.changes.contains('mkdir /tree/inner') and
+      seen.changes.contains('set_times /kept.txt'),
+)
+
+os.remove_dir(local, true)
+
+echo ''
+echo '${_passed} passed, ${_failed} failed'

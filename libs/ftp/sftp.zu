@@ -1,0 +1,1575 @@
+/**
+ * @module sftp
+ *
+ * The SFTP client: files on a server reached over SSH.
+ *
+ * ```zuri,ignore
+ * import ftp.sftp { SftpClient }
+ *
+ * var client = SftpClient.connect('sftp://ada@files.example.com', { keys: [file('/home/ada/.ssh/id_ed25519').read()] })
+ *
+ * client.download('/reports/q3.csv', 'q3.csv', { resume: true })
+ *
+ * for entry in client.list('/reports') {
+ *   echo '${entry.name} ${entry.size}'
+ * }
+ *
+ * client.close()
+ * ```
+ *
+ * The client asks for version 6 of the protocol and works with whatever
+ * the server offers from 3 up, using OpenSSH's extensions where the
+ * server has them: renaming over an existing file, hard links, `fsync`,
+ * free space and its read and write limits. Reads and writes keep many
+ * requests in flight at once, so a transfer is not held to one round
+ * trip per block.
+ *
+ * Paths are the server's, always written with `/`. A relative path is
+ * taken from the directory set with `cd()`, which starts as the one the
+ * server logs the account into.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import convert
+import hash
+import os
+import ssh
+import ssh.wire { Reader, Writer }
+import struct
+import url
+
+import ._sftp
+import .entry { Entry }
+import .errors { * }
+
+# How many reads or writes are in flight at once, as OpenSSH's `sftp`
+# keeps them.
+var _IN_FLIGHT = 64
+
+# The block size when the server does not say what it takes.
+var _BLOCK = 32768
+
+# The longest packet accepted from a server.
+var _MAX_PACKET = 1048576 * 4
+
+def _join(directory: string, name: string) {
+  if name.starts_with('/') {
+    return name
+  }
+
+  return directory.ends_with('/') ? directory + name : directory + '/' + name
+}
+
+def _base(path: string) {
+  var trimmed = path.length() > 1 and path.ends_with('/')
+      ? path[0, path.length() - 1]
+      : path
+  var slash = trimmed.last_index_of('/')
+
+  return slash < 0 ? trimmed : trimmed[slash + 1, trimmed.length()]
+}
+
+def _parent(path: string) {
+  var slash = path.last_index_of('/')
+
+  return slash <= 0 ? '/' : path[0, slash]
+}
+
+/**
+ * The file or directory a URL's path names, as the `sftp` URI draft
+ * reads it: absolute, unless it starts with `/~/`, which makes it
+ * relative to the directory the login starts in. `nil` when the URL
+ * names nothing.
+ *
+ * ```zuri
+ * import ftp.sftp
+ *
+ * echo sftp.url_path('/var/backups/db.gz')
+ * echo sftp.url_path('/~/reports/q3%20final.csv')
+ * echo sftp.url_path('/')
+ * ```
+ *
+ * ```console
+ * /var/backups/db.gz
+ * reports/q3 final.csv
+ * nil
+ * ```
+ *
+ * @param string path: the path of a URL, still percent-encoded.
+ * @returns ?string
+ */
+def url_path(path: string) {
+  var decoded = url.decode(path)
+
+  if decoded == '' or decoded == '/' or decoded == '/~' or decoded == '/~/' {
+    return nil
+  }
+
+  return decoded.starts_with('/~/') ? decoded[3, decoded.length()] : decoded
+}
+
+/**
+ * A file open on the server.
+ *
+ * @printable
+ */
+class SftpFile {
+
+  /**
+   * @internal
+   */
+  @new(client, handle: bytes, path: string, offset: number) {
+    self._client = client
+    self._handle = handle
+    self._offset = offset
+    self._closed = false
+    self.path = path
+  }
+
+  /**
+   * Reads up to `length` bytes from where the last read or write ended.
+   *
+   * @param ?number length
+   * @returns bytes empty at the end of the file.
+   */
+  read(length: ?number) {
+    var data = self._client.read_handle(
+      self._handle,
+      self._offset,
+      length or self._client.block_size(),
+    )
+
+    self._offset += data.length()
+
+    return data
+  }
+
+  /**
+   * Writes data where the last read or write ended.
+   *
+   * @param {bytes|string} data
+   * @returns SftpFile itself.
+   */
+  write(data) {
+    var raw = is_string(data) ? data.to_bytes() : data
+
+    self._client.write_handle(self._handle, self._offset, raw)
+    self._offset += raw.length()
+
+    return self
+  }
+
+  /**
+   * Moves to `offset`.
+   *
+   * @param number offset
+   * @returns SftpFile itself.
+   */
+  seek(offset: number) {
+    self._offset = offset
+
+    return self
+  }
+
+  /**
+   * Where the next read or write starts.
+   *
+   * @returns number
+   */
+  tell() {
+    return self._offset
+  }
+
+  /**
+   * The file's attributes, from the open handle.
+   *
+   * @returns Entry
+   */
+  stat() {
+    return self._client.stat_handle(self._handle, self.path)
+  }
+
+  /**
+   * Asks the server to write the file to storage now, when it offers
+   * `fsync@openssh.com`.
+   *
+   * @returns SftpFile itself.
+   * @throws NotSupported if the server cannot.
+   */
+  sync() {
+    self._client.sync_handle(self._handle)
+
+    return self
+  }
+
+  /**
+   * Closes the file.
+   */
+  close() {
+    if !self._closed {
+      self._closed = true
+      self._client.close_handle(self._handle)
+    }
+  }
+
+  to_string() {
+    return '<SftpFile ${self.path}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * A connection to an SFTP server.
+ *
+ * @printable
+ */
+class SftpClient {
+
+  /**
+   * @internal
+   */
+  @new(channel, ssh_client, settings: dict) {
+    self._channel = channel
+    self._ssh = ssh_client
+    self._settings = settings
+    self._buffer = bytes(0)
+    self._next_id = 1
+    self._replies = {}
+    self._closed = false
+
+    /**
+     * The protocol version both sides use.
+     * @type number
+     */
+    self.version = 3
+
+    /**
+     * The extensions the server offers, by name, with their data.
+     * @type dict
+     */
+    self.extensions = {}
+    self._limits = nil
+    self._cwd = '/'
+  }
+
+  /**
+   * Connects to a server, logs in, and starts SFTP.
+   *
+   * `address` is `sftp://user@host:port/path`, or `user@host`. When the
+   * path names a directory, the session starts there; `url_path()`
+   * says how it is read. The options are those of `ssh.connect()`, and:
+   *
+   * | Option | Default | What it does |
+   * | - | - | - |
+   * | `version` | `6` | The highest protocol version to ask for |
+   * | `ssh` | none | A connected `SshClient` to run over, instead of connecting |
+   *
+   * @param string address
+   * @param ?dict options
+   * @returns SftpClient
+   */
+  static connect(address: string, options: ?dict) {
+    var given = options == nil ? {} : options.clone()
+    var target = address
+    var start = nil
+
+    if address.starts_with('sftp://') {
+      var parsed = url.parse(address)
+
+      target = (parsed.username ? url.decode(parsed.username) + '@' : '') +
+          (parsed.host.contains(':') ? '[${parsed.host}]' : parsed.host) +
+          (parsed.port ? ':${parsed.port}' : '')
+
+      if parsed.password != nil and !given.contains('password') {
+        given.password = url.decode(parsed.password)
+      }
+
+      start = url_path(parsed.path)
+    }
+
+    var connection = given.get('ssh', nil)
+    var owned = connection == nil
+
+    if owned {
+      connection = ssh.connect(target, given)
+    }
+
+    var client = nil
+
+    catch {
+      client = SftpClient(
+        connection.subsystem('sftp'),
+        owned ? connection : nil,
+        given,
+      )
+      client.begin(given.get('version', 6))
+    } as error {
+      if owned {
+        connection.close()
+      }
+
+      raise error
+    }
+
+    if start != nil {
+      catch {
+        var where = client.realpath(start)
+
+        if client.stat(where).is_dir() {
+          client.cd(where)
+        }
+      } as error {
+        # A path in the address that isn't a directory is a file the
+        # caller will name again.
+      }
+    }
+
+    return client
+  }
+
+  /**
+   * @internal
+   */
+  begin(version: number) {
+    self._send_raw(Writer().byte(_sftp.INIT).uint32(version).to_bytes())
+
+    var reply = self._read_packet()
+    var reader = Reader(reply, 1)
+
+    if reply[0] != _sftp.VERSION {
+      raise ProtocolError('the server answered INIT with message ${reply[0]}')
+    }
+
+    self.version = reader.uint32()
+
+    if self.version > version or self.version < 3 {
+      raise ProtocolError('the server chose SFTP version ${self.version}')
+    }
+
+    while !reader.is_done() {
+      var name = reader.text()
+
+      self.extensions[name] = reader.string()
+    }
+
+    self._cwd = self.realpath('.')
+
+    if self.extensions.contains('limits@openssh.com') {
+      catch {
+        var limits = Reader(self._extended('limits@openssh.com', bytes(0)))
+
+        self._limits = {
+          packet: limits.uint64(),
+          read: limits.uint64(),
+          write: limits.uint64(),
+          handles: limits.uint64(),
+        }
+      } as error {
+        self._limits = nil
+      }
+    }
+
+    return self
+  }
+
+  # -- packets ----------------------------------------------------------------
+
+  _send_raw(payload: bytes) {
+    self._channel.write(struct.pack('N', payload.length()) + payload)
+  }
+
+  _read_packet() {
+    while self._buffer.length() < 4 {
+      self._fill()
+    }
+
+    var length = struct.unpack('N:v', self._buffer, 0).v
+
+    if length == 0 or length > _MAX_PACKET {
+      raise ProtocolError('an SFTP packet of ${length} bytes')
+    }
+
+    while self._buffer.length() < 4 + length {
+      self._fill()
+    }
+
+    var packet = self._buffer[4, 4 + length]
+
+    self._buffer = self._buffer[4 + length, self._buffer.length()]
+
+    return packet
+  }
+
+  _fill() {
+    var piece = self._channel.read(nil)
+
+    if piece.is_empty() {
+      self._closed = true
+      raise ConnectionClosed('the SFTP session ended')
+    }
+
+    self._buffer.extend(piece)
+  }
+
+  _request(type: number, body: bytes) {
+    var id = self._next_id
+
+    self._next_id = (self._next_id + 1) % 4294967296
+    self._send_raw(Writer().byte(type).uint32(id).raw(body).to_bytes())
+
+    return id
+  }
+
+  _reply(id: number) {
+    while !self._replies.contains(id) {
+      var packet = self._read_packet()
+      var reader = Reader(packet, 1)
+      var answered = reader.uint32()
+
+      self._replies[answered] = { type: packet[0], reader }
+    }
+
+    var reply = self._replies[id]
+
+    self._replies.remove(id)
+
+    return reply
+  }
+
+  _call(type: number, body: bytes) {
+    return self._reply(self._request(type, body))
+  }
+
+  # A STATUS reply as an error, unless it is OK.
+  _check(reply, path: ?string) {
+    if reply.type != _sftp.STATUS {
+      raise ProtocolError('expected a status, got message ${reply.type}')
+    }
+
+    var code = reply.reader.uint32()
+    var message = reply.reader.is_done() ? '' : reply.reader.text()
+
+    if code != _sftp.OK {
+      raise _sftp.error_for(code, message, path)
+    }
+  }
+
+  _expect(reply, type: number, path: ?string) {
+    if reply.type == _sftp.STATUS {
+      self._check(reply, path)
+      raise ProtocolError(
+        'the server answered OK where it should have sent message ${type}',
+      )
+    }
+
+    if reply.type != type {
+      raise ProtocolError('expected message ${type}, got ${reply.type}')
+    }
+
+    return reply.reader
+  }
+
+  _extended(name: string, body: bytes) {
+    var reply = self._call(
+      _sftp.EXTENDED,
+      Writer().string(name).raw(body).to_bytes(),
+    )
+
+    if reply.type == _sftp.EXTENDED_REPLY {
+      return reply.reader.rest()
+    }
+
+    self._check(reply, nil)
+
+    return bytes(0)
+  }
+
+  _require(extension: string, what: string) {
+    if !self.extensions.contains(extension) {
+      raise NotSupported('the server cannot ${what}', nil)
+    }
+  }
+
+  # -- paths --------------------------------------------------------------------
+
+  _path(path: ?string) {
+    if path == nil or path == '' or path == '.' {
+      return self._cwd
+    }
+
+    return _join(self._cwd, path)
+  }
+
+  /**
+   * The canonical, absolute form of a path, as the server resolves it.
+   *
+   * @param string path
+   * @returns string
+   */
+  realpath(path: string) {
+    var target = path.starts_with('/') or path == '.'
+        ? path
+        : _join(self._cwd, path)
+    var reader = self._expect(
+      self._call(_sftp.REALPATH, Writer().string(target).to_bytes()),
+      _sftp.NAME,
+      path,
+    )
+
+    reader.uint32()
+
+    return reader.text()
+  }
+
+  /**
+   * The working directory.
+   *
+   * @returns string
+   */
+  pwd() {
+    return self._cwd
+  }
+
+  /**
+   * Changes the working directory.
+   *
+   * @param string path
+   * @returns SftpClient itself.
+   * @throws NotFound if there is no such directory.
+   */
+  cd(path: string) {
+    var target = self.realpath(path)
+
+    if !self.stat(target).is_dir() {
+      raise NotFound('${path} is not a directory', { path })
+    }
+
+    self._cwd = target
+
+    return self
+  }
+
+  # -- attributes -----------------------------------------------------------------
+
+  _attrs(reader, path: string) {
+    var entry = _sftp.read_attrs(reader, self.version, _base(path))
+
+    entry.path = path
+
+    return entry
+  }
+
+  _flags_suffix() {
+    # Versions 4 and later name the attributes they want back. Asking
+    # for every bit makes some servers send fields the version does not
+    # define, so this asks only for the ones it reads.
+    return self.version >= 4
+        ? Writer().uint32(_sftp.wanted_attrs(self.version)).to_bytes()
+        : bytes(0)
+  }
+
+  /**
+   * Describes a path, following a link to what it points at.
+   *
+   * @param string path
+   * @returns Entry
+   * @throws NotFound if there is nothing there.
+   */
+  stat(path: string) {
+    var target = self._path(path)
+    var reader = self._expect(
+      self._call(
+        _sftp.STAT,
+        Writer().string(target).raw(self._flags_suffix()).to_bytes(),
+      ),
+      _sftp.ATTRS,
+      path,
+    )
+
+    return self._attrs(reader, target)
+  }
+
+  /**
+   * Describes a path, without following a link.
+   *
+   * @param string path
+   * @returns Entry
+   */
+  lstat(path: string) {
+    var target = self._path(path)
+    var reader = self._expect(
+      self._call(
+        _sftp.LSTAT,
+        Writer().string(target).raw(self._flags_suffix()).to_bytes(),
+      ),
+      _sftp.ATTRS,
+      path,
+    )
+
+    return self._attrs(reader, target)
+  }
+
+  /**
+   * @internal
+   */
+  stat_handle(handle: bytes, path: string) {
+    var reader = self._expect(
+      self._call(
+        _sftp.FSTAT,
+        Writer().string(handle).raw(self._flags_suffix()).to_bytes(),
+      ),
+      _sftp.ATTRS,
+      path,
+    )
+
+    return self._attrs(reader, path)
+  }
+
+  /**
+   * Whether something exists at a path.
+   *
+   * @param string path
+   * @returns bool
+   */
+  exists(path: string) {
+    catch {
+      self.lstat(path)
+
+      return true
+    } as error {
+      if instance_of(error, NotFound) {
+        return false
+      }
+
+      raise error
+    }
+  }
+
+  /**
+   * A file's size in bytes.
+   *
+   * @param string path
+   * @returns number
+   */
+  size(path: string) {
+    return self.stat(path).size
+  }
+
+  /**
+   * A file's modification time, in seconds since the Unix epoch.
+   *
+   * @param string path
+   * @returns number
+   */
+  modified(path: string) {
+    return self.stat(path).modified
+  }
+
+  _setstat(path: string, attrs: dict) {
+    self._check(
+      self._call(
+        _sftp.SETSTAT,
+        Writer()
+            .string(self._path(path))
+            .raw(_sftp.write_attrs(attrs, self.version))
+            .to_bytes(),
+      ),
+      path,
+    )
+  }
+
+  /**
+   * Sets a file's modification time, and its access time with it.
+   *
+   * @param string path
+   * @param number seconds
+   * @returns SftpClient itself.
+   */
+  set_modified(path: string, seconds: number) {
+    self._setstat(path, { modified: seconds, accessed: seconds })
+
+    return self
+  }
+
+  /**
+   * Sets a path's permission bits.
+   *
+   * @param string path
+   * @param number mode: such as `0c644`.
+   * @returns SftpClient itself.
+   */
+  chmod(path: string, mode: number) {
+    self._setstat(path, { permissions: mode })
+
+    return self
+  }
+
+  /**
+   * Sets a path's owner and group: numeric ids in protocol version 3,
+   * names in later versions.
+   *
+   * @param string path
+   * @param {number|string} owner
+   * @param {number|string} group
+   * @returns SftpClient itself.
+   */
+  chown(path: string, owner, group) {
+    if self.version <= 3 {
+      self._setstat(path, { uid: owner, gid: group })
+    } else {
+      self._setstat(path, { owner: '${owner}', group: '${group}' })
+    }
+
+    return self
+  }
+
+  # -- directories ----------------------------------------------------------------
+
+  /**
+   * The entries of a directory, without `.` and `..`.
+   *
+   * @param ?string path
+   * @returns list of `Entry`
+   */
+  list(path: ?string) {
+    var target = self._path(path)
+    var handle = self
+        ._expect(
+          self._call(_sftp.OPENDIR, Writer().string(target).to_bytes()),
+          _sftp.HANDLE,
+          path,
+        )
+        .string()
+    var found = []
+
+    catch {
+      while true {
+        var reply = self._call(
+          _sftp.READDIR,
+          Writer().string(handle).to_bytes(),
+        )
+
+        if reply.type == _sftp.STATUS {
+          var code = reply.reader.uint32()
+
+          if code == _sftp.EOF {
+            break
+          }
+
+          raise _sftp.error_for(
+            code,
+            reply.reader.is_done() ? '' : reply.reader.text(),
+            path,
+          )
+        }
+
+        var reader = self._expect(reply, _sftp.NAME, path)
+        var count = reader.uint32()
+
+        iter var index = 0; index < count; index++ {
+          var name = reader.text()
+
+          if self.version <= 3 {
+            reader.text()
+          }
+
+          var entry = _sftp.read_attrs(reader, self.version, name)
+
+          entry.path = _join(target, name)
+
+          if name != '.' and name != '..' {
+            found.append(entry)
+          }
+        }
+      }
+    } as error {
+      self.close_handle(handle)
+      raise error
+    }
+
+    self.close_handle(handle)
+
+    return found
+  }
+
+  /**
+   * The names in a directory.
+   *
+   * @param ?string path
+   * @returns list
+   */
+  names(path: ?string) {
+    return self.list(path).map(@(entry) => entry.name)
+  }
+
+  /**
+   * Everything under a directory, depth first.
+   *
+   * @param string path
+   * @param ?number depth: how many levels down; every level when not
+   *    given.
+   * @returns list of `Entry`
+   */
+  walk(path: string, depth: ?number) {
+    var found = []
+
+    for entry in self.list(path) {
+      found.append(entry)
+
+      if entry.is_dir() and (depth == nil or depth > 1) {
+        found = found + self.walk(entry.path, depth == nil ? nil : depth - 1)
+      }
+    }
+
+    return found
+  }
+
+  /**
+   * Creates a directory.
+   *
+   * @param string path
+   * @param ?bool recursive: create the directories above it too.
+   * @returns SftpClient itself.
+   */
+  mkdir(path: string, recursive: ?bool) {
+    var target = self._path(path)
+
+    if recursive == true {
+      var folder = _parent(target)
+
+      if folder != target and !self.exists(folder) {
+        self.mkdir(folder, true)
+      }
+
+      if self.exists(target) {
+        return self
+      }
+    }
+
+    self._check(
+      self._call(
+        _sftp.MKDIR,
+        Writer()
+            .string(target)
+            .raw(_sftp.write_attrs({}, self.version))
+            .to_bytes(),
+      ),
+      path,
+    )
+
+    return self
+  }
+
+  /**
+   * Removes a directory.
+   *
+   * @param string path
+   * @param ?bool recursive: remove everything in it first.
+   * @returns SftpClient itself.
+   */
+  rmdir(path: string, recursive: ?bool) {
+    var target = self._path(path)
+
+    if recursive == true {
+      for entry in self.list(target) {
+        if entry.is_dir() {
+          self.rmdir(entry.path, true)
+        } else {
+          self.delete(entry.path)
+        }
+      }
+    }
+
+    self._check(
+      self._call(_sftp.RMDIR, Writer().string(target).to_bytes()),
+      path,
+    )
+
+    return self
+  }
+
+  /**
+   * Deletes a file or link.
+   *
+   * @param string path
+   * @returns SftpClient itself.
+   */
+  delete(path: string) {
+    self._check(
+      self._call(_sftp.REMOVE, Writer().string(self._path(path)).to_bytes()),
+      path,
+    )
+
+    return self
+  }
+
+  /**
+   * Renames a file or directory, replacing what is at `to`. Version 3
+   * servers only replace a file when they offer
+   * `posix-rename@openssh.com`; otherwise the rename fails if `to`
+   * exists.
+   *
+   * @param string from
+   * @param string to
+   * @returns SftpClient itself.
+   */
+  rename(from: string, to: string) {
+    var source = self._path(from)
+    var target = self._path(to)
+
+    if self.version >= 5 {
+      self._check(
+        self._call(
+          _sftp.RENAME,
+          Writer().string(source).string(target).uint32(1).to_bytes(),
+        ),
+        from,
+      )
+    } else if self.extensions.contains('posix-rename@openssh.com') {
+      self._extended(
+        'posix-rename@openssh.com',
+        Writer().string(source).string(target).to_bytes(),
+      )
+    } else {
+      self._check(
+        self._call(
+          _sftp.RENAME,
+          Writer().string(source).string(target).to_bytes(),
+        ),
+        from,
+      )
+    }
+
+    return self
+  }
+
+  /**
+   * Creates a symbolic link at `link` pointing to `target`.
+   *
+   * @param string target
+   * @param string link
+   * @returns SftpClient itself.
+   */
+  symlink(target: string, link: string) {
+    var path = self._path(link)
+
+    if self.version >= 6 {
+      self._check(
+        self._call(
+          _sftp.LINK,
+          Writer().string(path).string(target).boolean(true).to_bytes(),
+        ),
+        link,
+      )
+    } else {
+      # OpenSSH reversed the draft's order, and every server since has
+      # followed OpenSSH: the target goes first.
+      self._check(
+        self._call(
+          _sftp.SYMLINK,
+          Writer().string(target).string(path).to_bytes(),
+        ),
+        link,
+      )
+    }
+
+    return self
+  }
+
+  /**
+   * Creates a hard link at `link` to the file at `existing`.
+   *
+   * @param string existing
+   * @param string link
+   * @returns SftpClient itself.
+   * @throws NotSupported if the server has no way to.
+   */
+  hardlink(existing: string, link: string) {
+    if self.version >= 6 {
+      self._check(
+        self._call(
+          _sftp.LINK,
+          Writer()
+              .string(self._path(link))
+              .string(self._path(existing))
+              .boolean(false)
+              .to_bytes(),
+        ),
+        link,
+      )
+    } else {
+      self._require('hardlink@openssh.com', 'make hard links')
+      self._extended(
+        'hardlink@openssh.com',
+        Writer()
+            .string(self._path(existing))
+            .string(self._path(link))
+            .to_bytes(),
+      )
+    }
+
+    return self
+  }
+
+  /**
+   * Where a symbolic link points.
+   *
+   * @param string path
+   * @returns string
+   */
+  readlink(path: string) {
+    var reader = self._expect(
+      self._call(_sftp.READLINK, Writer().string(self._path(path)).to_bytes()),
+      _sftp.NAME,
+      path,
+    )
+
+    reader.uint32()
+
+    return reader.text()
+  }
+
+  /**
+   * The bytes free to this account on the filesystem holding `path`.
+   *
+   * @param ?string path
+   * @returns number
+   * @throws NotSupported if the server cannot say.
+   */
+  space_available(path: ?string) {
+    self._require('statvfs@openssh.com', 'report free space')
+
+    var reader = Reader(
+      self._extended(
+        'statvfs@openssh.com',
+        Writer().string(self._path(path)).to_bytes(),
+      ),
+    )
+
+    reader.uint64()
+
+    var fragment = reader.uint64()
+
+    reader.uint64()
+    reader.uint64()
+
+    var available = reader.uint64()
+
+    return available * fragment
+  }
+
+  /**
+   * A checksum the server computes, when it offers the `check-file`
+   * extension.
+   *
+   * @param string path
+   * @param ?string algorithm: `sha256`, the default, `sha512`, `sha1`
+   *    or `md5`.
+   * @returns string hexadecimal.
+   * @throws NotSupported if the server has no way to.
+   */
+  checksum(path: string, algorithm: ?string) {
+    self._require('check-file', 'compute checksums')
+
+    var name = algorithm or 'sha256'
+    var reader = Reader(
+      self._extended(
+        'check-file-name',
+        Writer()
+            .string(self._path(path))
+            .string(name)
+            .uint64(0)
+            .uint64(0)
+            .uint32(0)
+            .to_bytes(),
+      ),
+    )
+
+    reader.text()
+
+    var digest = reader.rest()
+
+    return convert.bytes_to_hex(digest)
+  }
+
+  # -- files ----------------------------------------------------------------------
+
+  /**
+   * The size of the blocks reads and writes use.
+   *
+   * @returns number
+   */
+  block_size() {
+    if self._limits != nil and self._limits.read > 0 {
+      return self._limits.read > 262144 ? 262144 : self._limits.read
+    }
+
+    return _BLOCK
+  }
+
+  _write_block() {
+    if self._limits != nil and self._limits.write > 0 {
+      return self._limits.write > 262144 ? 262144 : self._limits.write
+    }
+
+    return _BLOCK
+  }
+
+  _open_handle(path: string, mode: string) {
+    var target = self._path(path)
+    var body = Writer().string(target)
+
+    if self.version >= 5 {
+      # The access wanted, then what to do with a file that is there or
+      # is not.
+      var access = mode == 'r' ? 0x81 : mode == 'a' ? 0x186 : 0x182
+      var disposition = mode == 'r' ? 2 : mode == 'w' ? 1 : mode == 'x' ? 0 : 3
+
+      if mode == 'a' {
+        disposition |= 0x8
+      }
+
+      body.uint32(access).uint32(disposition)
+    } else {
+      var flags = {
+        r: _sftp.OPEN_READ,
+        w: _sftp.OPEN_WRITE | _sftp.OPEN_CREATE | _sftp.OPEN_TRUNCATE,
+        a: _sftp.OPEN_WRITE | _sftp.OPEN_CREATE | _sftp.OPEN_APPEND,
+        x: _sftp.OPEN_WRITE | _sftp.OPEN_CREATE | _sftp.OPEN_EXCLUSIVE,
+        u: _sftp.OPEN_WRITE | _sftp.OPEN_CREATE,
+      }[mode]
+
+      body.uint32(flags)
+    }
+
+    body.raw(_sftp.write_attrs({}, self.version))
+
+    return self
+        ._expect(self._call(_sftp.OPEN, body.to_bytes()), _sftp.HANDLE, path)
+        .string()
+  }
+
+  /**
+   * Opens a file.
+   *
+   * | `mode` | What happens |
+   * | - | - |
+   * | `r` | Reads it |
+   * | `w` | Creates or replaces it |
+   * | `a` | Adds to the end of it |
+   * | `x` | Creates it, failing if it exists |
+   *
+   * @param string path
+   * @param ?string mode: `r` when not given.
+   * @returns SftpFile
+   */
+  open(path: string, mode: ?string) {
+    var chosen = mode or 'r'
+
+    if !['r', 'w', 'a', 'x'].contains(chosen) {
+      raise ValueError('mode must be r, w, a or x, not ${chosen}')
+    }
+
+    var handle = self._open_handle(path, chosen)
+    var offset = 0
+
+    # Not every server honours the append flag, so writing starts at
+    # the end as the size says.
+    if chosen == 'a' {
+      offset = self.stat_handle(handle, self._path(path)).size or 0
+    }
+
+    return SftpFile(self, handle, self._path(path), offset)
+  }
+
+  /**
+   * @internal
+   */
+  read_handle(handle: bytes, offset: number, length: number) {
+    var reply = self._call(
+      _sftp.READ,
+      Writer().string(handle).uint64(offset).uint32(length).to_bytes(),
+    )
+
+    if reply.type == _sftp.STATUS {
+      var code = reply.reader.uint32()
+
+      if code == _sftp.EOF {
+        return bytes(0)
+      }
+
+      raise _sftp.error_for(
+        code,
+        reply.reader.is_done() ? '' : reply.reader.text(),
+        nil,
+      )
+    }
+
+    return self._expect(reply, _sftp.DATA, nil).string()
+  }
+
+  /**
+   * @internal
+   */
+  write_handle(handle: bytes, offset: number, data: bytes) {
+    var block = self._write_block()
+    var pending = []
+    var at = 0
+
+    while at < data.length() or !pending.is_empty() {
+      while at < data.length() and pending.length() < _IN_FLIGHT {
+        var stop = at + block > data.length() ? data.length() : at + block
+
+        pending.append(
+          self._request(
+            _sftp.WRITE,
+            Writer()
+                .string(handle)
+                .uint64(offset + at)
+                .string(data[at, stop])
+                .to_bytes(),
+          ),
+        )
+        at = stop
+      }
+
+      self._check(self._reply(pending.remove_at(0)), nil)
+    }
+  }
+
+  /**
+   * @internal
+   */
+  close_handle(handle: bytes) {
+    self._check(
+      self._call(_sftp.CLOSE, Writer().string(handle).to_bytes()),
+      nil,
+    )
+  }
+
+  /**
+   * @internal
+   */
+  sync_handle(handle: bytes) {
+    self._require('fsync@openssh.com', 'sync a file to storage')
+    self._extended('fsync@openssh.com', Writer().string(handle).to_bytes())
+  }
+
+  # Reads from `offset` to the end with many requests in flight, giving
+  # each piece to `sink` in order.
+  _stream_read(
+    handle: bytes,
+    offset: number,
+    sink,
+    on_progress,
+    total: ?number,
+  ) {
+    var block = self.block_size()
+    var pending = []
+    var next = offset
+    var done = offset
+    var finished = false
+
+    while true {
+      while !finished and pending.length() < _IN_FLIGHT {
+        pending.append({
+          id: self._request(
+            _sftp.READ,
+            Writer().string(handle).uint64(next).uint32(block).to_bytes(),
+          ),
+          at: next,
+        })
+        next += block
+      }
+
+      if pending.is_empty() {
+        break
+      }
+
+      var request = pending.remove_at(0)
+      var reply = self._reply(request.id)
+
+      if reply.type == _sftp.STATUS {
+        var code = reply.reader.uint32()
+
+        if code != _sftp.EOF {
+          raise _sftp.error_for(
+            code,
+            reply.reader.is_done() ? '' : reply.reader.text(),
+            nil,
+          )
+        }
+
+        finished = true
+        continue
+      }
+
+      var data = self._expect(reply, _sftp.DATA, nil).string()
+
+      if request.at != done {
+        # A short read earlier left a gap; anything sent after it is
+        # thrown away and asked for again from where it ends.
+        continue
+      }
+
+      sink(data)
+      done += data.length()
+
+      if on_progress != nil {
+        on_progress(done, total)
+      }
+
+      if data.length() < block and !finished {
+        # A short read: the rest of what is in flight starts past the
+        # data, so it is asked for again from here.
+        for stale in pending {
+          self._reply(stale.id)
+        }
+
+        pending = []
+        next = done
+      }
+    }
+
+    return done
+  }
+
+  /**
+   * Reads a whole file.
+   *
+   * @param string path
+   * @returns bytes
+   */
+  read(path: string) {
+    var handle = self._open_handle(path, 'r')
+    var out = bytes(0)
+
+    catch {
+      self._stream_read(handle, 0, @(piece) => out.extend(piece), nil, nil)
+    } as error {
+      self.close_handle(handle)
+      raise error
+    }
+
+    self.close_handle(handle)
+
+    return out
+  }
+
+  /**
+   * Writes a whole file, replacing what is there.
+   *
+   * @param string path
+   * @param {bytes|string} data
+   * @returns SftpClient itself.
+   */
+  write(path: string, data) {
+    var handle = self._open_handle(path, 'w')
+
+    catch {
+      self.write_handle(handle, 0, is_string(data) ? data.to_bytes() : data)
+    } as error {
+      self.close_handle(handle)
+      raise error
+    }
+
+    self.close_handle(handle)
+
+    return self
+  }
+
+  /**
+   * Downloads a file.
+   *
+   * | Option | What it does |
+   * | - | - |
+   * | `resume` | Continue a partial local copy from where it stopped |
+   * | `preserve` | Give the local copy the remote modification time |
+   * | `on_progress` | Called as `(done, total)` while it runs |
+   *
+   * @param string remote
+   * @param string local
+   * @param ?dict options
+   * @returns Entry the remote file, as it was when the download began.
+   */
+  download(remote: string, local: string, options: ?dict) {
+    var given = options or {}
+    var info = self.stat(remote)
+    var offset = 0
+
+    if given.get('resume', false) and file(local).exists() {
+      offset = os.stat(local, true).size
+
+      if info.size != nil and offset >= info.size {
+        return info
+      }
+    }
+
+    var handle = self._open_handle(remote, 'r')
+    var sink = file(local, offset > 0 ? 'ab' : 'wb')
+
+    sink.open()
+
+    catch {
+      self._stream_read(
+        handle,
+        offset,
+        @(piece) => sink.puts(piece),
+        given.get('on_progress', nil),
+        info.size,
+      )
+    } as error {
+      sink.close()
+      self.close_handle(handle)
+      raise error
+    }
+
+    sink.close()
+    self.close_handle(handle)
+
+    if given.get('preserve', false) and info.modified != nil {
+      os.set_times(local, info.accessed or info.modified, info.modified, true)
+    }
+
+    return info
+  }
+
+  /**
+   * Uploads a file.
+   *
+   * | Option | What it does |
+   * | - | - |
+   * | `resume` | Continue a partial remote copy from its current size |
+   * | `atomic` | Upload under a temporary name, then rename it into place |
+   * | `preserve` | Give the remote copy the local modification time |
+   * | `on_progress` | Called as `(done, total)` while it runs |
+   *
+   * @param string local
+   * @param string remote
+   * @param ?dict options
+   * @returns SftpClient itself.
+   */
+  upload(local: string, remote: string, options: ?dict) {
+    var given = options or {}
+    var target = self._path(remote)
+    var temporary = given.get('atomic', false)
+        ? '${target}.part${os.pid()}'
+        : target
+    var offset = 0
+
+    if given.get('resume', false) and !given.get('atomic', false) {
+      catch {
+        offset = self.stat(target).size or 0
+      } as error {
+        offset = 0
+      }
+    }
+
+    var total = os.stat(local, true).size
+    var handle = self._open_handle(temporary, offset > 0 ? 'u' : 'w')
+    var source = file(local, 'rb')
+    var on_progress = given.get('on_progress', nil)
+    var block = self._write_block()
+    var at = offset
+    var pending = []
+
+    source.open()
+
+    if offset > 0 {
+      source.seek(offset, 0)
+    }
+
+    catch {
+      var ended = false
+
+      while !ended or !pending.is_empty() {
+        while !ended and pending.length() < _IN_FLIGHT {
+          var piece = source.gets(block)
+
+          if piece == nil or piece.is_empty() {
+            ended = true
+            break
+          }
+
+          pending.append(
+            self._request(
+              _sftp.WRITE,
+              Writer().string(handle).uint64(at).string(piece).to_bytes(),
+            ),
+          )
+          at += piece.length()
+        }
+
+        if !pending.is_empty() {
+          self._check(self._reply(pending.remove_at(0)), remote)
+
+          if on_progress != nil {
+            on_progress(
+              at - pending.length() * block < offset
+                  ? offset
+                  : at - pending.length() * block,
+              total,
+            )
+          }
+        }
+      }
+    } as error {
+      source.close()
+      self.close_handle(handle)
+      raise error
+    }
+
+    source.close()
+    self.close_handle(handle)
+
+    if on_progress != nil {
+      on_progress(total, total)
+    }
+
+    if temporary != target {
+      self.rename(temporary, target)
+    }
+
+    if given.get('preserve', false) {
+      self.set_modified(target, os.stat(local, true).mtime)
+    }
+
+    return self
+  }
+
+  /**
+   * Ends the session, and the SSH connection when this client opened
+   * it.
+   */
+  close() {
+    if self._closed {
+      return
+    }
+
+    self._closed = true
+
+    catch {
+      self._channel.close()
+    } as error {
+      # The connection has gone.
+    }
+
+    if self._ssh != nil {
+      self._ssh.close()
+    }
+  }
+
+  to_string() {
+    return '<SftpClient v${self.version} ${self._cwd}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
