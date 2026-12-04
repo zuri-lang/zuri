@@ -1,0 +1,221 @@
+/**
+ * `ssh_config`: `Host` and `Match` blocks, the first value winning,
+ * `%` tokens, `Include`, and the `+`, `-` and `^` forms of algorithm
+ * lists.
+ */
+
+import os
+import ssh.config
+import ssh.config { SshConfig }
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def section(title) {
+  echo ''
+  echo '== ${title} =='
+}
+
+def settings(text, host) {
+  return SshConfig().read(text, nil).resolve(host, nil)
+}
+
+section('host blocks')
+
+var text = '
+Host build
+  HostName build.internal.example.com
+  User deploy
+  Port 2222
+
+Host *.example.com
+  User admin
+  ForwardAgent yes
+
+Host *
+  User fallback
+  IdentityFile ~/.ssh/id_ed25519
+  IdentityFile ~/.ssh/id_rsa
+'
+var build = settings(text, 'build')
+
+check('the host name', build.hostname, 'build.internal.example.com')
+check('the first value wins', build.user, 'deploy')
+check('the port is a number', build.port, 2222)
+check(
+  'a block for the new name applies too',
+  build.get('forwardagent', nil),
+  'yes',
+)
+check(
+  'identity files add up',
+  build.identityfile.map(@(path) => os.base_name(path)),
+  ['id_ed25519', 'id_rsa'],
+)
+check('anything else falls through', settings(text, 'db').user, 'fallback')
+check('port 22 by default', settings(text, 'db').port, 22)
+check(
+  'a user given apart wins',
+  SshConfig().read(text, nil).resolve('build', 'ada').user,
+  'ada',
+)
+check(
+  'keywords are read without regard to case',
+  settings('HOST x\n  hOsTnAmE y.example.com\n', 'x').hostname,
+  'y.example.com',
+)
+check('keyword=value', settings('Host x\n  Port=2200\n', 'x').port, 2200)
+check(
+  'quoted values keep their spaces',
+  settings('Host x\n  IdentityFile "/keys/my key"\n', 'x').identityfile,
+  ['/keys/my key'],
+)
+check(
+  'a negated pattern',
+  settings('Host * !db\n  User someone\nHost *\n  User other\n', 'db').user,
+  'other',
+)
+
+section('tokens')
+
+var tokens = settings(
+  'Host *\n  IdentityFile /keys/%h-%p-%r\n  ControlPath /tmp/%%h-%h\n  User ada\n',
+  'build',
+)
+
+check('%h, %p and %r', tokens.identityfile, ['/keys/build-22-ada'])
+check(
+  '%% is a literal %, and not the start of %h',
+  tokens.controlpath,
+  '/tmp/%h-build',
+)
+
+section('match')
+
+check(
+  'Match host',
+  settings('Match host build\n  User builder\n', 'build').user,
+  'builder',
+)
+check('Match all', settings('Match all\n  Port 2200\n', 'build').port, 2200)
+check(
+  'Match exec runs its command, and matches when it succeeds',
+  settings('Match exec "exit 0"\n  User yes\n', 'build').user,
+  'yes',
+)
+check(
+  'and not when it fails',
+  settings(
+    'Match exec "exit 1"\n  User no\nHost *\n  User other\n',
+    'build',
+  ).user,
+  'other',
+)
+check(
+  'an earlier criterion that fails stops the command running',
+  settings(
+    'Match host nothing exec "exit 0"\n  User no\nHost *\n  User other\n',
+    'build',
+  ).user,
+  'other',
+)
+check(
+  'a negated exec',
+  settings('Match !exec "exit 1"\n  User negated\n', 'build').user,
+  'negated',
+)
+check(
+  'Match tagged',
+  settings(
+    'Host *\n  Tag fast\nMatch tagged fast\n  Compression yes\n',
+    'build',
+  ).get('compression', nil),
+  'yes',
+)
+check(
+  'Match tagged another tag',
+  settings(
+    'Host *\n  Tag fast\nMatch tagged slow\n  Compression yes\n',
+    'build',
+  ).get('compression', nil),
+  nil,
+)
+check(
+  'Match final sees the host name the first pass chose',
+  settings(
+    'Host build\n  HostName build.example.com\nMatch final host *.example.com\n  User finished\n',
+    'build',
+  )
+      .user,
+  'finished',
+)
+check(
+  'Match user',
+  SshConfig()
+      .read('Match user ada\n  Port 2201\n', nil)
+      .resolve('build', 'ada')
+      .port,
+  2201,
+)
+
+section('include')
+
+var folder = os.create_temp_dir('zuri-ssh-config')
+
+file(
+  os.join_paths(folder, 'work.conf'),
+  'w',
+).write('Host work\n  User worker\n')
+file(os.join_paths(folder, 'more.conf'), 'w').write('Port 2300\n')
+
+var included = SshConfig().read(
+  'Include work.conf\nHost *\n  Include more.conf\n',
+  folder,
+)
+
+check('an included block', included.resolve('work', nil).user, 'worker')
+check(
+  'settings in an included file join the block',
+  included.resolve('x', nil).port,
+  2300,
+)
+check(
+  'a wildcard include',
+  SshConfig().read('Include *.conf\n', folder).resolve('work', nil).user,
+  'worker',
+)
+
+os.remove_dir(folder, true)
+
+section('algorithms')
+
+var defaults = ['a', 'b', 'c']
+
+check('+ adds to the end', config.algorithms(defaults, '+d,a'), [
+  'a',
+  'b',
+  'c',
+  'd',
+])
+check('- removes', config.algorithms(defaults, '-b'), ['a', 'c'])
+check('- takes patterns', config.algorithms(['x-1', 'x-2', 'y'], '-x-*'), ['y'])
+check('^ puts first', config.algorithms(defaults, '^c'), ['c', 'a', 'b'])
+check('a plain list replaces', config.algorithms(defaults, 'b,d'), ['b', 'd'])
+check('nothing keeps the defaults', config.algorithms(defaults, nil), defaults)
+
+echo ''
+echo '${_passed} passed, ${_failed} failed'
