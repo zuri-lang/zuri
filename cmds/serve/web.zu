@@ -72,6 +72,13 @@ var LINKS = {
   license: 'https://github.com/zuri-lang/zuri/blob/main/LICENSE',
 }
 
+# The standard library's module list and rendered pages, by runtime.
+# They only change with the runtime, and rendering the summaries of
+# every module made each page slow, so each worker keeps them once
+# built.
+var _std_modules = {}
+var _std_pages = {}
+
 /** How many of the most used keywords the home page lists. */
 var TOP_KEYWORDS = 24
 
@@ -898,19 +905,31 @@ def routes(server, nyssa) {
       return
     }
 
-    var modules = nyssa.db
-        .std_modules(runtime)
-        .map(
-          @(module) => {
-            name: module.name,
-            url: service.std_address(module.slug, nil),
-            current: module.slug == slug,
-            depth: module.name.count('.'),
-            summary: module.summary.is_empty()
-                ? nil
-                : wire.safe(markup.inline(module.summary)),
-          },
-        )
+    if !_std_modules.contains(runtime) {
+      _std_modules[runtime] = nyssa.db
+          .std_modules(runtime)
+          .map(
+            @(module) => {
+              slug: module.slug,
+              name: module.name,
+              url: service.std_address(module.slug, nil),
+              depth: module.name.count('.'),
+              summary: module.summary.is_empty()
+                  ? nil
+                  : wire.safe(markup.inline(module.summary)),
+            },
+          )
+    }
+
+    var modules = _std_modules[runtime].map(
+      @(module) => {
+        name: module.name,
+        url: module.url,
+        current: module.slug == slug,
+        depth: module.depth,
+        summary: module.summary,
+      },
+    )
     var find = request.query_param('find', nil)
     var named = _named(modules, find)
 
@@ -923,6 +942,19 @@ def routes(server, nyssa) {
     }
 
     var here = slug == nil ? '/std' : service.std_address(slug, nil)
+    var key = '${runtime} ${slug}'
+
+    if row != nil and !_std_pages.contains(key) {
+      _std_pages[key] = wire.safe(
+        markup.render(
+          row.markdown,
+          @(destination) => _reference_link(
+            destination,
+            @(page) => service.std_address(page, nil),
+          ),
+        ),
+      )
+    }
 
     _page(nyssa, request, response, 'std', {
       page_title: row == nil
@@ -936,17 +968,7 @@ def routes(server, nyssa) {
         clear: here,
       }),
       roots: modules.filter(@(module) => module.depth == 0),
-      page: row == nil
-          ? nil
-          : wire.safe(
-              markup.render(
-                row.markdown,
-                @(destination) => _reference_link(
-                  destination,
-                  @(page) => service.std_address(page, nil),
-                ),
-              ),
-            ),
+      page: row == nil ? nil : _std_pages[key],
     })
   }
 
