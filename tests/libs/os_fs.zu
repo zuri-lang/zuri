@@ -3,9 +3,9 @@
  *
  * Test suite for the `os` module's filesystem functions: create_dir(),
  * read_dir(), remove_dir(), dir_exists(), is_dir(), rename(),
- * is_symlink(), readlink(), which(), and glob(). chmod()/chown()/
- * umask() are exercised only as far as a non-root CI-style
- * environment reasonably allows.
+ * is_symlink(), readlink(), which(), glob() and match_glob().
+ * chmod()/chown()/umask() are exercised only as far as a non-root
+ * CI-style environment reasonably allows.
  */
 
 import os
@@ -193,6 +193,16 @@ var q_matches = os.glob('link.???', sub)
 assert q_matches.contains('link.txt'),
     'glob() "?" must match exactly one character'
 ok('glob() "?" matches a single character')
+
+assert os.match_glob('*.txt', 'link.txt') and
+    !os.match_glob('*.txt', 'nested/b.txt') and
+    os.match_glob('**.txt', 'nested/b.txt') and
+    os.match_glob('link.???', 'link.txt') and
+    !os.match_glob('*.txt', 'link.txt.bak'),
+    'match_glob() must follow the rules glob() uses'
+assert os.match_glob('a+b(1)[2].txt', 'a+b(1)[2].txt'),
+    'match_glob() must take regular expression characters literally'
+ok('match_glob() matches names without reading the disk')
 
 # ---------------------------------------------------------------------------
 # umask(): query-only mode must round-trip without side effects

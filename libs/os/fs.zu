@@ -528,6 +528,34 @@ def _glob_to_regex(pattern) {
 }
 
 /**
+ * Whether `path` matches the glob `pattern`, by the rules `glob()`
+ * uses, without looking at any files.
+ *
+ * ```zuri
+ * import os
+ *
+ * echo os.match_glob('*.csv', 'q3.csv')
+ * echo os.match_glob('*.csv', 'reports/q3.csv')
+ * echo os.match_glob('**.csv', 'reports/q3.csv')
+ * echo os.match_glob('q?.csv', 'q3.csv')
+ * ```
+ *
+ * ```console
+ * true
+ * false
+ * true
+ * true
+ * ```
+ *
+ * @param string pattern
+ * @param string path
+ * @returns bool
+ */
+def match_glob(pattern: string, path: string) {
+  return path.match(_glob_to_regex(pattern)) != false
+}
+
+/**
  * Returns every entry under `base_path` (the current working
  * directory if not given) whose path matches the glob `pattern`.
  *
