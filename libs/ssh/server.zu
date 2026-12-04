@@ -1424,7 +1424,13 @@ class SshServer {
       return false
     }
 
-    session.state.loop.attach(state.process, channel)
+    # The process is attached once the reply to the request has gone
+    # out. A command that has already finished would otherwise send its
+    # exit status and close the channel first, and the client would
+    # take the request as refused.
+    var process = state.process
+
+    session.state.loop.later(@() => session.state.loop.attach(process, channel))
 
     return true
   }
@@ -1562,6 +1568,21 @@ class _Loop {
       } as error {
         # Already closed.
       }
+    }
+
+    # Whatever the client sent before the process was attached.
+    var waiting = channel.take_available(false)
+
+    catch {
+      if !waiting.is_empty() {
+        process.write_stdin(waiting)
+      }
+
+      if channel.eof_received {
+        process.close_stdin()
+      }
+    } as error {
+      # The process has stopped reading.
     }
 
     self._drain(token)
