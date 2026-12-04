@@ -307,6 +307,7 @@ Done:
 - [x] **Bundles** for running programs on machines without Zuri, as a
       directory, an archive or a single executable.
 - [x] **An ORM** for saving and loading models.
+- [x] **OAuth 2** in the standard library, for signing in with other services.
 
 Planned, roughly in order of priority:
 
@@ -314,7 +315,6 @@ Planned, roughly in order of priority:
 - [ ] **A public package registry** at pub.zurilang.org.
 - [ ] **A debugger** with breakpoints and stepping, for editors that support DAP.
 - [ ] **A profiler** for finding where a program spends its time and memory.
-- [ ] **OAuth 2** in the standard library, for signing in with other services.
 - [ ] **Telemetry**: exporting traces and metrics over OpenTelemetry.
 - [ ] **Job scheduling** for running tasks at set times or intervals.
 - [ ] **A GitHub Action** for installing Zuri in CI workflows.
