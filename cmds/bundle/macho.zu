@@ -19,6 +19,10 @@
  * developer can replace the ad hoc signature with their own identity
  * before notarising the program.
  *
+ * Every macOS bundle's executable also gets a UUID of its own in place
+ * of the one the runtime was linked with, through `stamp()` or
+ * `embed()`, and is signed again for it.
+ *
  * Signing happens here rather than through `codesign`, so a macOS
  * bundle builds the same from any machine.
  *
@@ -37,6 +41,7 @@ var _MH_EXECUTE = 2
 
 var _LC_SYMTAB = 0x2
 var _LC_SEGMENT_64 = 0x19
+var _LC_UUID = 0x1b
 var _LC_CODE_SIGNATURE = 0x1d
 
 var _HEADER_SIZE = 32
@@ -88,6 +93,69 @@ def is_macho(data: bytes) {
 }
 
 /**
+ * The UUID a thin 64-bit executable was linked with, or `nil` for one
+ * linked without a UUID and for anything that is not a thin 64-bit
+ * Mach-O executable, such as a universal binary.
+ *
+ * @param bytes data
+ * @returns ?bytes: 16 bytes.
+ */
+def uuid(data: bytes) {
+  catch {
+    var image = _read(data)
+
+    return image.uuid_at == nil
+        ? nil
+        : data[image.uuid_at + 8, image.uuid_at + 24]
+  }
+
+  return nil
+}
+
+/**
+ * The runtime `runtime` carrying `uuid` in place of the UUID it was
+ * linked with, signed again ad hoc under `identifier` when it was
+ * signed or has room for a signature, since the signature covers the
+ * load commands the UUID is in. A runtime linked without a UUID comes
+ * back unchanged.
+ *
+ * @param bytes runtime: a thin 64-bit Mach-O executable.
+ * @param bytes uuid: 16 bytes.
+ * @param string identifier: what the signature names the program.
+ * @returns bytes: the whole executable.
+ * @raises CommandError when the runtime is not a thin 64-bit Mach-O
+ *   executable, or has data past its signature.
+ */
+def stamp(runtime: bytes, uuid: bytes, identifier: string) {
+  var image = _read(runtime)
+
+  if image.uuid_at == nil {
+    return runtime[0, runtime.length()]
+  }
+
+  if image.linkedit.fileoff + image.linkedit.filesize != runtime.length() {
+    raise CommandError(
+      'the runtime has data past its __LINKEDIT segment, so it cannot be signed again',
+    )
+  }
+
+  var cut = image.signature != nil ? image.signature.dataoff : runtime.length()
+  var data = runtime[0, cut]
+
+  _put_uuid(data, image, uuid)
+
+  if image.signature == nil and image.room < 16 {
+    return data
+  }
+
+  # A signature starts on a 16-byte boundary.
+  data.extend(bytes((16 - cut % 16) % 16))
+  _seal(data, image, identifier, image.symtab.stroff + image.symtab.strsize)
+
+  return data
+}
+
+/**
  * The runtime `runtime` with `payload` carried inside it, signed ad
  * hoc under `identifier` when the runtime was signed or has room for a
  * signature.
@@ -100,12 +168,14 @@ def is_macho(data: bytes) {
  * @param bytes runtime: a thin 64-bit Mach-O executable.
  * @param bytes payload: the payload with its trailer.
  * @param string identifier: what the signature names the program.
+ * @param ?bytes uuid: 16 bytes to carry in place of the UUID the
+ *    runtime was linked with, which it keeps when this is `nil`.
  * @returns bytes: the whole executable.
  * @raises CommandError when the runtime is not a thin 64-bit Mach-O
  *   executable, or its `__LINKEDIT` is not laid out the way a linker
  *   lays it out.
  */
-def embed(runtime: bytes, payload: bytes, identifier: string) {
+def embed(runtime: bytes, payload: bytes, identifier: string, uuid: ?bytes) {
   var image = _read(runtime)
   var cut = image.signature != nil ? image.signature.dataoff : runtime.length()
   var strings_end = image.symtab.stroff + image.symtab.strsize
@@ -140,6 +210,10 @@ def embed(runtime: bytes, payload: bytes, identifier: string) {
     raise CommandError('a macOS single-file bundle has to stay under 4 GiB')
   }
 
+  if uuid != nil and image.uuid_at != nil {
+    _put_uuid(data, image, uuid)
+  }
+
   var signable = image.signature != nil or image.room >= 16
 
   if !signable {
@@ -148,6 +222,27 @@ def embed(runtime: bytes, payload: bytes, identifier: string) {
     return data
   }
 
+  _seal(data, image, identifier, end)
+
+  return data
+}
+
+# Writes `uuid` into the LC_UUID command.
+def _put_uuid(data: bytes, image: dict, uuid: bytes) {
+  if uuid.length() != 16 {
+    raise CommandError('a UUID is 16 bytes, not ${uuid.length()}')
+  }
+
+  iter var i = 0; i < 16; i++ {
+    data[image.uuid_at + 8 + i] = uuid[i]
+  }
+}
+
+# Signs `data` ad hoc and appends the signature, adding the command
+# that points to it when there was none. __LINKEDIT is stretched to
+# cover the signature and the string table to end at `strings_end`.
+def _seal(data: bytes, image: dict, identifier: string, strings_end: number) {
+  var end = data.length()
   var identity = identifier.to_bytes() + bytes(1)
   var signature_size = _signature_size(identity.length(), end)
 
@@ -156,14 +251,12 @@ def embed(runtime: bytes, payload: bytes, identifier: string) {
   }
 
   struct.pack_into('VV', data, image.signature_at + 8, end, signature_size)
-  _cover(data, image, end + signature_size, end)
+  _cover(data, image, end + signature_size, strings_end)
 
   var signature = _sign(data, identity, image.text)
 
   data.extend(signature)
   data.extend(bytes(signature_size - signature.length()))
-
-  return data
 }
 
 # The load commands that matter here, and where they sit.
@@ -198,6 +291,7 @@ def _read(data: bytes) {
     symtab: nil,
     signature: nil,
     signature_at: nil,
+    uuid_at: nil,
     first_data: data.length(),
   }
 
@@ -228,6 +322,11 @@ def _read(data: bytes) {
 
         image.signature = { dataoff: linked.dataoff, datasize: linked.datasize }
         image.signature_at = at
+      }
+      when _LC_UUID {
+        if command.size >= 24 {
+          image.uuid_at = at
+        }
       }
     }
 

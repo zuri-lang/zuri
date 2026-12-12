@@ -98,6 +98,16 @@ def expect_payload_before(data: bytes, end: number, carried: bytes) {
   expect(data[end - carried.length(), end]).to_equal(carried)
 }
 
+var LINKED = bytes([
+  0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc,
+  0xed, 0xfe, 0x0f,
+])
+
+var FRESH = bytes([
+  0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x56, 0x67, 0x88, 0x79, 0x6a, 0x5b, 0x4c,
+  0x3d, 0x2e, 0x1f,
+])
+
 describe('embed', @{
   it('carries the payload where the signature was, and signs it again', @{
     var runtime = executable(true, 1024)
@@ -197,5 +207,84 @@ describe('embed', @{
     expect(macho.is_macho(struct.pack('N', 0xcafebabe))).to_be_true()
     expect(macho.is_macho('\x7fELF'.to_bytes())).to_be_false()
     expect(macho.is_macho(bytes(2))).to_be_false()
+  })
+
+  it('carries a new UUID when given one', @{
+    var data = macho.embed(
+      executable(true, 1024, LINKED),
+      payload(),
+      'greeter',
+      FRESH,
+    )
+
+    expect(commands(data).get('uuid')).to_equal(FRESH)
+    expect_signed(data, 'greeter')
+  })
+})
+
+describe('uuid', @{
+  it('reads the UUID an executable was linked with', @{
+    expect(macho.uuid(executable(true, 1024, LINKED))).to_equal(LINKED)
+  })
+
+  it('has none for an executable linked without one, or anything else', @{
+    expect(macho.uuid(executable(true, 1024))).to_be_nil()
+    expect(macho.uuid(struct.pack('NN', 0xcafebabe, 2) + bytes(64))).to_be_nil()
+    expect(macho.uuid(bytes(64))).to_be_nil()
+  })
+})
+
+describe('stamp', @{
+  it('replaces the UUID and signs the executable again', @{
+    var runtime = executable(true, 1024, LINKED)
+    var data = macho.stamp(runtime, FRESH, 'com.example.tool')
+    var found = commands(data)
+    var linkedit = found.get('__LINKEDIT')
+    var symtab = found.get('symtab')
+
+    expect(found.get('uuid')).to_equal(FRESH)
+    expect(found.count).to_equal(5)
+    expect(found.get('signature').dataoff)
+        .to_equal(commands(runtime).get('signature').dataoff)
+    expect(linkedit.fileoff + linkedit.filesize).to_equal(data.length())
+    expect(symtab.strsize).to_equal(STRINGS.length())
+    expect(data[1024, TEXT_SIZE]).to_equal(runtime[1024, TEXT_SIZE])
+
+    expect_signed(data, 'com.example.tool')
+  })
+
+  it('signs an unsigned executable that has room for a signature', @{
+    var data = macho.stamp(executable(false, 1024, LINKED), FRESH, 'tool')
+    var found = commands(data)
+
+    expect(found.get('uuid')).to_equal(FRESH)
+    expect(found.get('signature')).not.to_be_nil()
+    expect(found.get('symtab').strsize).to_equal(STRINGS.length())
+
+    expect_signed(data, 'tool')
+  })
+
+  it('leaves an unsigned executable with no room unsigned', @{
+    var runtime = executable(false, 32 + 152 + 72 + 24 + 24 + 8, LINKED)
+    var data = macho.stamp(runtime, FRESH, 'tool')
+    var found = commands(data)
+
+    expect(found.get('uuid')).to_equal(FRESH)
+    expect(found.get('signature')).to_be_nil()
+    expect(data.length()).to_equal(runtime.length())
+  })
+
+  it('leaves an executable linked without a UUID as it was', @{
+    var runtime = executable(true, 1024)
+
+    expect(macho.stamp(runtime, FRESH, 'tool')).to_equal(runtime)
+  })
+
+  it('refuses a UUID that is not 16 bytes', @{
+    expect(
+      failure(@{
+        macho.stamp(executable(true, 1024, LINKED), bytes(4), 'tool')
+      }),
+    ).to_contain('16 bytes')
   })
 })

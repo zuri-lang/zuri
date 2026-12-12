@@ -199,39 +199,193 @@ def _xml(text: string) {
       .replace('"', '&quot;', false)
 }
 
+# The Info.plist keys zuri bundle writes from other settings, which
+# [bundle.info] cannot set, and where each one comes from.
+var _OWNED_KEYS = {
+  CFBundleExecutable: 'the program\'s name',
+  CFBundleIdentifier: '[bundle] identifier',
+  CFBundleName: '[bundle] name',
+  CFBundleIconFile: '[bundle] icon',
+  CFBundleShortVersionString: '[project] version',
+  CFBundleVersion: '[project] version',
+  CFBundlePackageType: nil,
+  CFBundleInfoDictionaryVersion: nil,
+}
+
+# `value` as Info.plist XML, one line for a single value and several
+# for an array or a dictionary, each line starting with `indent`.
+def _plist_value(value, path: string, indent: string) {
+  if is_bool(value) {
+    return ['${indent}<${value ? "true" : "false"}/>']
+  }
+
+  if is_string(value) {
+    return ['${indent}<string>${_xml(value)}</string>']
+  }
+
+  if is_number(value) {
+    var whole = is_int(value)
+
+    return [
+      whole
+          ? '${indent}<integer>${value}</integer>'
+          : '${indent}<real>${value}</real>',
+    ]
+  }
+
+  if is_list(value) {
+    var lines = ['${indent}<array>']
+
+    iter var i = 0; i < value.length(); i++ {
+      lines = lines + _plist_value(value[i], '${path}[${i}]', indent + '  ')
+    }
+
+    return lines + ['${indent}</array>']
+  }
+
+  if is_dict(value) {
+    var lines = ['${indent}<dict>']
+
+    for key in value.keys() {
+      lines = lines +
+          _plist_entry(key, value[key], '${path}.${key}', indent + '  ')
+    }
+
+    return lines + ['${indent}</dict>']
+  }
+
+  raise UsageError(
+    '[bundle.info] ${path} is a ${typeof(value)}, which an Info.plist cannot hold',
+  )
+}
+
+# One key of a dictionary and its value, the value on the key's line
+# when it fits on one.
+def _plist_entry(key: string, value, path: string, indent: string) {
+  var lines = _plist_value(value, path, indent)
+  var opening = '${indent}<key>${_xml(key)}</key>'
+
+  if lines.length() == 1 {
+    return [opening + lines[0].trim()]
+  }
+
+  return [opening] + lines
+}
+
+/**
+ * Refuses a `[bundle.info]` table that cannot go into an `Info.plist`:
+ * one that is not a table, sets a key `zuri bundle` writes itself, or
+ * holds a value no plist type matches.
+ *
+ * @param any info: the `[bundle.info]` table.
+ * @raises UsageError
+ */
+def check_info(info) {
+  if !is_dict(info) {
+    raise UsageError('[bundle.info] must be a table of Info.plist keys')
+  }
+
+  for key in info.keys() {
+    if _OWNED_KEYS.contains(key) {
+      var source = _OWNED_KEYS.get(key)
+
+      raise UsageError(
+        source == nil
+            ? '[bundle.info] cannot set ${key}, which zuri bundle always writes itself'
+            : '[bundle.info] cannot set ${key}, which zuri bundle writes from ${source}',
+      )
+    }
+
+    _plist_value(info[key], key, '')
+  }
+}
+
 /**
  * The `Info.plist` of a macOS application.
  *
- * @param dict details: `{ name, display, identifier, version, icon }`,
- *    `icon` being whether an icon is included.
+ * @param dict details: `{ name, display, identifier, version, icon, info }`,
+ *    `icon` being whether an icon is included and `info` the
+ *    `[bundle.info]` table, or `nil`. Its keys follow the ones `zuri
+ *    bundle` writes, and replace the two defaults,
+ *    `CFBundleDevelopmentRegion` and `NSHighResolutionCapable`.
  * @returns string
+ * @raises UsageError when `info` is refused by `check_info()`.
  */
 def info_plist(details: dict) {
+  var info = details.get('info')
+
+  if info != nil {
+    check_info(info)
+  } else {
+    info = {}
+  }
+
   var lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" ' +
         '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0">',
     '<dict>',
-    '  <key>CFBundleDevelopmentRegion</key><string>en</string>',
-    '  <key>CFBundleExecutable</key><string>${_xml(details.name)}</string>',
-    '  <key>CFBundleIdentifier</key><string>${_xml(details.identifier)}</string>',
-    '  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>',
-    '  <key>CFBundleName</key><string>${_xml(details.display)}</string>',
-    '  <key>CFBundlePackageType</key><string>APPL</string>',
-    '  <key>CFBundleShortVersionString</key><string>${_xml(details.version)}</string>',
-    '  <key>CFBundleVersion</key><string>${_xml(details.version)}</string>',
-    '  <key>NSHighResolutionCapable</key><true/>',
   ]
+
+  if !info.contains('CFBundleDevelopmentRegion') {
+    lines.append('  <key>CFBundleDevelopmentRegion</key><string>en</string>')
+  }
+
+  lines = lines +
+      [
+        '  <key>CFBundleExecutable</key><string>${_xml(details.name)}</string>',
+        '  <key>CFBundleIdentifier</key><string>${_xml(details.identifier)}</string>',
+        '  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>',
+        '  <key>CFBundleName</key><string>${_xml(details.display)}</string>',
+        '  <key>CFBundlePackageType</key><string>APPL</string>',
+        '  <key>CFBundleShortVersionString</key><string>${_xml(details.version)}</string>',
+        '  <key>CFBundleVersion</key><string>${_xml(details.version)}</string>',
+      ]
+
+  if !info.contains('NSHighResolutionCapable') {
+    lines.append('  <key>NSHighResolutionCapable</key><true/>')
+  }
 
   if details.icon {
     lines.append('  <key>CFBundleIconFile</key><string>icon.icns</string>')
+  }
+
+  for key in info.keys() {
+    lines = lines + _plist_entry(key, info[key], key, '  ')
   }
 
   lines.append('</dict>')
   lines.append('</plist>')
 
   return '\n'.join(lines) + '\n'
+}
+
+/**
+ * The UUID a macOS bundle's executable carries in place of the
+ * runtime's. macOS tells programs apart partly by this UUID, local
+ * network privacy among them, so programs bundled from the same
+ * runtime must not share the one it was linked with. It is derived
+ * from `identity` and the runtime's own UUID, so building the same
+ * program again gives the same UUID.
+ *
+ * @param string identity: what tells this program apart, such as its
+ *    identifier or name, its version and its platform.
+ * @param bytes runtime_uuid: the UUID the runtime was linked with.
+ * @returns bytes: 16 bytes, a name-based UUID in RFC 9562's version 5
+ *    layout.
+ */
+def executable_uuid(identity: string, runtime_uuid: bytes) {
+  var digest = hash.sha256(
+    'zuri bundle\n${identity}\n'.to_bytes() + runtime_uuid,
+    true,
+  )
+  var uuid = digest[0, 16]
+
+  uuid[6] = (uuid[6] & 0x0f) | 0x50
+  uuid[8] = (uuid[8] & 0x3f) | 0x80
+
+  return uuid
 }
 
 /**

@@ -123,6 +123,131 @@ describe('what a bundle says about itself', @{
     expect(text).to_contain('icon.icns')
   })
 
+  it('adds what [bundle.info] declares after what zuri bundle writes', @{
+    var text = plan.info_plist({
+      name: 'tool',
+      display: 'Tool',
+      identifier: 'com.example.tool',
+      version: '1.0.0',
+      icon: false,
+      info: { NSLocalNetworkUsageDescription: 'Finds TVs & speakers.' },
+    })
+
+    expect(text).to_contain(
+      '  <key>NSLocalNetworkUsageDescription</key><string>Finds TVs &amp; speakers.</string>\n</dict>',
+    )
+    expect(text).to_contain(
+      '<key>CFBundleIdentifier</key><string>com.example.tool</string>',
+    )
+    expect(text).not.to_contain('icon.icns')
+  })
+
+  it('writes each kind of value as its plist type', @{
+    var text = plan.info_plist({
+      name: 'tool',
+      display: 'Tool',
+      identifier: 'com.example.tool',
+      version: '1.0.0',
+      icon: false,
+      info: {
+        LSUIElement: true,
+        LSMinimumSystemVersion: '12.0',
+        Retries: 3,
+        Ratio: 1.5,
+        NSBonjourServices: ['_http._tcp', '_ipp._tcp'],
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true },
+      },
+    })
+
+    expect(text).to_contain('<key>LSUIElement</key><true/>')
+    expect(text)
+        .to_contain('<key>LSMinimumSystemVersion</key><string>12.0</string>')
+    expect(text).to_contain('<key>Retries</key><integer>3</integer>')
+    expect(text).to_contain('<key>Ratio</key><real>1.5</real>')
+    expect(text).to_contain(
+      '  <key>NSBonjourServices</key>\n' +
+          '  <array>\n' +
+          '    <string>_http._tcp</string>\n' +
+          '    <string>_ipp._tcp</string>\n' +
+          '  </array>\n',
+    )
+    expect(text).to_contain(
+      '  <key>NSAppTransportSecurity</key>\n' +
+          '  <dict>\n' +
+          '    <key>NSAllowsLocalNetworking</key><true/>\n' +
+          '  </dict>\n',
+    )
+  })
+
+  it('lets [bundle.info] replace the defaults', @{
+    var text = plan.info_plist({
+      name: 'tool',
+      display: 'Tool',
+      identifier: 'com.example.tool',
+      version: '1.0.0',
+      icon: false,
+      info: { NSHighResolutionCapable: false, CFBundleDevelopmentRegion: 'fr' },
+    })
+
+    expect(text).to_contain('<key>NSHighResolutionCapable</key><false/>')
+    expect(text).not.to_contain('<key>NSHighResolutionCapable</key><true/>')
+    expect(text)
+        .to_contain('<key>CFBundleDevelopmentRegion</key><string>fr</string>')
+    expect(text).not.to_contain('<string>en</string>')
+  })
+
+  it('refuses what [bundle.info] cannot set', @{
+    expect(
+      failure(@{
+        plan.check_info({ CFBundleIdentifier: 'com.example.other' })
+      }),
+    ).to_contain('writes from [bundle] identifier')
+    expect(
+      failure(@{
+        plan.check_info({ CFBundlePackageType: 'FMWK' })
+      }),
+    ).to_contain('always writes itself')
+    expect(
+      failure(@{
+        plan.check_info('NSLocalNetworkUsageDescription')
+      }),
+    ).to_contain('must be a table')
+    expect(
+      failure(@{
+        plan.check_info({
+          Nested: {
+            Inner: [@{}],
+          },
+        })
+      }),
+    ).to_contain('Nested.Inner[0] is a function')
+    expect(plan.check_info({ NSLocalNetworkUsageDescription: 'Finds TVs.' }))
+        .to_be_nil()
+  })
+
+  it('gives each program its own executable UUID, the same each build', @{
+    var linked = bytes(16)
+    var first = plan.executable_uuid('com.example.tool\n1.0.0\n${HOST}', linked)
+
+    expect(first.length()).to_equal(16)
+    expect(
+      first,
+    ).to_equal(plan.executable_uuid('com.example.tool\n1.0.0\n${HOST}', linked))
+    expect(first).not.to_equal(
+      plan.executable_uuid('com.example.other\n1.0.0\n${HOST}', linked),
+    )
+    expect(first).not.to_equal(
+      plan.executable_uuid(
+        'com.example.tool\n1.0.0\n${HOST}',
+        bytes([1]) + bytes(15),
+      ),
+    )
+
+    # A version 5 UUID in the RFC 9562 variant.
+    expect(first[6] >> 4).to_equal(5)
+    expect(first[8] >> 6).to_equal(2)
+  })
+
   it('ends a payload with its digest, its length and the magic', @{
     var root = os.create_temp_dir('zuri-bundle-payload-')
 

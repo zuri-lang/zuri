@@ -157,9 +157,36 @@ def _contents(target, runtime, project, selected, packages, details) {
   return content
 }
 
-# Copies the runtime in as the program's own executable.
-def _place_executable(runtime, destination: string) {
+# What tells a bundled program apart from others built from the same
+# runtime, for its executable's UUID.
+def _identity(details: dict) {
+  var named = details.identifier != nil ? details.identifier : details.name
+
+  return '${named}\n${details.version}\n${details.target}'
+}
+
+# Copies the runtime in as the program's own executable. A macOS one
+# gets a UUID of its own, so macOS does not take it for every other
+# program built from the same runtime.
+def _place_executable(runtime, destination: string, details: dict) {
   fsx.ensure_dir(os.dir_name(destination))
+
+  if plan.is_apple(details.target) {
+    var data = fsx.read_bytes(runtime.executable)
+    var linked = macho.uuid(data)
+
+    if linked != nil {
+      var signed_as = details.identifier != nil
+          ? details.identifier
+          : details.name
+      var uuid = plan.executable_uuid(_identity(details), linked)
+
+      fsx.atomic_write(destination, macho.stamp(data, uuid, signed_as), 0c755)
+
+      return
+    }
+  }
+
   file(runtime.executable).copy(destination)
   file(destination).chmod(0c755)
 }
@@ -204,9 +231,16 @@ def _build(target, format, runtime, content, destination, details) {
   if format == 'exe' {
     var executable = fsx.read_bytes(runtime.executable)
     var payload = plan.payload(content)
-    var data = plan.is_apple(target)
-        ? macho.embed(executable, payload, details.name)
-        : executable + payload
+    var data = executable + payload
+
+    if plan.is_apple(target) {
+      var linked = macho.uuid(executable)
+      var uuid = linked == nil
+          ? nil
+          : plan.executable_uuid(_identity(details), linked)
+
+      data = macho.embed(executable, payload, details.name, uuid)
+    }
 
     fsx.atomic_write(destination, data, 0c755)
 
@@ -219,7 +253,11 @@ def _build(target, format, runtime, content, destination, details) {
 
     fsx.ensure_dir(os.dir_name(resources))
     fsx.copy_tree(content, resources)
-    _place_executable(runtime, os.join_paths(contents, 'MacOS', details.name))
+    _place_executable(
+      runtime,
+      os.join_paths(contents, 'MacOS', details.name),
+      details,
+    )
 
     var icon = details.icon
 
@@ -235,6 +273,7 @@ def _build(target, format, runtime, content, destination, details) {
         identifier: details.identifier,
         version: details.version,
         icon: icon != nil,
+        info: details.info,
       }),
     )
 
@@ -250,7 +289,7 @@ def _build(target, format, runtime, content, destination, details) {
       : os.join_paths(os.dir_name(content), base)
 
   fsx.copy_tree(content, tree)
-  _place_executable(runtime, os.join_paths(tree, exe_name))
+  _place_executable(runtime, os.join_paths(tree, exe_name), details)
 
   if format == 'dir' {
     return
@@ -328,6 +367,7 @@ def main() {
 
   var identifier = settings.get('identifier', nil)
   var icon = settings.get('icon', nil)
+  var info = settings.get('info', nil)
 
   if format == 'app' {
     if identifier == nil or !plan.valid_identifier(identifier) {
@@ -335,6 +375,10 @@ def main() {
         'a macOS application needs [bundle] identifier in project.toml, written in reverse ' +
             'domain form, such as com.example.tool',
       )
+    }
+
+    if info != nil {
+      plan.check_info(info)
     }
 
     if icon != nil {
@@ -394,6 +438,7 @@ def main() {
       display: settings.get('name', name),
       identifier,
       icon,
+      info,
       version,
       target,
       zuri: os.version,

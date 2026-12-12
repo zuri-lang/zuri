@@ -37,6 +37,27 @@ image, and it's signed ad hoc as it's built, on any machine, so it runs on
 Apple silicon without any further steps. To distribute it, sign it again
 with a Developer ID. `codesign --force` replaces the ad hoc signature.
 
+## macOS applications
+
+An `app` bundle takes its details from `[bundle]` in `project.toml`.
+`identifier` is required, in reverse domain form. `name` is what Finder
+shows, and `icon` is an `.icns` file in the project. Any other
+`Info.plist` keys go in `[bundle.info]`, such as the usage description
+macOS wants before an application may use the local network:
+
+```toml
+[bundle]
+name = "Weather"
+identifier = "com.example.weather"
+
+[bundle.info]
+NSLocalNetworkUsageDescription = "Weather reads the weather station on your network."
+```
+
+Every macOS bundle's executable gets a UUID of its own in place of the
+runtime's, derived from the program's identifier or name, its version and
+its platform, because macOS tells programs apart by it.
+
 ## What it checks
 
 The lockfile has to match `project.toml`, so that a bundle never contains
