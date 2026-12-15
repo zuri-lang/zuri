@@ -534,6 +534,16 @@ class Process {
  *   Everything the child writes arrives through `read_stdout()`, and
  *   `write_stdin()` types into the terminal. Unix only.
  * - `notify`, a `?bool`: gives the process a `notifier()` socket.
+ * - `max_buffer`, a `?number`: the most unread output to keep in memory
+ *   for each stream, in bytes. Once that much is waiting, the program
+ *   has to wait until some of it has been read. By default, everything
+ *   is kept. Set it when a program can write a lot and its output goes
+ *   to something slower, such as a network client.
+ *
+ *   With `max_buffer`, read the output before you call `wait()`, because
+ *   a program that can't write its output doesn't exit. For the same
+ *   reason, read the output in between when you send a large input with
+ *   `write_stdin()` to a program that writes while it reads.
  *
  * For example:
  *

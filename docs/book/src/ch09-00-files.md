@@ -486,6 +486,54 @@ var templates = os.join_paths(HERE, 'templates')
 Do this in every module that reads a file stored next to it. Otherwise, your
 program will only work when it's run from the project root.
 
+## Running Other Programs
+
+`os.exec()` runs a shell command and returns all of its output. To work with
+a program while it's running, use `os.spawn()`. It takes the program, a list
+of arguments and a dictionary of options, and returns a `Process`:
+
+```zuri
+import os
+
+var child = os.spawn(os.exe_path, ['--version'], { stdin: 'null' })
+var output = child.read_stdout().to_string()
+
+echo output.starts_with('Zuri')
+echo child.wait()
+```
+
+```console
+true
+0
+```
+
+Zuri reads the program's output in the background and keeps it until you ask
+for it, so the program never has to wait for you. If it writes faster than
+you read, that output uses more and more memory. Set `max_buffer` to limit it:
+
+```zuri,ignore
+var child = os.spawn('git', ['archive', 'main'], {
+  stdin: 'null',
+  max_buffer: 1048576,
+})
+
+while true {
+  var data = child.read_stdout(65536)
+
+  if data.is_empty() {
+    break
+  }
+
+  client.write(data)
+}
+
+child.wait()
+```
+
+Here, `git` waits whenever 1 MB of its output hasn't been read yet. Read the
+output before you call `wait()`, because a program that can't write its output
+doesn't exit.
+
 ## Watching for File Changes
 
 An `os.Watcher` is notified by the operating system as files change. It

@@ -960,6 +960,12 @@ fn spawn_process(ctx: &mut ZuriContext) -> Result<Value, String> {
     if let Some(v) = dict_lookup(ctx, options, "stderr") {
       opts.stderr_mode = os_process::StdioMode::parse(v.as_str())?;
     }
+    if let Some(v) = dict_lookup(ctx, options, "max_buffer") {
+      if !v.is_number() || v.as_number() < 1.0 {
+        return Err("spawn() expects options.max_buffer to be a number of at least 1".to_string());
+      }
+      opts.max_buffer = Some(v.as_number() as usize);
+    }
     if let Some(v) = dict_lookup(ctx, options, "notify") {
       opts.notify = !v.is_falsey();
     }

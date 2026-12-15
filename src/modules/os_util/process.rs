@@ -9,7 +9,9 @@
 //! each pipe gets its own background thread draining it into a
 //! shared buffer as fast as the child produces output, and
 //! `read_stdout`/`read_stderr` just pull from that buffer — the
-//! script's own read timing can never back-pressure the child.
+//! script's own read timing can never back-pressure the child, unless
+//! `max_buffer` asks for that: the thread then stops reading once that
+//! much output is waiting, and the child waits on its own pipe.
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -57,6 +59,9 @@ pub struct SpawnOptions {
   pub stderr_mode: StdioMode,
   /// Runs the child on a pseudo-terminal instead of pipes.
   pub pty: Option<PtyOptions>,
+  /// The most output kept for each stream before the child has to wait
+  /// for a read. `None` keeps everything.
+  pub max_buffer: Option<usize>,
   /// Gives the process a notifier socket that becomes readable whenever
   /// output arrives or a stream ends.
   pub notify: bool,
@@ -81,6 +86,7 @@ impl Default for SpawnOptions {
       stdout_mode: StdioMode::Pipe,
       stderr_mode: StdioMode::Pipe,
       pty: None,
+      max_buffer: None,
       notify: false,
     }
   }
@@ -92,6 +98,11 @@ struct DrainState {
   /// "nothing buffered yet, keep waiting" from "nothing buffered and
   /// nothing ever will be again".
   finished: bool,
+  /// The most bytes to keep before the reader thread waits for a read.
+  limit: Option<usize>,
+  /// Set once nothing can read this anymore. The reader thread then
+  /// keeps the pipe flowing, so the child runs on, and drops the output.
+  abandoned: bool,
 }
 
 struct Drain {
@@ -138,11 +149,17 @@ fn notifier_pair() -> std::io::Result<(std::net::TcpStream, std::net::TcpStream)
   }
 }
 
-fn spawn_drain_with(mut reader: impl Read + Send + 'static, waker: Option<Arc<Waker>>) -> Drain {
+fn spawn_drain_with(
+  mut reader: impl Read + Send + 'static,
+  waker: Option<Arc<Waker>>,
+  limit: Option<usize>,
+) -> Drain {
   let state = Arc::new((
     Mutex::new(DrainState {
       data: Vec::new(),
       finished: false,
+      limit,
+      abandoned: false,
     }),
     Condvar::new(),
   ));
@@ -156,11 +173,16 @@ fn spawn_drain_with(mut reader: impl Read + Send + 'static, waker: Option<Arc<Wa
         Ok(n) => {
           let (lock, cvar) = &*state2;
           let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+          if guard.abandoned {
+            continue;
+          }
           guard.data.extend_from_slice(&chunk[..n]);
           cvar.notify_all();
-          drop(guard);
           if let Some(waker) = &waker {
             waker.wake();
+          }
+          while guard.limit.is_some_and(|most| guard.data.len() >= most) {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
           }
         },
       }
@@ -178,17 +200,47 @@ fn spawn_drain_with(mut reader: impl Read + Send + 'static, waker: Option<Arc<Wa
   Drain { state, handle }
 }
 
+impl Drop for Drain {
+  fn drop(&mut self) {
+    let (lock, cvar) = &*self.state;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.abandoned = true;
+    guard.limit = None;
+    guard.data = Vec::new();
+    cvar.notify_all();
+  }
+}
+
 impl Drain {
+  /// Stops holding the child back. What an exited child left behind is
+  /// no more than its pipe holds, and a read that waits for the end of
+  /// the stream needs the reader thread to get there.
+  fn lift_limit(&self) {
+    let (lock, cvar) = &*self.state;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.limit = None;
+    cvar.notify_all();
+  }
+
+  /// Takes bytes off the front, which lets a waiting reader thread go on.
+  fn take(guard: &mut DrainState, cvar: &Condvar, length: Option<usize>) -> Vec<u8> {
+    let take = length.unwrap_or(guard.data.len()).min(guard.data.len());
+    let taken = guard.data.drain(..take).collect();
+    if guard.limit.is_some() {
+      cvar.notify_all();
+    }
+    taken
+  }
+
   /// Takes up to `length` bytes of what is buffered without waiting.
   /// `None` means the stream has ended and nothing is left.
   fn try_read(&self, length: Option<usize>) -> Option<Vec<u8>> {
-    let (lock, _) = &*self.state;
+    let (lock, cvar) = &*self.state;
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if guard.data.is_empty() && guard.finished {
       return None;
     }
-    let take = length.unwrap_or(guard.data.len()).min(guard.data.len());
-    Some(guard.data.drain(..take).collect())
+    Some(Self::take(&mut guard, cvar, length))
   }
 
   /// Blocks until at least one byte is available or the stream has
@@ -211,8 +263,7 @@ impl Drain {
     while !guard.finished && !enough(&guard) {
       guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
     }
-    let take = length.unwrap_or(guard.data.len()).min(guard.data.len());
-    guard.data.drain(..take).collect()
+    Self::take(&mut guard, cvar, length)
   }
 }
 
@@ -420,7 +471,7 @@ impl Process {
     };
 
     if let Some(pty) = &opts.pty {
-      return spawn_on_pty(cmd, program, pty, waker, notifier);
+      return spawn_on_pty(cmd, program, pty, waker, notifier, opts.max_buffer);
     }
 
     cmd.stdin(opts.stdin_mode.to_stdio());
@@ -438,11 +489,11 @@ impl Process {
     let stdout = child
       .stdout
       .take()
-      .map(|r| spawn_drain_with(r, waker.clone()));
+      .map(|r| spawn_drain_with(r, waker.clone(), opts.max_buffer));
     let stderr = child
       .stderr
       .take()
-      .map(|r| spawn_drain_with(r, waker.clone()));
+      .map(|r| spawn_drain_with(r, waker.clone(), opts.max_buffer));
 
     Ok(Process {
       child,
@@ -524,10 +575,17 @@ impl Process {
       .ok_or_else(|| "this process's stderr was not piped".to_string())
   }
 
+  fn mark_exited(&mut self) {
+    self.exited = true;
+    for drain in [&self.stdout, &self.stderr].into_iter().flatten() {
+      drain.lift_limit();
+    }
+  }
+
   pub fn try_wait(&mut self) -> Result<Option<i32>, String> {
     match self.child.try_wait() {
       Ok(Some(status)) => {
-        self.exited = true;
+        self.mark_exited();
         Ok(Some(exit_code_of(status)))
       },
       Ok(None) => Ok(None),
@@ -544,7 +602,7 @@ impl Process {
     let deadline = timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let Some(deadline) = deadline else {
       let status = self.child.wait().map_err(|e| e.to_string())?;
-      self.exited = true;
+      self.mark_exited();
       return Ok(Some(exit_code_of(status)));
     };
 
@@ -675,6 +733,7 @@ fn spawn_on_pty(
   options: &PtyOptions,
   waker: Option<Arc<Waker>>,
   notifier: Option<std::net::TcpStream>,
+  max_buffer: Option<usize>,
 ) -> Result<Process, String> {
   use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
   use std::os::unix::process::CommandExt;
@@ -750,7 +809,7 @@ fn spawn_on_pty(
   Ok(Process {
     child,
     stdin: Some(Box::new(writer)),
-    stdout: Some(spawn_drain_with(reader, waker)),
+    stdout: Some(spawn_drain_with(reader, waker, max_buffer)),
     stderr: None,
     pty: Some(master),
     notifier,
@@ -765,6 +824,7 @@ fn spawn_on_pty(
   _options: &PtyOptions,
   _waker: Option<Arc<Waker>>,
   _notifier: Option<std::net::TcpStream>,
+  _max_buffer: Option<usize>,
 ) -> Result<Process, String> {
   Err("a pseudo-terminal is not available on this platform".to_string())
 }

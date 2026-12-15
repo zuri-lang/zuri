@@ -1,0 +1,168 @@
+# `max_buffer` bounds the unread output `os.spawn()` keeps for a program.
+# Once that much is waiting, the program waits on its own pipe, and it
+# goes on as soon as some of it has been read.
+
+import os
+
+var LIMIT = 65536
+var PIECE = 8192
+var PIECES = 512
+
+var scratch = os.create_temp_dir('spawn-buffer-')
+var progress = os.join_paths(scratch, 'progress')
+var script = os.join_paths(scratch, 'writer.zu')
+
+# Writes numbered pieces and notes how many it got rid of. The notes go to
+# a file, since they have to be seen while the output is stuck.
+file(script, 'w').write(
+  'import io\nimport os\n\n' +
+      'iter var i = 0; i < ${PIECES}; i++ {\n' +
+      '  io.stdout.write("\${i}".lpad(8, "0") + "." * ${PIECE - 8})\n' +
+      '  io.stdout.flush()\n' +
+      '  file(os.args[2], "w").write("\${i + 1}")\n' +
+      '}\n',
+)
+
+def start(options) {
+  file(progress, 'w').write('0')
+  options.stdin = 'null'
+
+  return os.spawn(os.exe_path, ['run', script, progress], options)
+}
+
+def written() {
+  var text = file(progress).read().trim()
+
+  return text.is_empty() ? 0 : text.to_number()
+}
+
+# Waits until the program gets no further for half a second.
+def settled() {
+  var last = -1
+  var since = time()
+
+  while time() - since < 0.5 {
+    var now = written()
+
+    if now != last {
+      last = now
+      since = time()
+    }
+
+    os.sleep(0.02)
+  }
+
+  return last
+}
+
+def check(data) {
+  assert data.length() == PIECE * PIECES,
+      'expected ${PIECE * PIECES} bytes, got ${data.length()}'
+
+  iter var i = 0; i < PIECES; i++ {
+    var at = i * PIECE
+
+    assert data[at, at + 8].to_string() == '${i}'.lpad(8, '0'),
+        'piece ${i} is out of order'
+  }
+}
+
+# The program stops early, well before it has written everything.
+var held = start({ max_buffer: LIMIT })
+
+while written() == 0 {
+  assert held.try_wait() == nil, 'the program ended before it wrote anything'
+  os.sleep(0.01)
+}
+
+var stuck = settled()
+
+# The pipe itself holds up to 64 KB more, and one piece is on its way.
+assert stuck * PIECE <= LIMIT + 65536 + 2 * PIECE,
+    'the program wrote ${stuck * PIECE} bytes with nothing reading them'
+assert held.try_wait() == nil, 'the program ended with output left to write'
+
+# Reading lets it go on, and nothing is lost or repeated.
+var all = bytes(0)
+
+while true {
+  var data = held.read_stdout(10000)
+
+  if data.is_empty() {
+    break
+  }
+
+  assert data.length() <= 10000, 'read_stdout() returned more than asked for'
+  all.extend(data)
+}
+
+check(all)
+assert held.wait() == 0, 'the program failed'
+echo 'a program waits once max_buffer is reached'
+
+# With a notifier, the loop that reads is told about every new piece.
+var noted = start({ max_buffer: LIMIT, notify: true })
+var notifier = noted.notifier()
+var gathered = bytes(0)
+var ended = false
+
+while !ended {
+  notifier.read(4096)
+
+  while true {
+    var data = noted.try_read_stdout(5000)
+
+    if data == nil {
+      ended = true
+      break
+    }
+
+    if data.is_empty() {
+      break
+    }
+
+    gathered.extend(data)
+  }
+}
+
+check(gathered)
+assert noted.wait() == 0, 'the program failed'
+echo 'a notifier keeps working with max_buffer'
+
+# What a finished program left behind can still be read in full, even when
+# it's more than max_buffer.
+var small = os.spawn(
+  os.exe_path,
+  ['--version'],
+  { stdin: 'null', max_buffer: 4 },
+)
+
+assert small.wait() == 0, 'the program failed'
+assert small.read_stdout().to_string().contains('Zuri'),
+    'output was lost after the program ended'
+echo 'output is still there after the program ended'
+
+# Without the option, a program never waits for a reader.
+var free = start({})
+
+while free.try_wait() == nil {
+  os.sleep(0.02)
+}
+
+check(free.read_stdout())
+echo 'without max_buffer everything is kept'
+
+for wrong in [0, -1, 'lots'] {
+  var refused = false
+
+  catch {
+    os.spawn(os.exe_path, ['--version'], { max_buffer: wrong })
+  } as error {
+    refused = error.message.contains('max_buffer')
+  }
+
+  assert refused, 'max_buffer ${wrong} was accepted'
+}
+
+echo 'a wrong max_buffer is refused'
+os.remove_dir(scratch, true)
