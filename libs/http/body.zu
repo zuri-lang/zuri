@@ -181,6 +181,9 @@ class BodyReader {
   var _in_trailers = false
   var _over_limit = false
 
+  # What to do before anything is read, or nil.
+  var _first
+
   /**
    * @param Connection connection
    * @param string mode
@@ -204,6 +207,26 @@ class BodyReader {
    */
   is_finished() {
     return self._finished
+  }
+
+  /**
+   * Runs `action` once, right before the first read. A server uses it
+   * to tell a client that's waiting for `100 Continue` to go ahead only
+   * if somebody wants the body.
+   *
+   * @param function(0) action
+   */
+  before_reading(action) {
+    self._first = action
+  }
+
+  /**
+   * Whether an action given to `before_reading()` hasn't run yet.
+   *
+   * @returns bool
+   */
+  is_untouched() {
+    return self._first != nil
   }
 
   /**
@@ -306,6 +329,13 @@ class BodyReader {
 
     if self._finished {
       return bytes(0)
+    }
+
+    if self._first != nil {
+      var first = self._first
+
+      self._first = nil
+      first()
     }
 
     using self.mode {
@@ -431,6 +461,18 @@ class BodyReader {
     }
 
     return result
+  }
+
+  /**
+   * Whether what's left of the body is known to be no more than `limit`
+   * bytes.
+   *
+   * @param number limit
+   * @returns bool
+   */
+  is_nearly_done(limit) {
+    return self._finished or
+        (self.mode == 'length' and self._remaining <= limit)
   }
 
   /**

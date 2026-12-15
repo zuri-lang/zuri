@@ -157,11 +157,23 @@ class HttpRequest {
   var context = {}
 
   /**
-   * The reader for the body, if the route asked to stream it instead of
-   * having it read in full. `nil` otherwise.
+   * Reads the body as it arrives, in a handler registered with
+   * `HttpServer.transfer()`. `body` is empty there.
+   *
+   * In every other handler the body has already been read into `body`,
+   * and there's nothing left to read here.
    * @type ?BodyReader
    */
   var body_reader
+
+  /**
+   * Whether the route for this request is one for transfers, or `nil`
+   * until the server has looked.
+   *
+   * @internal Set by the server.
+   * @type ?bool
+   */
+  var transfer
 
   # Lazily decoded views over the body, so a handler that reads
   # `form()` twice parses once.

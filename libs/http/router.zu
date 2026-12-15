@@ -56,6 +56,13 @@ class Route {
    */
   var static_match
 
+  /**
+   * Whether this is a route for transfers, registered with
+   * `HttpServer.transfer()`.
+   * @type bool
+   */
+  var transfer = false
+
   @new(method, pattern, handler, name) {
     self.method = method
     self.pattern = pattern
@@ -110,6 +117,16 @@ class RouteMatch {
    */
   is_match() {
     return self.route != nil
+  }
+
+  /**
+   * Whether the route found is one for transfers. See
+   * `HttpServer.transfer()`.
+   *
+   * @returns bool
+   */
+  is_transfer() {
+    return self.route != nil and self.route.transfer
   }
 
   /**

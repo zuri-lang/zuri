@@ -284,6 +284,9 @@ class _Held {
   # Whether to go back to the HTTP parser once the output has gone.
   var releasing = false
 
+  # Whether it has been given to another isolate.
+  var gone = false
+
   # Whether the connection belongs to a server that lent it to this
   # loop, which only drives it and leaves closing it to that server.
   var borrowed = false
@@ -387,6 +390,43 @@ class ConnectionLoop {
       self._step_safe(held, net.READABLE, time())
     } else {
       self._server.announce_connection(connection)
+    }
+  }
+
+  /**
+   * Takes on a connection that was given to another isolate for a
+   * transfer and has come back. It carries on where it was.
+   *
+   * @param dict parcel: what `HttpServer.carry()` returned
+   */
+  take_back(parcel: dict) {
+    var parts = self._server.take_back(parcel)
+    var held = _Held(parts[0], self._next_token)
+
+    self._next_token++
+    self._live[held.token] = held
+
+    held.sniffed = true
+    held.served = parcel.served
+
+    if parts[1] != nil {
+      held.session = parts[1]
+      held.session_started = true
+      held.session.drive(self._link_for(held))
+    }
+
+    held.connection.defer_output()
+    self._poller.add(held.connection.transport(), held.token, net.READABLE)
+
+    # The next request may be here already, in what came along or in what
+    # the TLS session holds, and the poller knows about neither.
+    held.paused = true
+
+    catch {
+      held.connection.fill_ready()
+      self._carry_on(held, time())
+    } as error {
+      self._fail(held, error)
     }
   }
 
@@ -804,6 +844,10 @@ class ConnectionLoop {
   # Sends what the socket takes, and closes a connection that is done.
   # Returns whether the connection can take on more work now.
   _settle(held, now) {
+    if held.gone {
+      return false
+    }
+
     if held.connection.flush_ready() {
       if !held.writing {
         held.writing = true
@@ -908,12 +952,31 @@ class ConnectionLoop {
         return
       }
 
+      # A transfer is for another isolate, once the responses before it
+      # have gone, so that a slow client never has to be waited for here.
+      if request.transfer == true and server.sends_transfers() {
+        if connection.queued() > 0 {
+          held.request = request
+          held.paused = true
+          return
+        }
+
+        if server.has_transfer_room() {
+          self._send_away(held, request)
+          return
+        }
+      }
+
       held.request = nil
 
       if !server.answer(connection, request, held.served) {
         # A handler that took the connection over, for a WebSocket or
         # an event stream, left behind what drives it now.
         var driver = request.context.get('driver', nil)
+
+        if driver == nil {
+          driver = server.see_off(request)
+        }
 
         if driver == nil {
           held.closing = true
@@ -959,7 +1022,50 @@ class ConnectionLoop {
       return
     }
 
+    # Transfers wait until the responses before them have gone, and what
+    # came after them waits for the transfers.
+    if session.has_transfers() and
+        !session.is_sending() and
+        connection.queued() == 0 {
+      held.paused = self._see_to_transfers(held, session)
+      return
+    }
+
     held.paused = session.can_resume()
+  }
+
+  # Gives the connection to another isolate for the transfers waiting on
+  # it, or deals with them here. Returns whether it's still ours.
+  _see_to_transfers(held, session) {
+    var server = self._server
+
+    if server.sends_transfers() {
+      if server.has_transfer_room() {
+        self._send_away(held, nil)
+        return false
+      }
+
+      session.refuse_transfers(server)
+      return true
+    }
+
+    held.connection.block_output()
+
+    if !session.serve_transfers(server) {
+      held.closing = true
+    }
+
+    held.connection.defer_output()
+
+    return true
+  }
+
+  _send_away(held, request) {
+    self._forget(held)
+    self._stop_timers(held)
+    held.gone = true
+
+    self._server.send_away(held.connection, held.served, held.session, request)
   }
 
   _link_for(held) {

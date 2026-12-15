@@ -1,0 +1,352 @@
+/**
+ * The clients of `tests/libs/http_transfer.zu`, which send a request in
+ * as many pieces as a check needs.
+ */
+
+import http.h2.frames
+import http.h2.hpack
+import http.stream
+import net
+import net.tls
+
+/**
+ * One end of a raw HTTP/1.1 connection, keeping what a read brought in
+ * past the response being asked for.
+ */
+class Peer {
+
+  var socket
+  var held = bytes(0)
+
+  @new(socket) {
+    self.socket = socket
+    self.held = bytes(0)
+  }
+
+  static dial(address) {
+    var socket = net.TcpStream()
+    socket.connect(address)
+    socket.set_read_timeout(15000)
+    return Peer(socket)
+  }
+
+  static dial_tls(address) {
+    var socket = net.TcpStream()
+    socket.connect(address)
+    socket.set_read_timeout(15000)
+
+    var config = tls.TlsConfig()
+    config.set_insecure(true)
+
+    return Peer(tls.TlsStream.connect(socket, config, 'localhost'))
+  }
+
+  send(data) {
+    self.socket.write_all(data)
+  }
+
+  # Sends a request head, with any more header lines in `fields`.
+  ask(method, path, fields) {
+    var lines = ['${method} ${path} HTTP/1.1', 'Host: x']
+
+    for line in fields or [] {
+      lines.append(line)
+    }
+
+    self.send('\r\n'.join(lines) + '\r\n\r\n')
+  }
+
+  # Brings in more. Returns false once the server has closed.
+  more() {
+    var chunk = self.socket.read(65536)
+
+    if chunk.length() == 0 {
+      return false
+    }
+
+    self.held.extend(chunk)
+    return true
+  }
+
+  _need(count) {
+    while self.held.length() < count {
+      if !self.more() {
+        raise Error('the connection closed inside a response')
+      }
+    }
+  }
+
+  _take(count) {
+    self._need(count)
+
+    var piece = self.held[0, count]
+
+    self.held = self.held[count,]
+    return piece
+  }
+
+  _line() {
+    var line = ''
+
+    while !line.ends_with('\r\n') {
+      line += self._take(1).to_string()
+    }
+
+    return line[0, -2]
+  }
+
+  # Reads one response, as `{ status, fields, body }`. `method` matters
+  # only for `HEAD`.
+  response(method) {
+    var status = self._line()[9, 12].to_number()
+    var fields = {}
+    var line = self._line()
+
+    while line != '' {
+      var colon = line.index_of(':')
+
+      fields[line[0, colon].lower()] = line[colon + 1,].trim()
+      line = self._line()
+    }
+
+    var body = bytes(0)
+
+    if status != 100 and method != 'HEAD' {
+      if fields.get('transfer-encoding', '') == 'chunked' {
+        var size = self._line().to_number(16)
+
+        while size > 0 {
+          body.extend(self._take(size))
+          self._take(2)
+          size = self._line().to_number(16)
+        }
+
+        self._line()
+      } else {
+        body = self._take(fields.get('content-length', '0').to_number())
+      }
+    }
+
+    return { status, fields, body }
+  }
+
+  # Whether the server closes, after sending nothing else.
+  closes() {
+    catch {
+      while self.more() {}
+    } as _reset
+
+    return self.held.length() == 0
+  }
+
+  close() {
+    catch {
+      self.socket.close()
+    }
+  }
+}
+
+/**
+ * The client end of an HTTP/2 connection, a frame at a time.
+ */
+class Session {
+
+  var connection
+  var replies
+
+  # Whether to let the server send more as it arrives.
+  var grants = true
+
+  var _encoder
+  var _decoder
+  var _next = 1
+
+  # What the server allows to be sent, altogether and at the start of
+  # each stream.
+  var window = 65535
+  var _first_window = 65535
+  var windows
+
+  @new(connection) {
+    self.connection = connection
+    self.replies = {}
+    self.windows = {}
+    self._encoder = hpack.Encoder(4096)
+    self._decoder = hpack.Decoder(4096)
+
+    connection.set_read_timeout(15000)
+    connection.write(frames.PREFACE)
+    self._frame(frames.SETTINGS, 0, 0, frames.encode_settings({}))
+  }
+
+  static dial(address, secure) {
+    var port = address.split(':')[1].to_number()
+    var options = {}
+
+    if secure {
+      var config = tls.TlsConfig()
+      config.set_insecure(true)
+      config.set_alpn(['h2'])
+      options = { secure: true, tls_config: config, server_name: 'localhost' }
+    }
+
+    return Session(stream.connect('127.0.0.1', port, options))
+  }
+
+  _frame(type, flags, id, payload) {
+    frames.write_frame(self.connection, type, flags, id, payload)
+    self.connection.flush()
+  }
+
+  # Sends a request head, and returns the id of its stream.
+  ask(method, path, fields, is_last) {
+    var id = self._next
+    var block = [
+      [':method', method],
+      [':path', path],
+      [':scheme', 'http'],
+      [':authority', 'x'],
+      ['user-agent', 'a client with a name long enough to be worth indexing'],
+    ]
+
+    for field in fields or [] {
+      block.append(field)
+    }
+
+    self._next += 2
+    self.replies[id] = {
+      status: nil,
+      hints: [],
+      fields: {},
+      body: bytes(0),
+      done: false,
+      reset: nil,
+    }
+    self.windows[id] = self._first_window
+
+    self._frame(
+      frames.HEADERS,
+      frames.FLAG_END_HEADERS | (is_last ? frames.FLAG_END_STREAM : 0),
+      id,
+      self._encoder.encode(block),
+    )
+
+    return id
+  }
+
+  # Sends part of a body, waiting for the server to allow it.
+  data(id, content, is_last) {
+    var at = 0
+
+    while at < content.length() {
+      var size = (content.length() - at)
+          .min(16384)
+          .min(self.window)
+          .min(self.windows[id])
+
+      if size <= 0 {
+        self.step()
+        continue
+      }
+
+      self._frame(frames.DATA, 0, id, content[at, at + size])
+      self.window -= size
+      self.windows[id] -= size
+      at += size
+    }
+
+    if is_last {
+      self._frame(frames.DATA, frames.FLAG_END_STREAM, id, nil)
+    }
+  }
+
+  cancel(id) {
+    self._frame(frames.RST_STREAM, 0, id, frames.encode_error(frames.CANCEL))
+  }
+
+  # Takes in one frame.
+  step() {
+    var frame = frames.read_frame(self.connection, 16384)
+    var reply = self.replies.get(frame.stream_id, nil)
+
+    using frame.type {
+      when frames.SETTINGS {
+        if !frame.has_flag(frames.FLAG_ACK) {
+          var settings = frames.decode_settings(frame.payload)
+
+          self._first_window = settings.get(
+            frames.SETTINGS_INITIAL_WINDOW_SIZE,
+            65535,
+          )
+
+          for id in self.windows.keys() {
+            self.windows[id] += self._first_window - 65535
+          }
+
+          self._frame(frames.SETTINGS, frames.FLAG_ACK, 0, nil)
+        }
+      }
+      when frames.WINDOW_UPDATE {
+        var more = frames.read_u32(frame.payload, 0)
+
+        if frame.stream_id == 0 {
+          self.window += more
+        } else {
+          self.windows[frame.stream_id] += more
+        }
+      }
+      when frames.HEADERS {
+        var fields = {}
+
+        for field in self._decoder.decode(frame.payload) {
+          fields[field[0]] = field[1]
+        }
+
+        if fields[':status'] == '100' {
+          reply.hints.append(100)
+        } else {
+          reply.status = fields[':status'].to_number()
+          reply.fields = fields
+        }
+      }
+      when frames.DATA {
+        reply.body.extend(frame.payload)
+
+        if self.grants and frame.payload.length() > 0 {
+          var more = bytes(0)
+          frames.write_u32(more, frame.payload.length())
+          self._frame(frames.WINDOW_UPDATE, 0, 0, more)
+          self._frame(frames.WINDOW_UPDATE, 0, frame.stream_id, more)
+        }
+      }
+      when frames.RST_STREAM {
+        reply.reset = frames.read_u32(frame.payload, 0)
+        reply.done = true
+      }
+      when frames.GOAWAY {
+        raise Error('the server ended the session')
+      }
+    }
+
+    if reply != nil and
+        (frame.type == frames.DATA or frame.type == frames.HEADERS) and
+        frame.has_flag(frames.FLAG_END_STREAM) {
+      reply.done = true
+    }
+  }
+
+  # Waits for the whole response on a stream.
+  response(id) {
+    while !self.replies[id].done {
+      self.step()
+    }
+
+    return self.replies[id]
+  }
+
+  close() {
+    catch {
+      self.connection.close()
+    }
+  }
+}

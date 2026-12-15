@@ -108,6 +108,28 @@
  * in a module of its own. The isolate then finds it by name and
  * resolves its imports itself.
  *
+ * ### Large uploads and downloads
+ *
+ * `HttpServer.transfer()` registers a route whose handler reads the body
+ * as it arrives, however large it is. Under `serve()`, it runs in an
+ * isolate of its own, so it can take its time without holding up anyone:
+ *
+ * ```zuri
+ * server.transfer('PUT', '/backups', @(request, response) {
+ *   var target = file('backup.tar', 'wb')
+ *   var piece = request.body_reader.read()
+ *
+ *   target.open()
+ *
+ *   while !piece.is_empty() {
+ *     target.write(piece)
+ *     piece = request.body_reader.read()
+ *   }
+ *
+ *   target.close()
+ * })
+ * ```
+ *
  * ### What the module handles for you
  *
  * Requests are parsed strictly. A header name with whitespace before

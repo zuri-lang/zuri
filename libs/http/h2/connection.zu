@@ -16,7 +16,14 @@
 #!-- part of the http module
 
 import ..cookies
-import ..errors { ConnectionError, HttpError, ProtocolError, TimeoutError }
+import ..body { parse_content_length }
+import ..errors {
+  ConnectionError,
+  HttpError,
+  ProtocolError,
+  TimeoutError,
+  TooLargeError,
+}
 import ..headers { Headers }
 import ..request { HttpRequest }
 import ..response { HttpResponse }
@@ -39,6 +46,13 @@ var _HEADER_TABLE_SIZE = 4096
 # rather than after every frame - one WINDOW_UPDATE per DATA frame is
 # pure overhead.
 var _WINDOW_REFILL_AT = 524288
+
+# The same for a transfer, counting what its handler has read.
+var _TRANSFER_REFILL_AT = 262144
+
+# How much of a transfer goes out between looks at what the peer has sent
+# meanwhile, in bytes.
+var _LOOK_EVERY = 262144
 
 # The largest header block that may be assembled out of a HEADERS
 # frame and its CONTINUATION frames. Without a ceiling, a peer can
@@ -136,6 +150,9 @@ class Http2Stream {
   # window, when a readiness loop is driving the connection.
   var feed
 
+  # Whether it's a transfer, whose body its handler reads as it arrives.
+  var transfer = false
+
   @new(id, send_window) {
     self.id = id
     self.fields = []
@@ -170,6 +187,14 @@ class Http2Stream {
  * has used up its flow control window is set aside and sent as the
  * window opens, and so is a body held open with `HttpResponse.hold()`,
  * which is sent as the application fills it.
+ *
+ * A request for a route registered with `HttpServer.transfer()` isn't
+ * answered with the others. `has_transfers()` says when one is waiting,
+ * and `serve_transfers()` answers it, reading and writing as it goes.
+ * That can happen in another isolate: `pack()` takes the session apart
+ * and `unpack()` puts it together again there. Other requests that come
+ * in on the connection meanwhile are answered between the pieces of the
+ * transfer.
  */
 class Http2Connection {
 
@@ -207,6 +232,23 @@ class Http2Connection {
   # How a body held open reaches the readiness loop driving this
   # session.
   var _link
+
+  # `(method, path)`, whether that's a transfer, or nil when there are
+  # no routes for any.
+  var _is_transfer
+
+  # The streams of the transfers waiting to be served, oldest first, or
+  # nil when there are none.
+  var _transfers
+
+  # What answers the requests that arrive while transfers are served, and
+  # the stream of the one being served. Both are nil the rest of the time.
+  var _server
+  var _active
+
+  # How much of a transfer has gone out since the last look at what came
+  # in.
+  var _unseen = 0
 
   /**
    * @param Connection connection: the transport, already connected
@@ -303,7 +345,11 @@ class Http2Connection {
    * @param HttpServer server
    */
   serve(server) {
-    while self._take_frame(server) {}
+    while self._take_frame(server) {
+      if self._transfers != nil and !self.serve_transfers(server) {
+        break
+      }
+    }
   }
 
   /**
@@ -316,6 +362,329 @@ class Http2Connection {
   drive(link) {
     self._driven = true
     self._link = link
+  }
+
+  /**
+   * Keeps the requests that `is_transfer` picks out for
+   * `serve_transfers()`.
+   *
+   * @param function(2) is_transfer: given a method and a path
+   */
+  hold_transfers(is_transfer) {
+    self._is_transfer = is_transfer
+  }
+
+  /**
+   * Whether a transfer is waiting to be served.
+   *
+   * @returns bool
+   */
+  has_transfers() {
+    return self._transfers != nil
+  }
+
+  /**
+   * Whether a response is still on its way out. One held open with
+   * `HttpResponse.hold()` doesn't count, since it might never end.
+   *
+   * @returns bool
+   */
+  is_sending() {
+    for stream in self._feeding {
+      if !instance_of(stream.feed, _LiveFeed) {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  /**
+   * Answers the transfers that are waiting, and every other request that
+   * arrives meanwhile, reading from the peer and writing to it as it
+   * goes. It returns once no transfer is left.
+   *
+   * @param HttpServer server
+   * @returns bool: whether the connection can be used for more
+   * @throws ConnectionError, TimeoutError if the connection fails
+   */
+  serve_transfers(server) {
+    var was_driven = self._driven
+
+    self._driven = false
+    self._server = server
+
+    catch {
+      var stream = self._next_transfer()
+
+      while stream != nil and !self._going_away {
+        self._serve_transfer(server, stream)
+        stream = self._next_transfer()
+      }
+    } as problem
+
+    self._driven = was_driven
+    self._server = nil
+    self._active = nil
+
+    if problem != nil {
+      raise problem
+    }
+
+    return !self._going_away and !self._conn.is_eof()
+  }
+
+  /**
+   * Answers the transfers that are waiting with what `server` says when
+   * there's no room for them.
+   *
+   * @param HttpServer server
+   */
+  refuse_transfers(server) {
+    var stream = self._next_transfer()
+
+    while stream != nil {
+      var request = self._request_for(stream)
+
+      if request != nil {
+        self._finish_transfer(
+          server,
+          stream,
+          request,
+          server.refuse_transfer(request),
+        )
+      }
+
+      stream = self._next_transfer()
+    }
+  }
+
+  # The next transfer the peer hasn't given up on, or nil.
+  _next_transfer() {
+    while self._transfers != nil {
+      var stream = self._streams.get(self._transfers.shift(), nil)
+
+      if self._transfers.is_empty() {
+        self._transfers = nil
+      }
+
+      if stream != nil {
+        return stream
+      }
+    }
+
+    return nil
+  }
+
+  # The request on `stream`, or nil when it's malformed, which has been
+  # dealt with.
+  _request_for(stream) {
+    var request
+
+    catch {
+      request = self._to_request(stream)
+      request.transfer = true
+      request.body = bytes(0)
+      request.body_reader = Http2BodyReader(self, stream, request)
+    } as error
+
+    if error {
+      self._reset(stream.id, frames.PROTOCOL_ERROR)
+      return nil
+    }
+
+    return request
+  }
+
+  _serve_transfer(server, stream) {
+    var request = self._request_for(stream)
+
+    if request == nil {
+      return
+    }
+
+    self._active = stream
+
+    var response = server.handle_request(request)
+
+    self._finish_transfer(server, stream, request, response)
+    self._active = nil
+  }
+
+  _finish_transfer(server, stream, request, response) {
+    if !self._streams.contains(stream.id) {
+      return
+    }
+
+    catch {
+      self._write_response(stream, request, response)
+    } as error
+
+    # A handler that fails halfway has had its stream reset, and the rest
+    # of the connection is none the worse for it.
+    if error != nil {
+      if instance_of(error, ConnectionError) or
+          instance_of(error, TimeoutError) {
+        raise error
+      }
+
+      server.report_error(error, self._conn)
+      return
+    }
+
+    if stream.feed == nil {
+      self._finish_stream(stream)
+    }
+  }
+
+  # Forgets a stream that has been answered. The rest of a transfer's
+  # body isn't wanted by then.
+  _finish_stream(stream) {
+    if stream.transfer and !stream.ended and self._streams.contains(stream.id) {
+      self._reset(stream.id, frames.NO_ERROR)
+    }
+
+    self._streams.remove(stream.id)
+  }
+
+  /**
+   * Waits for part of a transfer's body.
+   *
+   * @internal Called by `Http2BodyReader`.
+   * @param Http2Stream stream
+   * @returns bytes: empty once there's no more
+   */
+  take_body(stream) {
+    while stream.data.length() == 0 {
+      if stream.ended {
+        return bytes(0)
+      }
+
+      self._wait_for_frame(stream)
+    }
+
+    var piece = stream.data
+
+    stream.data = bytes(0)
+    stream.consumed += piece.length()
+
+    if !stream.ended and stream.consumed >= _TRANSFER_REFILL_AT {
+      self._grant(stream.id, stream.consumed)
+      stream.consumed = 0
+    }
+
+    return piece
+  }
+
+  /**
+   * Tells the peer to go ahead and send the body it asked about.
+   *
+   * @internal Called by `Http2BodyReader`.
+   * @param Http2Stream stream
+   */
+  send_continue(stream) {
+    var block = self._encoder.encode([
+      [':status', '100'],
+    ])
+
+    self._write_headers(stream.id, block, false)
+    block.dispose()
+    self._conn.flush()
+  }
+
+  _wait_for_frame(stream) {
+    if !self._take_frame(self._server) or self._going_away {
+      raise ConnectionError('the connection closed during a transfer')
+    }
+
+    if !self._streams.contains(stream.id) {
+      raise ConnectionError('the peer stopped the transfer')
+    }
+  }
+
+  # Acts on what has already arrived, without waiting for more. Returns
+  # false once the connection is over.
+  _look() {
+    self._conn.defer_output()
+
+    var arrived = self._conn.fill_ready()
+
+    self._conn.block_output()
+
+    while frames.frame_ready(self._conn, _MAX_FRAME_SIZE) {
+      if !self._take_frame(self._server) {
+        return false
+      }
+    }
+
+    return arrived != 0
+  }
+
+  /**
+   * Takes the session apart so it can carry on in another isolate, with
+   * the connection itself left to the caller. This one can't be used
+   * afterwards.
+   *
+   * A response held open ends here, since what fills it can't come
+   * along. An event stream's client asks again and carries on from the
+   * last event it saw.
+   *
+   * @returns dict
+   */
+  pack() {
+    for stream in self._feeding {
+      frames.write_frame(
+        self._conn,
+        frames.DATA,
+        frames.FLAG_END_STREAM,
+        stream.id,
+        nil,
+      )
+      self._finish_feed(stream)
+    }
+
+    self._feeding = []
+
+    return {
+      encoder: self._encoder,
+      decoder: self._decoder,
+      streams: self._streams,
+      send_window: self._send_window,
+      consumed: self._consumed,
+      peer_max_frame: self._peer_max_frame,
+      peer_initial_window: self._peer_initial_window,
+      peer_max_concurrent: self._peer_max_concurrent,
+      last_stream_id: self._last_stream_id,
+      next_stream_id: self._next_stream_id,
+      settings_acked: self._settings_acked,
+      pending_headers: self._pending_headers == nil
+          ? nil
+          : self._pending_headers.id,
+      transfers: self._transfers,
+    }
+  }
+
+  /**
+   * Carries on from what `pack()` returned, in place of the handshake.
+   *
+   * @param dict state
+   */
+  unpack(state: dict) {
+    self._encoder = state.encoder
+    self._decoder = state.decoder
+    self._streams = state.streams
+    self._send_window = state.send_window
+    self._consumed = state.consumed
+    self._peer_max_frame = state.peer_max_frame
+    self._peer_initial_window = state.peer_initial_window
+    self._peer_max_concurrent = state.peer_max_concurrent
+    self._last_stream_id = state.last_stream_id
+    self._next_stream_id = state.next_stream_id
+    self._settings_acked = state.settings_acked
+    self._pending_headers = state.pending_headers == nil
+        ? nil
+        : self._streams[state.pending_headers]
+    self._transfers = state.transfers
   }
 
   /**
@@ -342,6 +711,12 @@ class Http2Connection {
    */
   on_readable(server) {
     while frames.frame_ready(self._conn, _MAX_FRAME_SIZE) {
+      # What comes after a transfer is for whoever serves it. Only a
+      # response that can't finish without the peer is waited for.
+      if self._transfers != nil and !self.is_sending() {
+        break
+      }
+
       if !self._take_frame(server) {
         break
       }
@@ -378,12 +753,17 @@ class Http2Connection {
 
   /**
    * Whether a body that's waiting could make progress if the connection
-   * had room for more output. This tells a readiness loop to call
-   * `resume()` again once it has sent what's queued.
+   * had room for more output, or a transfer is only waiting for that
+   * output to go. This tells a readiness loop to call `resume()` again
+   * once it has sent what's queued.
    *
    * @returns bool
    */
   can_resume() {
+    if self._transfers != nil and !self.is_sending() {
+      return true
+    }
+
     for stream in self._feeding {
       if self._writable(stream) > 0 and stream.feed.is_ready() {
         return true
@@ -587,14 +967,44 @@ class Http2Connection {
     } else {
       stream.fields = decoded
       stream.headers_done = true
+
+      if self._is_transfer != nil and self._asks_for_transfer(decoded) {
+        stream.transfer = true
+
+        if self._transfers == nil {
+          self._transfers = [stream.id]
+        } else {
+          self._transfers.append(stream.id)
+        }
+      }
     }
 
     if frame.has_flag(frames.FLAG_END_STREAM) {
       stream.ended = true
-      return stream
+
+      return stream.transfer ? nil : stream
     }
 
     return nil
+  }
+
+  _asks_for_transfer(fields) {
+    var method = nil
+    var path = nil
+
+    for field in fields {
+      var name = field[0]
+
+      if name == ':method' {
+        method = field[1]
+      } else if name == ':path' {
+        path = field[1]
+      } else if !name.starts_with(':') {
+        break
+      }
+    }
+
+    return method != nil and path != nil and self._is_transfer(method, path)
   }
 
   _on_data(frame) {
@@ -616,6 +1026,19 @@ class Http2Connection {
     }
 
     stream.data.extend(frame.payload)
+
+    # Nothing more is granted to a transfer until its handler has read
+    # some of this, so the peer can't get further ahead than the window.
+    if stream.transfer {
+      if stream.data.length() > _INITIAL_WINDOW {
+        self._reset(stream.id, frames.FLOW_CONTROL_ERROR)
+      } else if frame.has_flag(frames.FLAG_END_STREAM) {
+        stream.ended = true
+      }
+
+      return nil
+    }
+
     stream.consumed += frame.payload.length()
 
     if stream.data.length() > self.max_body_size {
@@ -1027,12 +1450,16 @@ class Http2Connection {
         source[1](writer)
       } as error
 
-      if error {
-        self._reset(stream.id, frames.INTERNAL_ERROR)
-        raise error
-      }
+      # One whose peer has cancelled it is over, whatever its handler made
+      # of that.
+      if self._streams.contains(stream.id) {
+        if error {
+          self._reset(stream.id, frames.INTERNAL_ERROR)
+          raise error
+        }
 
-      writer.finish()
+        writer.finish()
+      }
 
       if was_deferred {
         self._conn.defer_output()
@@ -1061,6 +1488,14 @@ class Http2Connection {
   # Parks the body of a response held open with `HttpResponse.hold()`,
   # which the application fills as it goes.
   _hold_open(stream, writer) {
+    # There's no loop to keep it open while transfers are served. The
+    # peer is told it can safely ask again.
+    if self._server != nil {
+      self._reset(stream.id, frames.REFUSED_STREAM)
+      writer.ended()
+      return
+    }
+
     if !self._driven or self._link == nil {
       self._reset(stream.id, frames.INTERNAL_ERROR)
       raise HttpError(
@@ -1134,7 +1569,7 @@ class Http2Connection {
   _finish_feed(stream) {
     stream.feed.close()
     stream.feed = nil
-    self._streams.remove(stream.id)
+    self._finish_stream(stream)
   }
 
   _write_headers(stream_id, block, end_stream) {
@@ -1197,12 +1632,17 @@ class Http2Connection {
    */
   send_data(stream, data, end_stream) {
     var at = 0
+    var is_active = self._active != nil and self._active == stream
 
     while at < data.length() {
       var available = self._writable(stream)
 
       if available <= 0 {
-        self._await_window(stream)
+        if is_active {
+          self._wait_for_frame(stream)
+        } else {
+          self._await_window(stream)
+        }
         continue
       }
 
@@ -1229,6 +1669,10 @@ class Http2Connection {
       # Flushing per frame keeps a slow consumer from making us hold
       # the whole body in the write buffer.
       self._conn.flush()
+
+      if is_active {
+        self._glance(stream, take)
+      }
     }
 
     if end_stream and data.length() == 0 {
@@ -1239,6 +1683,26 @@ class Http2Connection {
         stream.id,
         nil,
       )
+    }
+  }
+
+  # Answers whatever else has come in, every so often, so that a long
+  # download doesn't keep the other requests on the connection waiting.
+  _glance(stream, sent) {
+    self._unseen += sent
+
+    if self._unseen < _LOOK_EVERY {
+      return
+    }
+
+    self._unseen = 0
+
+    if !self._look() {
+      raise ConnectionError('the connection closed during a transfer')
+    }
+
+    if !self._streams.contains(stream.id) {
+      raise ConnectionError('the peer stopped the transfer')
     }
   }
 
@@ -1264,6 +1728,10 @@ class Http2Connection {
         raise ConnectionError(
           'the peer went away while the send window was closed',
         )
+      }
+
+      if !self._streams.contains(stream.id) {
+        raise ConnectionError('the peer cancelled the request')
       }
 
       var frame = frames.read_frame(self._conn, _MAX_FRAME_SIZE)
@@ -1465,6 +1933,14 @@ class Http2Connection {
   }
 
   /**
+   * Sends GOAWAY, which tells the peer to make any further requests on
+   * another connection, and leaves the transport open.
+   */
+  finish() {
+    self._go_away(frames.NO_ERROR, nil)
+  }
+
+  /**
    * Sends GOAWAY and closes the transport.
    *
    * @param ?int error_code: defaults to `NO_ERROR`
@@ -1472,6 +1948,207 @@ class Http2Connection {
   close(error_code) {
     self._go_away(error_code == nil ? frames.NO_ERROR : error_code, nil)
     self._conn.close()
+  }
+}
+
+/**
+ * Reads the body of a transfer as its DATA frames arrive. Same shape as
+ * `BodyReader`, so a handler never has to know which version it is
+ * answering.
+ */
+class Http2BodyReader {
+
+  /**
+   * `'length'` when the request said how long its body is, `'empty'` when
+   * it has none, and `'chunked'` for one that ends when it ends.
+   * @type string
+   */
+  var mode
+
+  /**
+   * The declared length, or `-1` when it isn't known.
+   * @type number
+   */
+  var length
+
+  /**
+   * The trailer fields, once the body has been read to its end.
+   * @type Headers
+   */
+  var trailers
+
+  var _session
+  var _stream
+  var _expected
+  var _piece
+  var _at = 0
+  var _seen = 0
+
+  /**
+   * @param Http2Connection session
+   * @param Http2Stream stream
+   * @param HttpRequest request
+   */
+  @new(session, stream, request) {
+    self._session = session
+    self._stream = stream
+    self._expected = request.expects_continue()
+    self._piece = bytes(0)
+    self.trailers = Headers()
+    self.length = -1
+
+    if request.headers.contains('content-length') {
+      self.length = parse_content_length(request.header('content-length'))
+    }
+
+    if self.length >= 0 {
+      self.mode = 'length'
+    } else {
+      self.mode = stream.ended and stream.data.length() == 0
+          ? 'empty'
+          : 'chunked'
+    }
+  }
+
+  /**
+   * Whether the body has been read to its end.
+   *
+   * @returns bool
+   */
+  is_finished() {
+    return self._stream.ended and
+        self._stream.data.length() == 0 and
+        self._at >= self._piece.length()
+  }
+
+  /**
+   * Waits for more of the body.
+   *
+   * @param ?number length: the most to return. Defaults to 64 KiB.
+   * @returns bytes: empty once the body is exhausted
+   * @throws ProtocolError if the body isn't as long as the request said
+   * @throws ConnectionError if the peer gives up
+   */
+  read(length) {
+    var most = length == nil ? 65536 : length
+
+    if self._at >= self._piece.length() {
+      if self._expected {
+        self._expected = false
+
+        if !self._stream.ended and self._stream.data.length() == 0 {
+          self._session.send_continue(self._stream)
+        }
+      }
+
+      self._piece.dispose()
+      self._piece = self._session.take_body(self._stream)
+      self._at = 0
+
+      if self._piece.length() == 0 {
+        self._finish()
+
+        return bytes(0)
+      }
+
+      self._seen += self._piece.length()
+
+      if self.length >= 0 and self._seen > self.length {
+        raise ProtocolError('the body is longer than its Content-Length')
+      }
+    }
+
+    var left = self._piece.length() - self._at
+
+    if self._at == 0 and left <= most {
+      var whole = self._piece
+
+      self._piece = bytes(0)
+
+      return whole
+    }
+
+    var end = self._at + (left < most ? left : most)
+    var part = self._piece[self._at, end]
+
+    self._at = end
+
+    return part
+  }
+
+  _finish() {
+    if self.length >= 0 and self._seen < self.length {
+      raise ProtocolError('the body is shorter than its Content-Length')
+    }
+
+    for field in self._stream.trailers {
+      self.trailers.add(field[0], field[1])
+    }
+
+    self._stream.trailers = []
+  }
+
+  /**
+   * Reads the whole body into memory.
+   *
+   * @param ?number limit: the most to accept, in bytes, or `nil` for no
+   *    limit
+   * @returns bytes
+   * @throws TooLargeError if the body is larger than `limit`
+   */
+  read_all(limit) {
+    if limit != nil and self.length > limit {
+      raise TooLargeError(
+        'body of ${self.length} bytes exceeds the ${limit} byte limit',
+      )
+    }
+
+    var result = bytes(0)
+
+    while true {
+      var piece = self.read()
+
+      if piece.length() == 0 {
+        break
+      }
+
+      result.extend(piece)
+      piece.dispose()
+
+      if limit != nil and result.length() > limit {
+        raise TooLargeError('body exceeds the ${limit} byte limit')
+      }
+    }
+
+    return result
+  }
+
+  /**
+   * Reads and discards what's left of the body. There's no need to call
+   * this. A body nobody reads to its end is stopped once the request has
+   * been answered, and the connection goes on.
+   *
+   * @param ?number limit: the most bytes to drain. Defaults to 1 MiB.
+   * @returns bool: whether the end was reached
+   */
+  drain(limit) {
+    var left = limit == nil ? 1048576 : limit
+
+    catch {
+      while left >= 0 {
+        var piece = self.read()
+        var size = piece.length()
+
+        if size == 0 {
+          return true
+        }
+
+        left -= size
+        piece.dispose()
+      }
+    } as _broken
+
+    return false
   }
 }
 

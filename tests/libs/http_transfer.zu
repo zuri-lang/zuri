@@ -1,0 +1,681 @@
+/**
+ * test_http_transfer.zu
+ *
+ * Requests for routes registered with `HttpServer.transfer()`, whose
+ * bodies are read as they arrive, away from the worker that accepted
+ * the connection.
+ *
+ * Most servers here have a single worker. An upload is running for as
+ * long as the client hasn't finished its body, so a page that's
+ * answered in the meantime can only have come from a worker that isn't
+ * waiting for the upload.
+ */
+
+import isolate
+import json
+import os
+import .http_listen_app
+import .http_transfer_app
+import .http_transfer_peer { Peer, Session }
+
+# Far under any timeout an upload could be holding things up for, and
+# far over how long an answer takes.
+var PROMPT = 1500
+
+var MEGABYTE = 1048576
+
+var _passed = 0
+
+def ok(label) {
+  _passed++
+  echo '  [PASS] ' + label
+}
+
+def start(options) {
+  var channel = isolate.channel(1)
+  var task = isolate.spawn(http_transfer_app.serve, channel, options)
+  return [task, channel.recv(30000)]
+}
+
+def quit(address, secure) {
+  var peer = secure ? Peer.dial_tls(address) : Peer.dial(address)
+
+  peer.ask('GET', '/quit')
+  peer.response()
+  peer.close()
+}
+
+def stop(server, secure) {
+  quit(server[1], secure)
+  server[0].join(60)
+}
+
+# A page asked for on a connection of its own, which has to be answered
+# at once.
+def assert_prompt(address, what) {
+  var peer = Peer.dial(address)
+  var started = time()
+
+  peer.ask('GET', '/ping')
+
+  var reply = peer.response()
+  var waited = (time() - started) * 1000
+
+  peer.close()
+
+  assert reply.status == 200, '${what}: the newcomer is answered'
+  assert waited < PROMPT, '${what}: at once, not after ${waited // 1}ms'
+}
+
+def assert_usable(peer, what) {
+  peer.ask('GET', '/ping')
+  assert peer.response().body.to_string() == 'pong', what
+}
+
+def as_json(reply) {
+  return json.decode(reply.body.to_string())
+}
+
+# More than `max_body_size`, with a different byte at each end of every
+# piece a reader could see.
+def content(size) {
+  var result = bytes(0)
+
+  while result.length() < size {
+    result.extend(('0123456789abcdef' * 4096).to_bytes())
+  }
+
+  return result[0, size]
+}
+
+isolate.configure(48)
+
+echo '═══════════════════════════════════════════════════════'
+echo '  http transfers - bodies read as they arrive'
+echo '═══════════════════════════════════════════════════════'
+
+var large = content(5 * MEGABYTE)
+var piece = content(MEGABYTE)
+var server = start({ workers: 1 })
+var address = server[1]
+
+# ===========================================================================
+# Uploads
+# ===========================================================================
+
+var upload = Peer.dial(address)
+upload.ask('PUT', '/files/one', ['Content-Length: ${large.length()}'])
+upload.send(large[0, 100])
+assert_prompt(address, 'an upload that has only begun')
+upload.send(large[100, 2 * MEGABYTE])
+assert_prompt(address, 'an upload halfway')
+upload.send(large[2 * MEGABYTE,])
+
+var uploaded = upload.response()
+var told = as_json(uploaded)
+assert uploaded.status == 200, 'an upload over max_body_size is taken'
+assert told.total == large.length(), 'all of it arrives'
+assert told.early == 0, 'and none of it was read beforehand'
+assert told.name == 'one', 'the path is matched as for any other route'
+assert uploaded.fields['x-around'] == '/files/one', 'and middleware runs'
+ok('an upload is read as it arrives and holds up nobody')
+
+assert_usable(upload, 'the connection goes on afterwards')
+upload.ask('PUT', '/files/two', ['Content-Length: 3'])
+upload.send('abc')
+assert as_json(upload.response()).total == 3, 'a second upload on it works'
+assert_usable(upload, 'and so does what follows that')
+upload.close()
+ok('a connection goes back to a worker after a transfer')
+
+var chunked = Peer.dial(address)
+chunked.ask('PUT', '/files/chunked', [
+  'Transfer-Encoding: chunked',
+  'Trailer: X-Sum',
+])
+chunked.send('5\r\nhello\r\n')
+assert_prompt(address, 'a chunked upload')
+chunked.send('100000\r\n')
+chunked.send(piece)
+chunked.send('\r\n0\r\nX-Sum: 42\r\n\r\n')
+told = as_json(chunked.response())
+assert told.total == MEGABYTE + 5, 'a chunked body is read whole'
+assert told.trailer == '42', 'with its trailers'
+assert_usable(chunked, 'and the connection goes on')
+chunked.close()
+ok('a chunked upload is read to its trailers')
+
+var pipeline = Peer.dial(address)
+pipeline.send(
+  'GET /ping HTTP/1.1\r\nHost: x\r\n\r\n' +
+      'PUT /files/a HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd' +
+      'GET /down/5 HTTP/1.1\r\nHost: x\r\n\r\n' +
+      'GET /ping HTTP/1.1\r\nHost: x\r\n\r\n',
+)
+assert pipeline.response().body.to_string() == 'pong', 'what came first'
+assert as_json(pipeline.response()).total == 4, 'then the upload'
+assert pipeline.response().body.to_string() == '01234', 'then the download'
+assert pipeline.response().body.to_string() == 'pong', 'then the last page'
+pipeline.close()
+ok('transfers among pipelined requests are answered in order')
+
+var encoded = Peer.dial(address)
+encoded.ask('PUT', '/%66iles/./x%20y?force=1', ['Content-Length: 2'])
+encoded.send('ok')
+assert as_json(encoded.response()).name == 'x y',
+    'an encoded path finds its route'
+encoded.close()
+ok('a transfer is recognised however its path is written')
+
+# ===========================================================================
+# Bodies nobody wants
+# ===========================================================================
+
+var asking = Peer.dial(address)
+asking.ask('PUT', '/files/asked', ['Content-Length: 5', 'Expect: 100-continue'])
+assert asking.response().status == 100, 'a client that asks is told to go on'
+asking.send('hello')
+assert as_json(asking.response()).total == 5, 'and its body is read'
+assert_usable(asking, 'and the connection goes on')
+asking.close()
+
+var refused = Peer.dial(address)
+refused.ask('PUT', '/refused', [
+  'Content-Length: ${large.length()}',
+  'Expect: 100-continue',
+])
+assert refused.response().status == 403,
+    'a client the handler turns away is never told to go on'
+assert refused.closes(), 'and has to ask again on another connection'
+refused.close()
+ok('100 Continue goes out when the handler first reads')
+
+var strange = Peer.dial(address)
+strange.ask('PUT', '/files/x', [
+  'Content-Length: 1',
+  'Expect: 100-continue, tea',
+])
+assert strange.response().status == 417, 'another expectation is turned down'
+strange.close()
+ok('an expectation nobody knows is turned down')
+
+var eager = Peer.dial(address)
+eager.ask('PUT', '/refused', ['Content-Length: ${large.length()}'])
+eager.send(large)
+var answer = eager.response()
+assert answer.status == 403 and answer.body.to_string() == 'you may not',
+    'the reason arrives'
+assert answer.fields['connection'] == 'close', 'with word that this is the end'
+assert eager.closes(), 'and then the connection closes'
+eager.close()
+ok('a client that is turned away while sending gets to read why')
+
+var small = Peer.dial(address)
+small.ask('PUT', '/refused', ['Content-Length: 1000'])
+small.send(large[0, 1000])
+assert small.response().status == 403, 'a small body nobody read'
+assert_usable(small, 'is thrown away, and the connection goes on')
+small.close()
+ok('a small body nobody read does not cost the connection')
+
+var too_large = Peer.dial(address)
+too_large.ask('POST', '/echo', ['Content-Length: ${large.length()}'])
+too_large.send(large)
+assert too_large.response().status == 413,
+    'another route keeps to max_body_size, and its refusal arrives'
+too_large.close()
+ok('a body too large for an ordinary route is refused legibly')
+
+# ===========================================================================
+# Downloads
+# ===========================================================================
+
+var download = Peer.dial(address)
+download.ask('GET', '/down/${32 * MEGABYTE}')
+os.sleep(0.2)
+assert_prompt(address, 'a client not reading its download')
+assert download.response().body.length() == 32 * MEGABYTE, 'all of it arrives'
+assert_usable(download, 'and the connection goes on')
+download.close()
+ok('a download goes at the pace of its client and holds up nobody')
+
+var head = Peer.dial(address)
+head.ask('HEAD', '/down/500')
+assert head.response('HEAD').status == 200, 'HEAD is answered'
+assert_usable(head, 'without a body')
+head.close()
+ok('HEAD for a download has no body')
+
+var listener = Session.dial(address)
+var news = listener.ask('GET', '/news', nil, true)
+
+while listener.replies[news].status == nil {
+  listener.step()
+}
+
+var speaker = Peer.dial(address)
+speaker.ask('PUT', '/announce', ['Content-Length: 5'])
+speaker.send('hello')
+assert speaker.response().body.to_string() == 'announced', 'it is sent'
+
+while listener.replies[news].body.length() == 0 {
+  listener.step()
+}
+
+assert listener.replies[news].body.to_string() == 'data: hello\n\n',
+    'and heard at the worker'
+speaker.close()
+listener.close()
+ok('what a transfer publishes reaches the workers')
+
+var crowd = []
+var gathered = time()
+
+iter var i = 0; i < 12; i++ {
+  var member = Peer.dial(address)
+  member.ask('PUT', '/files/crowd', [
+    'Content-Length: 2',
+    'Expect: 100-continue',
+  ])
+  crowd.append(member)
+}
+
+# Each is told to go on by the handler reading it, so all twelve are
+# running by the end of this.
+for member in crowd {
+  assert member.response().status == 100, 'a transfer in a crowd is running'
+}
+
+var waited = time() - gathered
+assert waited < 5, 'all at once, not after ${waited} seconds'
+
+for member in crowd {
+  member.send('ok')
+  assert member.response().status == 200, 'and finishes'
+  member.close()
+}
+ok('transfers that come at once run at once')
+
+# ===========================================================================
+# What goes wrong
+# ===========================================================================
+
+var broken = Peer.dial(address)
+broken.ask('PUT', '/broken', ['Content-Length: 3'])
+broken.send('abc')
+assert broken.response().status == 500, 'a handler that raises answers 500'
+assert_usable(broken, 'and the connection goes on')
+broken.close()
+ok('an error in the handler is a 500')
+
+var cut = Peer.dial(address)
+cut.ask('GET', '/cut')
+var was_whole = true
+catch {
+  cut.response()
+} as _cut {
+  was_whole = false
+}
+assert !was_whole, 'a download that fails halfway is seen not to be whole'
+cut.close()
+ok('an error halfway through a download closes the connection')
+
+iter var i = 0; i < 12; i++ {
+  var leaving = Peer.dial(address)
+  leaving.ask('PUT', '/files/gone', ['Content-Length: ${large.length()}'])
+  leaving.send(large[0, 1000])
+  leaving.close()
+
+  leaving = Peer.dial(address)
+  leaving.ask('GET', '/down/${64 * MEGABYTE}')
+  leaving.close()
+}
+
+var after = Peer.dial(address)
+after.ask('PUT', '/files/after', ['Content-Length: 2'])
+after.send('ok')
+assert after.response().status == 200, 'transfers are still served'
+after.close()
+assert_prompt(address, 'clients that left')
+ok('clients that leave in the middle of transfers do no harm')
+
+# ===========================================================================
+# HTTP/2
+# ===========================================================================
+
+var session = Session.dial(address)
+var slow = session.ask('PUT', '/files/slow', [
+  ['content-length', large.length().to_string()],
+])
+session.data(slow, large[0, 3 * MEGABYTE])
+
+var page = session.ask('GET', '/ping', nil, true)
+assert session.response(page).body.to_string() == 'pong',
+    'a page on the same connection is answered during an upload'
+assert !session.replies[slow].done, 'which is still going'
+assert_prompt(address, 'an upload over HTTP/2')
+
+var posted = session.ask('POST', '/echo', [
+  ['content-length', '5'],
+])
+session.data(posted, 'hello'.to_bytes(), true)
+assert session.response(posted).body.to_string() == 'hello',
+    'and so is a request with a body'
+
+session.data(slow, large[3 * MEGABYTE,], true)
+told = as_json(session.response(slow))
+assert told.total == large.length(), 'and then the rest of the upload arrives'
+ok('requests on a connection are answered during an upload on it')
+
+page = session.ask('GET', '/ping', nil, true)
+assert session.response(page).body.to_string() == 'pong',
+    'the session goes on at a worker'
+
+var first = session.ask('PUT', '/files/first')
+var second = session.ask('PUT', '/files/second')
+session.data(second, large[0, 1000], true)
+session.data(first, large[0, 2000], true)
+assert as_json(session.response(first)).total == 2000,
+    'two uploads at once on one connection'
+assert as_json(session.response(second)).total == 1000,
+    'are served one after the other'
+ok('a session goes back to a worker, and leaves again')
+
+var down = session.ask('GET', '/down/${24 * MEGABYTE}', nil, true)
+
+while session.replies[down].body.length() < MEGABYTE {
+  session.step()
+}
+
+page = session.ask('GET', '/ping', nil, true)
+assert session.response(page).body.to_string() == 'pong',
+    'a page is answered during a download'
+assert !session.replies[down].done, 'which is still going'
+assert session.response(down).body.length() == 24 * MEGABYTE, 'and ends whole'
+ok('requests on a connection are answered during a download on it')
+
+var unread = session.ask('PUT', '/refused', [
+  ['content-length', large.length().to_string()],
+])
+session.data(unread, large[0, 10000])
+assert session.response(unread).status == 403,
+    'the answer to a body nobody read arrives'
+
+while session.replies[unread].reset == nil {
+  session.step()
+}
+
+assert session.replies[unread].reset == 0, 'and the rest of it is called off'
+page = session.ask('GET', '/ping', nil, true)
+assert session.response(page).body.to_string() == 'pong', 'on its own'
+ok('a body nobody reads is called off without ending the session')
+
+var hinted = session.ask('PUT', '/files/hinted', [
+  ['content-length', '5'],
+  ['expect', '100-continue'],
+])
+while session.replies[hinted].hints.is_empty() {
+  session.step()
+}
+session.data(hinted, 'hello'.to_bytes(), true)
+assert as_json(session.response(hinted)).total == 5,
+    'a client that asks is told to go on'
+ok('100 Continue works over HTTP/2')
+
+var cancelled = session.ask('PUT', '/files/cancelled')
+session.data(cancelled, large[0, 1000])
+session.cancel(cancelled)
+page = session.ask('GET', '/ping', nil, true)
+assert session.response(page).status == 200, 'after an upload is cancelled'
+
+cancelled = session.ask('GET', '/down/${64 * MEGABYTE}', nil, true)
+while session.replies[cancelled].body.length() < MEGABYTE {
+  session.step()
+}
+session.cancel(cancelled)
+page = session.ask('GET', '/ping', nil, true)
+assert session.response(page).status == 200, 'and after a download is'
+
+cancelled = session.ask('GET', '/cut', nil, true)
+assert session.response(cancelled).reset == 2, 'a handler that fails is reset'
+page = session.ask('GET', '/ping', nil, true)
+assert session.response(page).status == 200, 'and the session goes on'
+ok('a transfer that ends early leaves the session as it was')
+
+var lying = session.ask('PUT', '/files/lying', [
+  ['content-length', '10'],
+])
+session.data(lying, 'short'.to_bytes(), true)
+assert session.response(lying).status == 500,
+    'a body shorter than it said is an error to its reader'
+ok('a body that is not as long as it said is an error')
+
+var events = session.ask('GET', '/events', nil, true)
+while session.replies[events].body.length() == 0 {
+  session.step()
+}
+assert !session.replies[events].done, 'an event stream is open'
+
+var moving = session.ask('PUT', '/files/moving')
+assert session.response(events).reset == nil,
+    'it ends when its connection goes elsewhere'
+
+var early = session.ask('GET', '/events', nil, true)
+assert session.response(early).reset == 7,
+    'and one opened during a transfer is told to ask again'
+session.data(moving, 'x'.to_bytes(), true)
+assert session.response(moving).status == 200, 'the transfer is fine'
+
+events = session.ask('GET', '/events', nil, true)
+while session.replies[events].body.length() == 0 {
+  session.step()
+}
+session.close()
+ok('an event stream gives way to a transfer on its connection')
+
+stop(server)
+
+# ===========================================================================
+# TLS
+# ===========================================================================
+
+var secure = start({
+  workers: 1,
+  cert_chain: http_listen_app.CERT,
+  private_key: http_listen_app.KEY,
+})
+var secure_address = secure[1]
+
+var sealed = Peer.dial_tls(secure_address)
+sealed.ask('PUT', '/files/sealed', ['Content-Length: ${large.length()}'])
+sealed.send(large)
+told = as_json(sealed.response())
+assert told.total == large.length(), 'an upload over TLS'
+assert_usable(sealed, 'is followed by a page')
+sealed.ask('GET', '/down/${8 * MEGABYTE}')
+assert sealed.response().body.length() == 8 * MEGABYTE, 'a download'
+assert_usable(sealed, 'too')
+sealed.send(
+  'PUT /files/a HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nabcd' +
+      'GET /ping HTTP/1.1\r\nHost: x\r\n\r\n',
+)
+assert as_json(sealed.response()).total == 4,
+    'and one sent along with the next request'
+assert sealed.response().body.to_string() == 'pong', 'loses neither'
+sealed.ask('PUT', '/refused', ['Content-Length: ${large.length()}'])
+sealed.send(large)
+assert sealed.response().status == 403, 'a refusal is legible'
+assert sealed.closes(), 'and then the connection closes'
+sealed.close()
+ok('a TLS session moves with its connection')
+
+var sealed_session = Session.dial(secure_address, true)
+slow = sealed_session.ask('PUT', '/files/sealed')
+sealed_session.data(slow, large[0, MEGABYTE])
+page = sealed_session.ask('GET', '/ping', nil, true)
+assert sealed_session.response(page).status == 200, 'a page during an upload'
+sealed_session.data(slow, large[MEGABYTE,], true)
+told = as_json(sealed_session.response(slow))
+assert told.total == large.length(), 'which arrives whole'
+down = sealed_session.ask('GET', '/down/${8 * MEGABYTE}', nil, true)
+assert sealed_session.response(down).body.length() == 8 * MEGABYTE,
+    'a download too'
+page = sealed_session.ask('GET', '/ping', nil, true)
+assert sealed_session.response(page).status == 200, 'and the session goes on'
+sealed_session.close()
+ok('HTTP/2 over TLS moves with its connection')
+
+var parting = Session.dial(secure_address, true)
+var farewell = parting.ask('PUT', '/files/parting')
+parting.data(farewell, large[0, 1000])
+os.sleep(0.3)
+quit(secure_address, true)
+os.sleep(0.3)
+parting.data(farewell, large[0, 1000], true)
+assert as_json(parting.response(farewell)).total == 2000,
+    'a transfer outlives its server'
+
+var goodbye = ''
+catch {
+  while true {
+    parting.step()
+  }
+} as error {
+  goodbye = error.message
+}
+assert goodbye == 'the server ended the session', 'which then says goodbye'
+parting.close()
+secure[0].join(60)
+ok('an HTTP/2 transfer finishes after its server is stopped')
+
+# ===========================================================================
+# More transfers than there's room for
+# ===========================================================================
+
+var narrow = start({ workers: 1, transfers: 1, max_waiting_transfers: 2 })
+var narrow_address = narrow[1]
+
+var running = Peer.dial(narrow_address)
+running.ask('PUT', '/files/running', ['Content-Length: 2'])
+running.send('a')
+os.sleep(0.3)
+
+var waiting = Peer.dial(narrow_address)
+waiting.ask('PUT', '/files/waiting', ['Content-Length: 2'])
+waiting.send('ab')
+os.sleep(0.3)
+
+var also_waiting = Peer.dial(narrow_address)
+also_waiting.ask('PUT', '/files/also', ['Content-Length: 2'])
+also_waiting.send('ab')
+os.sleep(0.3)
+
+var third = Peer.dial(narrow_address)
+third.ask('PUT', '/files/third', ['Content-Length: ${large.length()}'])
+third.send(large)
+var full = third.response()
+assert full.status == 503, 'one more has no room'
+assert full.fields['retry-after'] == '30', 'and is told when to try again'
+assert full.body.to_string() == 'come back later', 'in the words of busy()'
+assert full.fields['x-around'] == '/files/third', 'inside the middleware'
+third.close()
+
+var third_session = Session.dial(narrow_address)
+var full_id = third_session.ask('PUT', '/files/third')
+third_session.data(full_id, large[0, 1000])
+assert third_session.response(full_id).status == 503, 'over HTTP/2 as well'
+page = third_session.ask('GET', '/ping', nil, true)
+assert third_session.response(page).status == 200, 'where the session goes on'
+third_session.close()
+
+assert_prompt(narrow_address, 'more transfers than can run')
+
+running.send('b')
+assert running.response().status == 200, 'the first finishes'
+assert waiting.response().status == 200, 'and then the first that waited'
+assert also_waiting.response().status == 200, 'and the next'
+running.close()
+waiting.close()
+also_waiting.close()
+ok('a transfer there is no room for is told to come back later')
+
+# ===========================================================================
+# Stopping
+# ===========================================================================
+
+var last = Peer.dial(narrow_address)
+last.ask('PUT', '/files/last', ['Content-Length: 10'])
+last.send('01234')
+os.sleep(0.3)
+quit(narrow_address)
+os.sleep(0.3)
+last.send('56789')
+var final = last.response()
+assert as_json(final).total == 10, 'a transfer that was running finishes'
+assert final.fields['connection'] == 'close', 'with word that this is the end'
+narrow[0].join(60)
+last.close()
+ok('a server that is stopped lets its transfers finish')
+
+# ===========================================================================
+# Without transfer isolates
+# ===========================================================================
+
+var alone = start({ workers: 1, transfers: 0 })
+var listen_channel = isolate.channel(1)
+var listen_task = isolate.spawn(http_transfer_app.listen, listen_channel)
+
+for at in [alone[1], listen_channel.recv(30000)] {
+  var peer = Peer.dial(at)
+  peer.ask('PUT', '/files/here', ['Content-Length: ${large.length()}'])
+  peer.send(large)
+  assert as_json(peer.response()).total == large.length(),
+      'an upload is read as it arrives'
+  assert_usable(peer, 'and the connection goes on')
+  peer.ask('GET', '/down/${8 * MEGABYTE}')
+  assert peer.response().body.length() == 8 * MEGABYTE, 'a download'
+  assert_usable(peer, 'too')
+  peer.ask('PUT', '/refused', ['Content-Length: ${large.length()}'])
+  peer.send(large)
+  assert peer.response().status == 403, 'a refusal is legible'
+  peer.close()
+
+  var both = Session.dial(at)
+  var big = both.ask('PUT', '/files/here')
+  both.data(big, large[0, MEGABYTE])
+  var beside = both.ask('GET', '/ping', nil, true)
+  assert both.response(beside).status == 200, 'a page during an upload'
+  both.data(big, large[MEGABYTE,], true)
+  assert as_json(both.response(big)).total == large.length(), 'over HTTP/2'
+  beside = both.ask('GET', '/ping', nil, true)
+  assert both.response(beside).status == 200, 'and the session goes on'
+  both.close()
+
+  quit(at)
+}
+
+alone[0].join(60)
+listen_task.join(60)
+ok('transfers work on the thread that accepted them too')
+
+var complaint = ''
+catch {
+  http_transfer_app.serve(isolate.channel(1), { transfers: -1 })
+} as error {
+  complaint = error.message
+}
+assert complaint.contains('transfers must be'), 'a negative limit is an error'
+
+catch {
+  http_transfer_app.serve(isolate.channel(1), { max_waiting_transfers: 0 })
+} as error {
+  complaint = error.message
+}
+assert complaint.contains('max_waiting_transfers must be'),
+    'and so is room for none'
+ok('the transfers option is checked')
+
+echo ''
+echo '═══════════════════════════════════════════════════════'
+echo '  All ${_passed} checks passed.'
+echo '═══════════════════════════════════════════════════════'

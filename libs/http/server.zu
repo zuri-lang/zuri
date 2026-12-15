@@ -25,6 +25,7 @@ import .files { StaticFiles }
 import .h2
 import .status
 import .stream
+import .transfer
 import .util
 
 import net
@@ -35,6 +36,10 @@ import net.tls
 # only decides how soon a stopped server and a trapped signal are
 # noticed.
 var _LISTEN_INTERVAL = 100
+
+# When a client that found no room for its transfer is asked to try
+# again, in seconds.
+var _RETRY_AFTER = 30
 
 # How many messages from other workers one turn delivers at most.
 var _DELIVER_LIMIT = 256
@@ -276,6 +281,18 @@ class HttpServer {
   var _static_mounts = []
   var _halt
 
+  # Transfers: whether there's a route for any, what answers one there's
+  # no room for, and under `http.serve()` where they're sent and how many
+  # may wait there.
+  var _has_transfers = false
+  var _busy
+  var _transfers
+  var _transfer_limit = 0
+
+  # In an isolate that serves transfers, where their connections go
+  # afterwards.
+  var _way_back
+
   # Publishing. Under `http.serve()`, messages go out to the relay and
   # come back through the inbox. Otherwise they wait in `_published`
   # for the end of the turn.
@@ -438,6 +455,71 @@ class HttpServer {
   }
 
   /**
+   * Registers a handler for requests that carry more than you want to
+   * hold in memory, or take longer than others should have to wait for,
+   * such as large uploads and downloads.
+   *
+   * Two things are different from `handle()`. The body isn't read first,
+   * however large it is, and `max_body_size` doesn't apply to it. The
+   * handler reads it from `request.body_reader` as it arrives. And under
+   * `http.serve()`, the handler doesn't run on the worker that accepted
+   * the connection, so it can take its time. The connection moves to an
+   * isolate that serves nothing else meanwhile, and goes back to a worker
+   * afterwards.
+   *
+   * ```zuri
+   * server.transfer('PUT', '/files/:name', @(request, response) {
+   *   var target = file(path_for(request.param('name')), 'wb')
+   *   var piece = request.body_reader.read()
+   *
+   *   target.open()
+   *
+   *   while !piece.is_empty() {
+   *     target.write(piece)
+   *     piece = request.body_reader.read()
+   *   }
+   *
+   *   target.close()
+   *   response.text('stored', 201)
+   * })
+   * ```
+   *
+   * The `transfers` option of `http.serve()` limits how many run at once,
+   * and `max_waiting_transfers` how many more can wait their turn. Past
+   * that, `busy()` decides the response. Under `listen()`, a transfer runs on the calling thread like
+   * any other handler, and the other connections wait until it's done.
+   *
+   * Middleware runs around a transfer as it does around everything else.
+   * Whether a request is one is decided from its method and path as they
+   * arrived, before any middleware runs.
+   *
+   * @param string method
+   * @param string pattern
+   * @param function(2) handler
+   * @param ?string name: a route name, for `url_for()`
+   * @returns HttpServer: this same instance, for chaining
+   */
+  transfer(method: string, pattern: string, handler, name: ?string) {
+    self._router.add(method, pattern, handler, name).transfer = true
+    self._has_transfers = true
+
+    return self
+  }
+
+  /**
+   * Sets the handler for a transfer that came while as many were running
+   * and waiting as `http.serve()` allows. The response starts out as a
+   * `503` that asks the client to try again in 30 seconds.
+   *
+   * @param function(2) handler
+   * @returns HttpServer: this same instance, for chaining
+   */
+  busy(handler) {
+    self._busy = handler
+    return self
+  }
+
+  /**
    * Adds a middleware, which is called for every request before the
    * route handler.
    *
@@ -553,6 +635,10 @@ class HttpServer {
   /**
    * Adds a listener called with the `Connection` when a client
    * disconnects.
+   *
+   * Under `http.serve()`, it's called on whichever isolate has the
+   * connection by then. For one that closes during a transfer, that isn't
+   * the isolate that called the `on_connect()` listeners.
    *
    * @param function(1) listener
    * @returns HttpServer: this same instance, for chaining
@@ -1170,7 +1256,15 @@ class HttpServer {
       connection.set_read_timeout(self.read_timeout)
     }
 
-    return self.answer(connection, request, already)
+    if self.answer(connection, request, already) {
+      return true
+    }
+
+    if !connection.is_deferred() and transfer.is_still_sending(request) {
+      transfer.linger(connection)
+    }
+
+    return false
   }
 
   # Sorts out what reading a head produced: the request, or nil when
@@ -1227,6 +1321,10 @@ class HttpServer {
    * @returns bool
    */
   body_arrived(connection, request) {
+    if self._has_transfers and self._is_transfer(request) {
+      return true
+    }
+
     var reader = request.body_reader
 
     if reader == nil or reader.mode == 'empty' {
@@ -1272,11 +1370,308 @@ class HttpServer {
         self.max_keep_alive_requests > 0 and
         served + 1 >= self.max_keep_alive_requests
 
-    if !self._serve_one(connection, request, is_final) {
+    var usable = self._has_transfers and self._is_transfer(request)
+        ? self._answer_transfer(connection, request, is_final)
+        : self._serve_one(connection, request, is_final)
+
+    return usable and !is_final
+  }
+
+  # ----------------------------------------------------------------
+  # Transfers
+  # ----------------------------------------------------------------
+
+  /**
+   * Whether any route was registered with `transfer()`.
+   *
+   * @returns bool
+   */
+  has_transfers() {
+    return self._has_transfers
+  }
+
+  /**
+   * Sends transfers to `channel`, for other isolates to serve, and lets
+   * up to `limit` of them wait there.
+   *
+   * @internal Called by `http.serve()`.
+   * @param isolate.Channel channel
+   * @param number limit
+   */
+  send_transfers_to(channel, limit: number) {
+    self._transfers = channel
+    self._transfer_limit = limit
+  }
+
+  /**
+   * Makes this the server of an isolate that only serves transfers, with
+   * `carry()`.
+   *
+   * @internal Called by `http.serve()`.
+   * @param isolate.Channel channel: where connections go afterwards
+   */
+  send_back_to(channel) {
+    self._way_back = channel
+  }
+
+  /**
+   * Whether other isolates serve this server's transfers.
+   *
+   * @returns bool
+   */
+  sends_transfers() {
+    return self._transfers != nil
+  }
+
+  /**
+   * Whether another transfer may wait to be served by another isolate.
+   *
+   * @returns bool
+   */
+  has_transfer_room() {
+    return self._transfers.length() < self._transfer_limit
+  }
+
+  /**
+   * Gives a connection to another isolate, for the transfer it's asking
+   * for.
+   *
+   * @internal Called by the connection loop, which has let go of it.
+   * @param Connection connection: with nothing left to send
+   * @param number served: how many requests it has been answered
+   * @param ?Http2Connection session: what is spoken on it, or `nil` for
+   *    HTTP/1.1
+   * @param ?HttpRequest request: the transfer, for HTTP/1.1
+   */
+  send_away(connection, served: number, session, request) {
+    var parcel
+
+    catch {
+      var state = session == nil ? nil : session.pack()
+
+      connection.block_output()
+      parcel = transfer.pack(connection, served)
+
+      if state == nil {
+        parcel.request = transfer.pack_request(request)
+      } else {
+        parcel.session = state
+      }
+
+      self._transfers.send(parcel)
+    } as error
+
+    if error {
+      self._report(error, nil)
+
+      # The socket is in the parcel by now, if there is one.
+      if parcel == nil {
+        self.finish_connection(connection)
+      } else {
+        transfer.discard(parcel)
+      }
+    }
+  }
+
+  /**
+   * Serves the transfers on a connection that `send_away()` gave to this
+   * isolate, waiting for the peer as it goes, and then sends it back for
+   * `take_back()`, or closes it.
+   *
+   * @internal Called by the isolates of `http.serve()`.
+   * @param dict parcel
+   */
+  carry(parcel: dict) {
+    var connection = transfer.unpack(parcel, self.read_timeout)
+    var back
+
+    catch {
+      connection.set_read_timeout(self.read_timeout)
+      connection.set_write_timeout(self.write_timeout)
+
+      back = parcel.contains('session')
+          ? self._carry_session(connection, parcel)
+          : self._carry_request(connection, parcel)
+    } as error
+
+    if error {
+      self._report(error, connection)
+    }
+
+    if back == nil {
+      self.finish_connection(connection)
+      return
+    }
+
+    catch {
+      self._way_back.send(back)
+    } as _stopped {
+      transfer.discard(back)
+    }
+  }
+
+  # Whether there's nobody left to take a connection back.
+  _is_parting() {
+    return self._way_back != nil and self._way_back.is_closed()
+  }
+
+  _carry_session(connection, parcel) {
+    var session = self.open_http2(connection)
+
+    session.unpack(parcel.session)
+
+    if !session.serve_transfers(self) {
+      return nil
+    }
+
+    if self._is_parting() {
+      session.finish()
+      transfer.linger(connection)
+      return nil
+    }
+
+    var state = session.pack()
+
+    connection.flush()
+
+    var back = transfer.pack(connection, parcel.served)
+
+    back.session = state
+
+    return back
+  }
+
+  _carry_request(connection, parcel) {
+    var request = transfer.unpack_request(connection, parcel.request)
+
+    if self.answer(connection, request, parcel.served) {
+      connection.flush()
+
+      return transfer.pack(connection, parcel.served + 1)
+    }
+
+    if transfer.is_still_sending(request) {
+      transfer.linger(connection)
+    }
+
+    return nil
+  }
+
+  /**
+   * Puts a connection that comes back from `carry()` together again.
+   *
+   * @internal Called by the connection loop.
+   * @param dict parcel
+   * @returns list: the `Connection`, and its `Http2Connection` or `nil`
+   */
+  take_back(parcel: dict) {
+    var connection = transfer.unpack(parcel, self.read_timeout)
+    var session
+
+    if parcel.contains('session') {
+      session = self.open_http2(connection)
+      session.unpack(parcel.session)
+    }
+
+    return [connection, session]
+  }
+
+  /**
+   * The response to a transfer there's no room for.
+   *
+   * @param HttpRequest request
+   * @returns HttpResponse
+   */
+  refuse_transfer(request) {
+    var response = HttpResponse()
+
+    response.version = request.version
+    self._dispatch_safe(request, response, @(request, response) {
+      response.status = status.SERVICE_UNAVAILABLE
+      response.headers.set('Retry-After', _RETRY_AFTER)
+
+      if self._busy != nil {
+        self._busy(request, response)
+      } else if request.wants_json() {
+        response.json({ error: 'Service Unavailable', status: 503 }, 503)
+      } else {
+        response.text('503 Service Unavailable')
+      }
+    })
+    self._finish(request, response)
+    response.finish()
+
+    return response
+  }
+
+  /**
+   * What drives a connection that's about to close until its client has
+   * stopped sending, or `nil` when it can close right away.
+   *
+   * @internal Called by the connection loop.
+   * @param HttpRequest request: the last one on it
+   * @returns ?any: a driver, as `http.loop` describes
+   */
+  see_off(request) {
+    return transfer.is_still_sending(request) ? transfer.Lingering() : nil
+  }
+
+  # Looks at the route once, since this is asked every time part of a
+  # body arrives.
+  _is_transfer(request) {
+    if request.transfer == nil {
+      request.transfer = self._router
+          .match(request.method, request.path)
+          .is_transfer()
+    }
+
+    return request.transfer
+  }
+
+  # The same for a target that nothing has been made of yet.
+  _is_transfer_target(method, target) {
+    catch {
+      var path = target.split('?')[0]
+
+      return self._router
+          .match(method, util.normalize_path(util.percent_decode(path, false)))
+          .is_transfer()
+    } as _malformed {
+      return false
+    }
+  }
+
+  _answer_transfer(connection, request, is_final) {
+    if self._transfers != nil {
+      self._write_response_safe(
+        connection,
+        request,
+        self.refuse_transfer(request),
+        { keep_alive: false },
+      )
+
       return false
     }
 
-    return !is_final
+    var was_deferred = connection.block_output()
+    var usable = self._serve_one(connection, request, is_final)
+
+    if was_deferred {
+      connection.defer_output()
+    }
+
+    return usable
+  }
+
+  # Whether a transfer's connection can be used again, which it can't
+  # with more of the body still to come than is worth reading, or with a
+  # client that was never told to send it.
+  _can_go_on(request) {
+    var reader = request.body_reader
+
+    return !self._is_parting() and
+        reader.is_nearly_done(self.max_body_size) and
+        !reader.is_untouched()
   }
 
   /**
@@ -1290,8 +1685,8 @@ class HttpServer {
    * @param Connection connection
    */
   serve_http2(connection) {
-    var session = h2.Http2Connection(connection, true)
-    session.max_body_size = self.max_body_size
+    var session = self.open_http2(connection)
+
     session.start_server(nil)
     session.serve(self)
   }
@@ -1308,6 +1703,12 @@ class HttpServer {
   open_http2(connection) {
     var session = h2.Http2Connection(connection, true)
     session.max_body_size = self.max_body_size
+
+    if self._has_transfers {
+      session.hold_transfers(@(method, target) {
+        return self._is_transfer_target(method, target)
+      })
+    }
 
     return session
   }
@@ -1421,9 +1822,9 @@ class HttpServer {
    * @param ?HttpResponse response: an existing response to fill in
    * @returns HttpResponse
    */
-  _dispatch_safe(request, result) {
+  _dispatch_safe(request, result, last) {
     catch {
-      self._dispatch(request, result, 0)
+      self._dispatch(request, result, 0, last)
     } as error {
       catch {
         self._handle_failure(request, result, error)
@@ -1440,7 +1841,7 @@ class HttpServer {
     var result = response == nil ? HttpResponse() : response
     result.version = request.version
 
-    self._dispatch_safe(request, result)
+    self._dispatch_safe(request, result, nil)
 
     self._finish(request, result)
     result.finish()
@@ -1496,7 +1897,8 @@ class HttpServer {
     }
 
     var opts = { server_name: self.server_name }
-    if is_final == true {
+    if is_final == true or
+        (request.transfer == true and !self._can_go_on(request)) {
       opts['keep_alive'] = false
     }
 
@@ -1590,6 +1992,10 @@ class HttpServer {
       return true
     }
 
+    if request.transfer == true {
+      return self._prepare_transfer(connection, request, response)
+    }
+
     if reader.mode == 'empty' and !request.headers.contains('expect') {
       return true
     }
@@ -1604,14 +2010,7 @@ class HttpServer {
     }
 
     if request.expects_continue() {
-      # Any expectation other than 100-continue is one we do not know
-      # how to meet, and RFC 9110 §10.1.1 says to say so rather than
-      # ignore it.
-      var expectation = request.headers.get('expect', '')
-
-      if expectation.trim().lower() != '100-continue' {
-        response.status = status.EXPECTATION_FAILED
-        response.text('417 Expectation Failed')
+      if !self._can_meet_expectation(request, response) {
         return false
       }
 
@@ -1641,12 +2040,49 @@ class HttpServer {
     return true
   }
 
-  _dispatch(request, response, index) {
+  # Any expectation other than 100-continue is one we do not know how to
+  # meet, and RFC 9110 §10.1.1 says to say so rather than ignore it.
+  _can_meet_expectation(request, response) {
+    var expectation = request.headers.get('expect', '')
+
+    if expectation.trim().lower() == '100-continue' {
+      return true
+    }
+
+    response.status = status.EXPECTATION_FAILED
+    response.headers.set('Connection', 'close')
+    response.text('417 Expectation Failed')
+
+    return false
+  }
+
+  # A client that asked is only told to go ahead once the handler wants
+  # the body, so that one refused for another reason never sends it.
+  _prepare_transfer(connection, request, response) {
+    if !request.expects_continue() {
+      return true
+    }
+
+    if !self._can_meet_expectation(request, response) {
+      return false
+    }
+
+    if request.body_reader.mode != 'empty' and connection.buffered() == 0 {
+      request.body_reader.before_reading(@() {
+        h1.send_continue(connection)
+      })
+    }
+
+    return true
+  }
+
+  # Runs the middleware, and then `last`, or the router when there's none.
+  _dispatch(request, response, index, last) {
     if index < self._middleware.length() {
       var middleware = self._middleware[index]
 
       middleware(request, response, @() {
-        self._dispatch(request, response, index + 1)
+        self._dispatch(request, response, index + 1, last)
       })
 
       return
@@ -1656,7 +2092,11 @@ class HttpServer {
       listener(request, response)
     }
 
-    self._route(request, response)
+    if last == nil {
+      self._route(request, response)
+    } else {
+      last(request, response)
+    }
   }
 
   _route(request, response) {

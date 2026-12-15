@@ -1,0 +1,151 @@
+/**
+ * Servers for `tests/libs/http_transfer.zu`, module-bound so an isolate
+ * can run them.
+ */
+
+import http
+import http.sse
+
+/**
+ * Sets up one isolate's server.
+ *
+ * @param HttpServer server
+ */
+def routes(server) {
+  var streams = []
+
+  server.compression = false
+  server.max_body_size = 1048576
+
+  server.use(@(request, response, next) {
+    response.headers.set('X-Around', request.path)
+    next()
+  })
+
+  server.not_found(@(request, response) {
+    response.text('nothing here', 404)
+  })
+
+  server.get('/ping', @(request, response) {
+    response.text('pong')
+  })
+
+  server.post('/echo', @(request, response) {
+    response.write(request.body)
+  })
+
+  server.get('/events', @(request, response) {
+    var events = sse.open(response)
+    events.send('hello')
+  })
+
+  # Passes on what any isolate announces.
+  server.get('/news', @(request, response) {
+    streams.append(sse.open(response))
+  })
+
+  server.subscribe('news', @(text) {
+    for events in streams {
+      events.send(text)
+    }
+  })
+
+  server.transfer('PUT', '/announce', @(request, response) {
+    server.publish('news', request.body_reader.read_all().to_string())
+    response.text('announced')
+  })
+
+  server.get('/quit', @(request, response) {
+    response.text('bye')
+    server.close()
+  })
+
+  # Says how much came, what was in it, and whether any of it was there
+  # before the handler read it.
+  server.transfer('PUT', '/files/:name', @(request, response) {
+    var reader = request.body_reader
+    var total = 0
+    var sum = 0
+    var piece = reader.read()
+
+    while !piece.is_empty() {
+      total += piece.length()
+      sum += piece[0] + piece[piece.length() - 1]
+      piece.dispose()
+      piece = reader.read()
+    }
+
+    response.json({
+      name: request.param('name'),
+      total,
+      early: request.body.length(),
+      trailer: reader.trailers.get('x-sum', nil),
+      finished: reader.is_finished(),
+    })
+  })
+
+  server.transfer('GET', '/down/:size', @(request, response) {
+    var left = request.param('size').to_number()
+    var piece = ('0123456789abcdef' * 4096).to_bytes()
+
+    response.stream(@(writer) {
+      while left > 0 {
+        var size = left.min(piece.length())
+
+        writer.write(size == piece.length() ? piece : piece[0, size])
+        left -= size
+      }
+    })
+  })
+
+  # Answers without reading anything.
+  server.transfer('PUT', '/refused', @(request, response) {
+    response.text('you may not', 403)
+  })
+
+  server.transfer('PUT', '/broken', @(request, response) {
+    request.body_reader.read()
+    raise Error('a bug in the handler')
+  })
+
+  server.transfer('GET', '/cut', @(request, response) {
+    response.stream(@(writer) {
+      writer.write('the start')
+      raise Error('a bug halfway')
+    })
+  })
+
+  server.busy(@(request, response) {
+    response.text('come back later')
+  })
+}
+
+/**
+ * Runs `http.serve()` until a request to `/quit`.
+ *
+ * @param Channel channel: told the bound address
+ * @param dict options
+ */
+def serve(channel, options) {
+  options.host = '127.0.0.1'
+  options.port = 0
+  options.on_ready = @(address, stop) {
+    channel.send(address.to_string())
+  }
+
+  http.serve(routes, options)
+}
+
+/**
+ * The same routes on a single `HttpServer`, with `listen()`.
+ *
+ * @param Channel channel: told the bound address
+ */
+def listen(channel) {
+  var server = http.HttpServer(0, '127.0.0.1')
+
+  routes(server)
+  server.bind()
+  channel.send(server.address().to_string())
+  server.listen()
+}

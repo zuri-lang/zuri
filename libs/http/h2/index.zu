@@ -18,4 +18,9 @@
 import @.huffman
 import @.hpack
 import @.frames
-import @.connection { Http2Connection, Http2Stream, Http2Writer }
+import @.connection {
+  Http2BodyReader,
+  Http2Connection,
+  Http2Stream,
+  Http2Writer,
+}

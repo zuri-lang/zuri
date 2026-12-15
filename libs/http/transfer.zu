@@ -1,0 +1,268 @@
+/**
+ * @module transfer
+ *
+ * Requests that carry more than anyone wants to hold in memory, and the
+ * isolates that serve them.
+ *
+ * A worker serves many connections on one thread, so a request that
+ * takes minutes, such as a large upload or download, would hold up all
+ * of them. A route registered with `HttpServer.transfer()` doesn't run
+ * there. As soon as the head of a request for it has arrived, the worker
+ * lets go of the connection and sends it to a transfer isolate, which
+ * has nothing else to do and reads and writes at whatever pace the
+ * client keeps. Once the request has been answered, the connection goes
+ * back to a worker. The client notices none of this.
+ *
+ * What travels between the isolates is a parcel: the socket, with its
+ * TLS session if it has one, whatever was read from it and not used yet,
+ * and the state of the protocol spoken on it.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#!-- part of the http module
+
+import net
+
+import .body
+import .loop { Timer }
+import .request { HttpRequest }
+import .stream { Connection }
+
+# How much of a request nobody wants is read and thrown away before
+# giving up on the client, in bytes.
+var _LINGER_SIZE = 67108864
+
+# How long that may take, in seconds.
+var _LINGER_TIME = 10
+
+# How much is thrown away at a time.
+var _LINGER_PIECE = 65536
+
+# How often a lingering connection is looked at when nothing arrives, in
+# seconds.
+var _LINGER_INTERVAL = 0.05
+
+/**
+ * Takes a connection apart so it can be sent to another isolate. This
+ * one can't use it afterwards.
+ *
+ * @param Connection connection: with nothing left to send
+ * @param number served: how many requests it has been answered
+ * @returns dict
+ */
+def pack(connection, served: number) {
+  var waiting = connection.buffered()
+
+  return {
+    socket: connection.transport(),
+    peer: connection.peer_address,
+    local: connection.local_address,
+    rest: waiting > 0 ? connection.read_some(waiting) : bytes(0),
+    served,
+  }
+}
+
+/**
+ * Puts a connection back together from what `pack()` returned.
+ *
+ * @param dict parcel
+ * @param ?number read_timeout: milliseconds
+ * @returns Connection
+ */
+def unpack(parcel: dict, read_timeout: ?number) {
+  var connection = Connection(
+    parcel.socket,
+    parcel.peer,
+    parcel.local,
+    read_timeout,
+  )
+
+  connection.unread(parcel.rest)
+
+  return connection
+}
+
+/**
+ * The part of an HTTP/1.1 request another isolate needs to answer it,
+ * none of its body having been read.
+ *
+ * @param HttpRequest request
+ * @returns dict
+ */
+def pack_request(request) {
+  return {
+    method: request.method,
+    target: request.target,
+    version: request.version,
+    headers: request.headers,
+    cookies: request.cookies,
+    authority: request.authority,
+  }
+}
+
+/**
+ * The request described by what `pack_request()` returned.
+ *
+ * @param Connection connection: where its body is
+ * @param dict head
+ * @returns HttpRequest
+ */
+def unpack_request(connection, head: dict) {
+  var request = HttpRequest(head.method, head.target, head.headers)
+
+  request.version = head.version
+  request.cookies = head.cookies
+  request.authority = head.authority
+  request.secure = connection.secure
+  request.scheme = connection.secure ? 'https' : 'http'
+  request.remote_address = connection.peer_text()
+  request.transfer = true
+  request.body_reader = body.reader_for(
+    connection,
+    request.headers,
+    true,
+    false,
+  )
+
+  return request
+}
+
+/**
+ * Closes a parcel nobody is going to open.
+ *
+ * @param dict parcel
+ */
+def discard(parcel: dict) {
+  catch {
+    parcel.socket.close()
+  }
+}
+
+/**
+ * Whether the client is still sending something that nobody has read,
+ * on a connection that's about to close.
+ *
+ * Closing right away makes the operating system throw the response away
+ * along with what's still arriving, so the client sees a connection that
+ * broke instead of the reason it was refused. What's left is read and
+ * dropped for a while first.
+ *
+ * @param ?HttpRequest request
+ * @returns bool
+ */
+def is_still_sending(request) {
+  if request == nil {
+    return false
+  }
+
+  var reader = request.body_reader
+
+  return reader != nil and !reader.is_finished() and !reader.is_untouched()
+}
+
+# Tells the client there's no more to come, so that one reading to the
+# end of the response gets there.
+def _finish_sending(connection) {
+  catch {
+    if connection.secure {
+      connection.transport().shutdown()
+    } else {
+      connection.transport().shutdown(net.Shutdown.WRITE)
+    }
+  }
+}
+
+/**
+ * Drives a connection that's closing in a `ConnectionLoop` until its
+ * client has stopped sending. See `is_still_sending()`.
+ */
+class Lingering {
+  var _link
+  var _left = _LINGER_SIZE
+  var _told = false
+  var _give_up_at = 0
+
+  can_drive() {
+    return true
+  }
+
+  attach(link) {
+    self._link = link
+    self._give_up_at = time() + _LINGER_TIME
+
+    link.schedule(
+      Timer(_LINGER_INTERVAL, @() {
+        self._look()
+      }),
+    )
+  }
+
+  # The response has to be on its way before the client is told that
+  # there's no more.
+  _look() {
+    var connection = self._link.connection()
+
+    if time() >= self._give_up_at {
+      self._link.close()
+    } else if !self._told and connection.queued() == 0 {
+      self._told = true
+      _finish_sending(connection)
+    }
+  }
+
+  on_readable() {
+    var connection = self._link.connection()
+
+    while self._left > 0 and connection.buffered() > 0 {
+      var piece = connection.read_some(_LINGER_PIECE)
+
+      self._left -= piece.length()
+      piece.dispose()
+    }
+
+    if self._left <= 0 or connection.peer_finished() {
+      self._link.close()
+    }
+  }
+
+  idle_timeout() {
+    return _LINGER_TIME
+  }
+
+  going_away() {
+    self._link.close()
+  }
+
+  on_closed() {}
+}
+
+/**
+ * The same for a caller that has the connection to itself and waits for
+ * each piece.
+ *
+ * @param Connection connection
+ */
+def linger(connection) {
+  var give_up_at = time() + _LINGER_TIME
+  var left = _LINGER_SIZE
+
+  catch {
+    connection.flush()
+    _finish_sending(connection)
+
+    while left > 0 and time() < give_up_at {
+      connection.set_read_timeout(((give_up_at - time()) * 1000).max(1).round())
+
+      var piece = connection.read_some(_LINGER_PIECE)
+      var size = piece.length()
+
+      if size == 0 {
+        return
+      }
+
+      left -= size
+      piece.dispose()
+    }
+  }
+}

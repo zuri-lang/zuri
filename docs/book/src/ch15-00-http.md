@@ -961,8 +961,9 @@ request straight away, so a rejected upload only costs one round trip
 instead of a whole transfer.
 
 For an upload that's too large to hold in memory, accept it as a raw body
-and stream it, rather than as a form field. `multipart/form-data` is only
-worth its overhead when there are other fields alongside the file.
+rather than as a form field, and read it as it arrives. [Large Uploads and
+Downloads](#large-uploads-and-downloads) shows how. `multipart/form-data` is
+only worth its overhead when there are other fields alongside the file.
 
 ### Request Validation
 
@@ -1357,9 +1358,101 @@ transfer encoding over HTTP/1.1, and as an ordinary DATA stream over HTTP/2.
 The handler doesn't need to know which one is being used.
 
 The producer runs on the isolate that serves the connection, and nothing
-else there is served until it returns. A body that stays open while it waits
-for something to send is better written as an event stream, as
-[Server-Sent Events](#server-sent-events) shows.
+else there is served until it returns. If that takes a while, register the
+route with [`transfer()`](#large-uploads-and-downloads) instead. A body that
+stays open while it waits for something to send is better written as an event
+stream, as [Server-Sent Events](#server-sent-events) shows.
+
+### Large Uploads and Downloads
+
+An ordinary handler runs once the whole body has arrived, and holds up the
+other connections of its worker until it returns. Neither suits a request
+that carries gigabytes or goes on for minutes. Register those with
+`server.transfer()`:
+
+```zuri,ignore
+import os
+
+server.transfer('PUT', '/backups/:name', @(request, response) {
+  var target = file(os.join_paths('backups', request.param('name')), 'wb')
+  var piece = request.body_reader.read()
+
+  target.open()
+
+  while !piece.is_empty() {
+    target.write(piece)
+    piece = request.body_reader.read()
+  }
+
+  target.close()
+  response.text('stored', 201)
+})
+
+server.transfer('GET', '/exports/:table', @(request, response) {
+  response.stream(@(writer) {
+    for row in rows_of(request.param('table')) {
+      writer.write(row)
+    }
+  })
+})
+```
+
+The handler starts as soon as the head of the request has arrived.
+`request.body` is empty, and `request.body_reader.read()` waits for the next
+part of the body and returns it, or empty bytes once there's no more.
+`read()` takes the most bytes to return, 64 KiB if you leave it out, and
+`reader.trailers` has the trailers once the body has been read to its end.
+`max_body_size` doesn't apply, so a handler that needs a limit counts what it
+reads. A client that sends faster than the handler reads is made to wait, so
+memory use stays the same however large the body is.
+
+Under `http.serve()`, a transfer doesn't run on the worker that accepted the
+connection. The connection moves to an isolate that serves only that
+transfer, and goes back to a worker once it's done, with its TLS and HTTP/2
+state intact. The client doesn't notice. Other requests that come in on the
+same HTTP/2 connection are answered while the transfer runs, and transfers on
+one connection run one after the other.
+
+Two options of `http.serve()` decide how many there can be:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `transfers` | `16` | How many transfers run at once. With `0`, they run on the workers. |
+| `max_waiting_transfers` | Same as `transfers` | How many more can wait for their turn |
+
+A transfer past both limits gets a `503` with a `Retry-After` header.
+`server.busy()` sets a handler that writes the rest of that response:
+
+```zuri,ignore
+server.busy(@(request, response) {
+  response.html('<h1>We are a little busy. Try again in a minute.</h1>')
+})
+```
+
+A few things work differently for transfers:
+
+- The server looks at the method and path as they arrived to decide whether a
+  request is a transfer. Middleware still runs around it, in the isolate that
+  serves it, but can't turn another request into one.
+- `setup` also runs in each isolate that serves transfers, so what it opens
+  is opened there too.
+- A client that sends `Expect: 100-continue` is told to go ahead when the
+  handler first reads the body. A handler that responds without reading it
+  never has it sent.
+- If the handler returns before reading the whole body, the response is sent,
+  and then the rest is thrown away if it's no more than `max_body_size`.
+  Otherwise the connection is closed. Over HTTP/2, only that request ends.
+- An event stream on an HTTP/2 connection ends when the connection moves, and
+  one opened during a transfer is turned away. A browser reconnects both
+  times.
+- `on_disconnect()` listeners run in whichever isolate has the connection
+  when it closes.
+
+Under `listen()`, a transfer also reads its body as it arrives, but runs on
+the same thread as everything else, so other connections wait until it's
+done. A file that's already on disk doesn't need any of this.
+`response.file()` and `serve_files()` send one of any size without holding up
+anyone.
 
 ### Setting Cookies
 
@@ -3038,7 +3131,9 @@ reading doesn't hold up anyone else. Neither does an open WebSocket or event
 stream. A handler does run until it finishes, though, so a slow handler
 delays every other connection. So does a body given to `response.stream()`
 while its producer runs, and a WebSocket that its handler reads with
-`receive()`.
+`receive()`. `http.serve()` can give a route that takes long to isolates of
+its own, as [Large Uploads and Downloads](#large-uploads-and-downloads)
+shows.
 
 `http.serve()` runs the same pipeline across a pool of isolates. A single
 accept loop hands each connection to whichever worker takes it next.
@@ -3121,6 +3216,9 @@ server.max_body_size = 100 * 1024 * 1024
 A request that declares a body larger than the limit is rejected with `413`
 before any of the body is read, which is exactly what the header is for.
 
+A route registered with `transfer()` isn't subject to `max_body_size`. Its
+handler reads the body itself and decides how much is too much.
+
 ### Graceful Shutdown
 
 ```zuri,ignore
@@ -3144,7 +3242,8 @@ http.serve(app.setup, {
 
 `stop()` closes the listener, which ends the accept loop. Each worker then
 closes its connections, after giving any data already queued on each one a
-chance to be sent, and then `serve()` returns. A handler can do the same by
+chance to be sent, and then `serve()` returns. Transfers that are running or
+waiting get up to 30 seconds to finish first. A handler can do the same by
 calling `close()` on the server its worker was given:
 
 ```zuri,ignore
