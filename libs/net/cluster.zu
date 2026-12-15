@@ -24,11 +24,32 @@
  * finds a module's function by name on its own side and can't be given
  * a function that captures anything from here.
  *
- * The number of workers is the number of clients served at once. With
- * a `refuse` function, a client that arrives when every worker is busy
- * is turned away at once with whatever the protocol says for that,
+ * The number of workers is the number of clients served at once. They
+ * all start with the pool, unless `min_workers` says how many should.
+ * The rest then start when a client needs one, and end again once the
+ * pool has managed without them for about 10 seconds. A worker holds a
+ * server of its own in memory, so this suits a pool that is usually
+ * quiet but has to take a lot of clients now and then.
+ *
+ * With a `refuse` function, a client that arrives when every worker is
+ * busy is turned away at once with whatever the protocol says for that,
  * instead of waiting in a queue while nothing reads from it. Without
  * one, up to 16 connections wait for a worker.
+ *
+ * `serve()` only returns once the pool is closed. To stop it from
+ * somewhere else, such as another isolate or a signal handler, pass a
+ * channel as `stop` and close that channel:
+ *
+ * ```zuri,ignore
+ * var stop = isolate.channel()
+ *
+ * os.on_signal('TERM', @() {
+ *   stop.close()
+ *   return true
+ * })
+ *
+ * cluster.serve(my_server.build, { port: 2121, stop: stop })
+ * ```
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
@@ -42,6 +63,13 @@ import .tcp { TcpStream }
 # connection sitting in it is one nothing is reading, and a client
 # would rather be refused than ignored.
 var _BACKLOG = 16
+
+# How many workers there are when the caller doesn't say.
+var _WORKERS = 4
+
+# How long the pool has to manage with fewer workers before the extra
+# ones end, in seconds.
+var _IDLE = 10
 
 /**
  * What one worker isolate runs: build a server of its own, then serve
@@ -63,6 +91,7 @@ def worker_main(connections, finished, build) {
   while true {
     var job = connections.recv()
 
+    # The pool has closed, or it needs one worker fewer.
     if job == nil {
       break
     }
@@ -90,10 +119,11 @@ class Cluster {
    * @param list workers: The isolates serving connections.
    * @param Channel connections
    * @param Channel finished
-   * @param dict options: `refuse` and `max_per_address`, as `start()`
-   *    takes them.
+   * @param dict options: As `start()` takes them.
+   * @param ?function(0) build: Returns a worker's server. Without it,
+   *    no workers are started besides the ones in `workers`.
    */
-  @new(listener, workers: list, connections, finished, options: dict) {
+  @new(listener, workers: list, connections, finished, options: dict, build) {
     self._listener = listener
     self._acceptor = Acceptor(listener)
     self._workers = workers
@@ -101,6 +131,13 @@ class Cluster {
     self._finished = finished
     self._refuse = options.get('refuse', nil)
     self._max_per_address = options.get('max_per_address', nil)
+    self._stop = options.get('stop', nil)
+    self._build = build
+    self._min = workers.length()
+    self._max = build == nil ? self._min : options.get('workers', _WORKERS)
+    self._started = self._min
+    self._busiest = 0
+    self._since = time()
     self._active = 0
     self._by_address = {}
     self._running = false
@@ -127,14 +164,16 @@ class Cluster {
   }
 
   /**
-   * Accepts connections and hands them out until `close()`.
+   * Accepts connections and hands them out until `close()`, or until
+   * the `stop` channel is closed. The connections being served then are
+   * left alone, and `close()` waits for them.
    *
    * @returns Cluster itself.
    */
   run() {
     self._running = true
 
-    while self._running {
+    while self._running and !self._stopped() {
       var client = nil
 
       catch {
@@ -150,7 +189,8 @@ class Cluster {
       self._collect()
 
       # Nothing arrived within the interval. Round again, which is
-      # what gives close() and a trapped signal their turn.
+      # what gives close(), the stop channel and a trapped signal their
+      # turn.
       if client == nil {
         continue
       }
@@ -181,7 +221,7 @@ class Cluster {
    * and waits for them to finish the connections they're handling.
    *
    * @param ?number timeout: the number of milliseconds to wait for each
-   *    worker
+   *    worker. Defaults to 30000.
    * @returns Cluster itself.
    */
   close(timeout: ?number) {
@@ -192,7 +232,7 @@ class Cluster {
 
     for worker in self._workers {
       catch {
-        worker.join(timeout == nil ? 30000 : timeout)
+        worker.join((timeout == nil ? 30000 : timeout) / 1000)
       } as error {
         # A worker still holding a connection when the wait runs out
         # goes down with the process.
@@ -202,13 +242,18 @@ class Cluster {
     return self
   }
 
-  # Counts the connections that have ended since the last look.
+  _stopped() {
+    return self._stop != nil and self._stop.is_closed()
+  }
+
+  # Counts the connections that have ended since the last look, and ends
+  # the workers that are no longer needed.
   _collect() {
     while true {
       var peer = self._finished.try_recv()
 
       if peer == nil {
-        return
+        break
       }
 
       self._active--
@@ -221,6 +266,49 @@ class Cluster {
         self._by_address[peer] = count
       }
     }
+
+    self._shrink()
+  }
+
+  # Starts another worker when all of them are taken.
+  _grow() {
+    if self._active < self._started or self._started >= self._max {
+      return
+    }
+
+    self._workers.append(
+      isolate.spawn(
+        worker_main,
+        self._connections,
+        self._finished,
+        self._build,
+      ),
+    )
+    self._started++
+  }
+
+  # Ends the workers beyond the most that were in use at once since the
+  # last time, every `_IDLE` seconds.
+  _shrink() {
+    if self._started <= self._min or time() - self._since < _IDLE {
+      return
+    }
+
+    var needed = self._busiest > self._min ? self._busiest : self._min
+
+    while self._started > needed {
+      # Whichever idle worker reads this ends.
+      self._connections.send(nil)
+      self._started--
+    }
+
+    self._busiest = self._active
+    self._since = time()
+    # The ones that ended earlier. One that failed stays, so that its
+    # error is reported.
+    self._workers = self._workers.filter(@(worker) {
+      return worker.status() != 'done'
+    })
   }
 
   _dispatch(client) {
@@ -236,7 +324,7 @@ class Cluster {
     if self._refuse != nil {
       var reason = nil
 
-      if self._active >= self._workers.length() {
+      if self._active >= self._max {
         reason = 'busy'
       } else if self._max_per_address != nil and
           self._by_address.get(peer, 0) >= self._max_per_address {
@@ -262,13 +350,19 @@ class Cluster {
       }
     }
 
+    self._grow()
     self._active++
+
+    if self._active > self._busiest {
+      self._busiest = self._active
+    }
+
     self._by_address[peer] = self._by_address.get(peer, 0) + 1
     self._connections.send([client, peer])
   }
 
   to_string() {
-    return '<Cluster ${self._workers.length()} workers>'
+    return '<Cluster ${self._started} workers>'
   }
 
   @to_string() {
@@ -285,8 +379,10 @@ class Cluster {
  * | `host` | `127.0.0.1` | The address to listen on |
  * | `port` | `0` | The port to listen on, `0` for any free one |
  * | `workers` | `4` | How many connections are served at once |
+ * | `min_workers` | as `workers` | How many workers start with the pool and stay. The rest start when they're needed and end when they're idle. |
  * | `refuse` | none | A function called with a socket and the reason it is being turned away, `busy` or `address`, to send the protocol's refusal before it closes |
  * | `max_per_address` | none | How many connections one IP address can have at once. It needs `refuse`. |
+ * | `stop` | none | A channel. Once it's closed, `run()` returns. |
  *
  * @param function(0) build: A module's function returning a server.
  * @param ?dict options
@@ -296,7 +392,8 @@ def start(build, options: ?dict) {
   var given = options == nil ? {} : options
   var host = given.get('host', '127.0.0.1')
   var port = given.get('port', 0)
-  var count = given.get('workers', 4)
+  var most = given.get('workers', _WORKERS)
+  var least = given.get('min_workers', most)
   var listener = TcpStream()
 
   listener.bind(host.contains(':') ? '[${host}]:${port}' : '${host}:${port}')
@@ -307,20 +404,29 @@ def start(build, options: ?dict) {
   var finished = isolate.channel()
   var workers = []
 
-  iter var index = 0; index < count; index++ {
+  iter var index = 0; index < least and index < most; index++ {
     workers.append(isolate.spawn(worker_main, connections, finished, build))
   }
 
-  return Cluster(listener, workers, connections, finished, given)
+  return Cluster(listener, workers, connections, finished, given, build)
 }
 
 /**
- * Starts a pool and runs it until something closes it.
+ * Starts a pool and runs it until something closes it, or until the
+ * `stop` channel is closed. In that case it also waits for the
+ * connections still being served, as `close()` does.
  *
  * @param function(0) build
  * @param ?dict options: As `start()`.
  * @returns Cluster
  */
 def serve(build, options: ?dict) {
-  return start(build, options).run()
+  var stop = options == nil ? nil : options.get('stop', nil)
+  var pool = start(build, options).run()
+
+  if stop != nil and stop.is_closed() {
+    pool.close()
+  }
+
+  return pool
 }

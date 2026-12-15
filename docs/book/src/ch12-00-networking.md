@@ -412,6 +412,86 @@ terminated by the signal as it would be if no handler were registered.
 `http.serve()`, and so do the SMTP and IMAP servers in `mail`. A server
 built on any of these can already be stopped with Ctrl+C.
 
+### Serving Many Connections at Once
+
+A loop that serves each connection before it accepts the next has one client
+at a time. For a protocol where clients stay connected, such as FTP or SSH,
+`net.cluster` puts a pool of isolates behind one listening socket. The main
+isolate accepts the connections, and each worker serves one of them until it
+ends:
+
+```zuri,ignore
+# main.zu
+import net.cluster
+import .my_server
+
+cluster.serve(my_server.build, { host: '0.0.0.0', port: 2121, workers: 32 })
+```
+
+```zuri,ignore
+# my_server.zu
+class MyServer {
+  serve_connection(socket) {
+    socket.write_all('hello\n')
+    socket.close()
+  }
+}
+
+def build() {
+  return MyServer()
+}
+```
+
+`build` runs in each worker and returns that worker's server, which can be
+any object with a `serve_connection(socket)` method. It has to be a function
+in a module rather than a closure, because each isolate looks it up by name.
+The same options work for `ftp.pool` and `mail.pool`, which are built on
+this:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `host` | `127.0.0.1` | The address to listen on |
+| `port` | `0` | The port to listen on, where `0` means any free one |
+| `workers` | `4` | How many connections are served at once |
+| `min_workers` | As `workers` | How many workers start with the pool and stay |
+| `refuse` | None | A function that tells a client why it's turned away |
+| `max_per_address` | None | How many connections one IP address can have at once. It needs `refuse`. |
+| `stop` | None | A channel that stops the pool when it's closed |
+
+Every worker keeps a server of its own in memory. If the pool has to take
+many clients now and then but is usually quiet, set `min_workers` to a small
+number. Another worker then starts when a client needs one, and the extra
+ones end once the pool has managed without them for about 10 seconds.
+
+`refuse` is called with the socket and either `busy`, when all the workers
+have a client, or `address`, when this client's address has reached
+`max_per_address`. Without it, up to 16 connections wait for a worker.
+
+`serve()` returns when the channel given as `stop` is closed. It accepts no
+more connections from then on, and waits up to 30 seconds for the ones still
+open:
+
+```zuri,ignore
+import isolate
+import net.cluster
+import os
+import .my_server
+
+var stop = isolate.channel()
+
+os.on_signal('TERM', @() {
+  stop.close()
+  return true
+})
+
+cluster.serve(my_server.build, { port: 2121, workers: 32, stop: stop })
+```
+
+Use `cluster.start()` instead when you need the address before the first
+connection, or a different time limit. It returns a `Cluster`, whose `run()`
+accepts connections and whose `close(timeout)` takes the limit for each
+worker in milliseconds.
+
 ## Above the Socket Layer
 
 So far, everything has been about sending bytes over a socket. Most programs
@@ -446,6 +526,7 @@ Here's a rough guide to which layer to use:
 | Service discovery, telemetry or games | `net.udp` |
 | Anything that waits on many sockets at once | `net.poll` |
 | A server that has to stop on Ctrl+C | `net.Acceptor` |
+| A server whose clients stay connected, such as FTP or SSH | `net.cluster` |
 
 ## Example: A Length-Prefixed Protocol
 

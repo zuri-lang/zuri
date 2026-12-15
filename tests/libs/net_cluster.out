@@ -5,3 +5,16 @@ third: true
 holder: true
 while every worker is busy: refused: busy
 closed
+before the first client: <Cluster 1 workers>
+client 1: true, <Cluster 1 workers>
+client 2: true, <Cluster 2 workers>
+client 3: true, <Cluster 3 workers>
+with every worker started: refused: busy
+active after they left: 0
+a worker that is free is used again: true, <Cluster 3 workers>
+once they were idle: <Cluster 1 workers>
+active at the end: 0
+the worker left serves the next client: true, <Cluster 1 workers>
+stopped with 1 connection left
+close() waited as long as it was told to: true
+serve() returned

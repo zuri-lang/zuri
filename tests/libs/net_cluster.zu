@@ -1,10 +1,13 @@
 /**
  * `net.cluster`: connections served by worker isolates, a client turned
- * away when every worker is busy, and a limit on connections from one
- * address. The loop is driven one connection at a time with
- * `accept_one()`, so the outcome of each step is known.
+ * away when every worker is busy, a limit on connections from one
+ * address, workers that start when they're needed and end when they're
+ * idle, and a channel that stops the pool. The loop is driven one
+ * connection at a time with `accept_one()`, so the outcome of each step
+ * is known.
  */
 
+import isolate
 import net
 import net.cluster
 import os
@@ -83,3 +86,85 @@ holder.close()
 settle(busy, 0)
 busy.close(5000)
 echo 'closed'
+
+# One worker starts with the pool and the others when a client needs
+# them.
+var growing = cluster.start(net_proxy_helper.build_worker, {
+  workers: 3,
+  min_workers: 1,
+  refuse: net_proxy_helper.refuse,
+})
+
+echo 'before the first client: ${growing.to_string()}'
+
+var clients = []
+
+iter var index = 0; index < 3; index++ {
+  var client = visit(growing)
+
+  echo 'client ${index + 1}: ${first_line(client).starts_with('served by')}, ${growing.to_string()}'
+  clients.append(client)
+}
+
+var one_too_many = visit(growing)
+
+echo 'with every worker started: ${first_line(one_too_many)}'
+one_too_many.close()
+
+for client in clients {
+  client.close()
+}
+
+echo 'active after they left: ${settle(growing, 0)}'
+
+var again = visit(growing)
+
+echo 'a worker that is free is used again: ${first_line(again).starts_with('served by')}, ${growing.to_string()}'
+
+# The two workers nobody needs end, and the one with a client stays.
+var started = time()
+
+while growing.to_string() != '<Cluster 1 workers>' and time() - started < 60 {
+  growing.active()
+  os.sleep(0.05)
+}
+
+echo 'once they were idle: ${growing.to_string()}'
+again.close()
+echo 'active at the end: ${settle(growing, 0)}'
+
+var after = visit(growing)
+
+echo 'the worker left serves the next client: ${first_line(after).starts_with('served by')}, ${growing.to_string()}'
+after.close()
+settle(growing, 0)
+growing.close(5000)
+
+# Closing the channel ends `run()`, and `close()` gives up on a worker
+# that is still busy when its time has passed.
+def stop_soon(stop) {
+  os.sleep(0.3)
+  stop.close()
+}
+
+var stop = isolate.channel()
+var stopped = cluster.start(net_proxy_helper.build_worker, { workers: 1, stop })
+var staying = visit(stopped)
+
+first_line(staying)
+isolate.spawn(stop_soon, stop)
+stopped.run()
+echo 'stopped with ${stopped.active()} connection left'
+
+var waited = time()
+
+stopped.close(200)
+waited = time() - waited
+echo 'close() waited as long as it was told to: ${waited >= 0.2 and waited < 5}'
+staying.close()
+
+var closed = isolate.channel()
+
+closed.close()
+cluster.serve(net_proxy_helper.build_worker, { workers: 1, stop: closed })
+echo 'serve() returned'
