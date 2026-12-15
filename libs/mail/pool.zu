@@ -16,9 +16,9 @@
  * pool.serve(my_server.build, { host: '0.0.0.0', port: 143, workers: 8 })
  * ```
  *
- * `build` has to be a function in a module of its own, not a closure,
- * because an isolate finds a module's function by name on its own side,
- * and can't be given a function that captures anything from here.
+ * `build` runs inside each worker and returns that worker's server. A
+ * closure works too, and each worker gets its own copy of what the
+ * closure captures.
  *
  * ```zuri,ignore
  * # my_server.zu
