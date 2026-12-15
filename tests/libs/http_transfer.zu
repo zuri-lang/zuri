@@ -221,8 +221,20 @@ ok('a small body nobody read does not cost the connection')
 var too_large = Peer.dial(address)
 too_large.ask('POST', '/echo', ['Content-Length: ${large.length()}'])
 too_large.send(large)
-assert too_large.response().status == 413,
+var over = too_large.response()
+assert over.status == 413,
     'another route keeps to max_body_size, and its refusal arrives'
+assert over.body.to_string() == 'keep it under a megabyte',
+    'in the words of too_large()'
+assert over.fields['x-around'] == '/echo', 'inside the middleware'
+too_large.close()
+
+too_large = Peer.dial(address)
+too_large.ask('POST', '/echo', ['Transfer-Encoding: chunked'])
+too_large.send('500000\r\n')
+too_large.send(large)
+assert too_large.response().body.to_string() == 'keep it under a megabyte',
+    'and so is a body that never said how long it would be'
 too_large.close()
 ok('a body too large for an ordinary route is refused legibly')
 
@@ -409,6 +421,17 @@ assert session.replies[unread].reset == 0, 'and the rest of it is called off'
 page = session.ask('GET', '/ping', nil, true)
 assert session.response(page).body.to_string() == 'pong', 'on its own'
 ok('a body nobody reads is called off without ending the session')
+
+var big = session.ask('POST', '/echo')
+session.data(big, large[0, MEGABYTE + 1])
+over = session.response(big)
+assert over.status == 413, 'a body too large for its route is refused'
+assert over.body.to_string() == 'keep it under a megabyte', 'in the same words'
+assert over.fields['x-around'] == '/echo', 'inside the middleware'
+page = session.ask('GET', '/ping', nil, true)
+assert session.response(page).body.to_string() == 'pong',
+    'and the session goes on'
+ok('a body too large for an ordinary route costs only its stream')
 
 var hinted = session.ask('PUT', '/files/hinted', [
   ['content-length', '5'],
@@ -641,12 +664,12 @@ for at in [alone[1], listen_channel.recv(30000)] {
   peer.close()
 
   var both = Session.dial(at)
-  var big = both.ask('PUT', '/files/here')
-  both.data(big, large[0, MEGABYTE])
+  var held = both.ask('PUT', '/files/here')
+  both.data(held, large[0, MEGABYTE])
   var beside = both.ask('GET', '/ping', nil, true)
   assert both.response(beside).status == 200, 'a page during an upload'
-  both.data(big, large[MEGABYTE,], true)
-  assert as_json(both.response(big)).total == large.length(), 'over HTTP/2'
+  both.data(held, large[MEGABYTE,], true)
+  assert as_json(both.response(held)).total == large.length(), 'over HTTP/2'
   beside = both.ask('GET', '/ping', nil, true)
   assert both.response(beside).status == 200, 'and the session goes on'
   both.close()

@@ -278,6 +278,7 @@ class HttpServer {
   var _receive_listeners = []
   var _reply_listeners = []
   var _error_listeners = []
+  var _too_large
   var _static_mounts = []
   var _halt
 
@@ -503,6 +504,23 @@ class HttpServer {
     self._router.add(method, pattern, handler, name).transfer = true
     self._has_transfers = true
 
+    return self
+  }
+
+  /**
+   * Sets the handler for a request whose body is larger than
+   * `max_body_size`. None of the body is there for it to read, and the
+   * response starts out as a `413`. Middleware runs around it as it does
+   * around every other handler.
+   *
+   * Without one, the response is a plain line of text that no middleware
+   * sees.
+   *
+   * @param function(2) handler
+   * @returns HttpServer: this same instance, for chaining
+   */
+  too_large(handler) {
+    self._too_large = handler
     return self
   }
 
@@ -1605,6 +1623,35 @@ class HttpServer {
   }
 
   /**
+   * The response to a request whose body is larger than `max_body_size`.
+   *
+   * @param HttpRequest request
+   * @param ?HttpResponse response: an existing response to fill in
+   * @returns HttpResponse
+   */
+  refuse_body(request, response) {
+    var result = response == nil ? HttpResponse() : response
+
+    result.version = request.version
+
+    if self._too_large == nil {
+      result.status = status.CONTENT_TOO_LARGE
+      result.text('413 Content Too Large')
+    } else {
+      self._dispatch_safe(request, result, @(request, response) {
+        response.status = status.CONTENT_TOO_LARGE
+        self._too_large(request, response)
+      })
+      self._finish(request, result)
+    }
+
+    result.headers.set('Connection', 'close')
+    result.finish()
+
+    return result
+  }
+
+  /**
    * What drives a connection that's about to close until its client has
    * stopped sending, or `nil` when it can close right away.
    *
@@ -2003,9 +2050,7 @@ class HttpServer {
     var declared = request.content_length()
 
     if declared > self.max_body_size {
-      response.status = status.CONTENT_TOO_LARGE
-      response.headers.set('Connection', 'close')
-      response.text('413 Content Too Large')
+      self.refuse_body(request, response)
       return false
     }
 
@@ -2024,9 +2069,7 @@ class HttpServer {
 
     if instance_of(body_res, Error) {
       if instance_of(body_res, TooLargeError) {
-        response.status = status.CONTENT_TOO_LARGE
-        response.headers.set('Connection', 'close')
-        response.text('413 Content Too Large')
+        self.refuse_body(request, response)
         return false
       }
 

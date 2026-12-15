@@ -153,6 +153,9 @@ class Http2Stream {
   # Whether it's a transfer, whose body its handler reads as it arrives.
   var transfer = false
 
+  # Whether its body has gone past the limit, and is of no more interest.
+  var is_too_large = false
+
   @new(id, send_window) {
     self.id = id
     self.fields = []
@@ -537,10 +540,10 @@ class Http2Connection {
     }
   }
 
-  # Forgets a stream that has been answered. The rest of a transfer's
-  # body isn't wanted by then.
+  # Forgets a stream that has been answered. Whatever is left of its body
+  # isn't wanted by then.
   _finish_stream(stream) {
-    if stream.transfer and !stream.ended and self._streams.contains(stream.id) {
+    if !stream.ended and self._streams.contains(stream.id) {
       self._reset(stream.id, frames.NO_ERROR)
     }
 
@@ -1025,6 +1028,10 @@ class Http2Connection {
       return nil
     }
 
+    if stream.is_too_large {
+      return nil
+    }
+
     stream.data.extend(frame.payload)
 
     # Nothing more is granted to a transfer until its handler has read
@@ -1042,8 +1049,16 @@ class Http2Connection {
     stream.consumed += frame.payload.length()
 
     if stream.data.length() > self.max_body_size {
-      self._refuse_body(stream)
-      return nil
+      if !self.is_server {
+        self._reset(stream.id, frames.CANCEL)
+        return nil
+      }
+
+      stream.is_too_large = true
+      stream.data = bytes(0)
+      stream.ended = frame.has_flag(frames.FLAG_END_STREAM)
+
+      return stream
     }
 
     if stream.consumed >= _WINDOW_REFILL_AT {
@@ -1057,24 +1072,6 @@ class Http2Connection {
     }
 
     return nil
-  }
-
-  # Answers an over-large request body with a real 413 before
-  # resetting the stream. A bare RST_STREAM would be legal, but it
-  # leaves the client guessing at why its upload died.
-  _refuse_body(stream) {
-    catch {
-      var block = self._encoder.encode([
-        [':status', '413'],
-        ['content-length', '0'],
-      ])
-
-      self._write_headers(stream.id, block, true)
-      block.dispose()
-      self._conn.flush()
-    }
-
-    self._reset(stream.id, frames.NO_ERROR)
   }
 
   _on_settings(frame) {
@@ -1257,14 +1254,16 @@ class Http2Connection {
       return
     }
 
-    var response = server.handle_request(request)
+    var response = stream.is_too_large
+        ? server.refuse_body(request)
+        : server.handle_request(request)
 
     catch {
       self._write_response(stream, request, response)
     } as write_error
 
     if stream.feed == nil {
-      self._streams.remove(stream.id)
+      self._finish_stream(stream)
     }
 
     if write_error {

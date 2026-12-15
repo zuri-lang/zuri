@@ -3215,6 +3215,14 @@ server.max_body_size = 100 * 1024 * 1024
 
 A request that declares a body larger than the limit is rejected with `413`
 before any of the body is read, which is exactly what the header is for.
+`server.too_large()` sets a handler for that response, so that people see
+one of your own pages:
+
+```zuri
+server.too_large(@(request, response) {
+  response.html('<h1>That file is too large. The limit is 100 MB.</h1>')
+})
+```
 
 A route registered with `transfer()` isn't subject to `max_body_size`. Its
 handler reads the body itself and decides how much is too much.

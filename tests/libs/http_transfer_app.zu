@@ -115,6 +115,10 @@ def routes(server) {
     })
   })
 
+  server.too_large(@(request, response) {
+    response.text('keep it under a megabyte')
+  })
+
   server.busy(@(request, response) {
     response.text('come back later')
   })
