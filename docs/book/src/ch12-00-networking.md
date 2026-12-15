@@ -443,8 +443,8 @@ def build() {
 ```
 
 `build` runs in each worker and returns that worker's server, which can be
-any object with a `serve_connection(socket)` method. It has to be a function
-in a module rather than a closure, because each isolate looks it up by name.
+any object with a `serve_connection(socket)` method. Like any function that
+runs in an isolate, it can be a closure, and gets a copy of what it captures.
 The same options work for `ftp.pool` and `mail.pool`, which are built on
 this:
 

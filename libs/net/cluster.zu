@@ -19,10 +19,9 @@
  * ```
  *
  * `build` runs inside each worker and returns that worker's server: any
- * object with a `serve_connection(socket)` method. It has to be a
- * function in a module of its own, not a closure, because an isolate
- * finds a module's function by name on its own side and can't be given
- * a function that captures anything from here.
+ * object with a `serve_connection(socket)` method. A closure works too,
+ * and each worker gets its own copy of what the closure captures, such
+ * as the settings of the server.
  *
  * The number of workers is the number of clients served at once. They
  * all start with the pool, unless `min_workers` says how many should.
@@ -384,7 +383,7 @@ class Cluster {
  * | `max_per_address` | none | How many connections one IP address can have at once. It needs `refuse`. |
  * | `stop` | none | A channel. Once it's closed, `run()` returns. |
  *
- * @param function(0) build: A module's function returning a server.
+ * @param function(0) build: Returns a worker's server.
  * @param ?dict options
  * @returns Cluster
  */
