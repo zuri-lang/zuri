@@ -550,9 +550,7 @@ class ChunkWriter {
     }
 
     if self._chunked {
-      var framed = body.encode_chunk(payload)
-      self._connection.write(framed)
-      framed.dispose()
+      self._connection.write_chunk(payload)
     } else {
       self._connection.write(payload)
     }
@@ -654,9 +652,7 @@ class LiveBody {
     }
 
     if self._chunked {
-      var framed = body.encode_chunk(payload)
-      self._connection.write(framed)
-      framed.dispose()
+      self._connection.write_chunk(payload)
     } else {
       self._connection.write(payload)
     }

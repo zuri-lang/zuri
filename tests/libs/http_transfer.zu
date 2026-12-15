@@ -251,6 +251,43 @@ assert_usable(download, 'and the connection goes on')
 download.close()
 ok('a download goes at the pace of its client and holds up nobody')
 
+var following = Peer.dial(address)
+following.ask('GET', '/pausing')
+var asked = time()
+var first_piece = following.piece()
+assert first_piece.length() == 200000, 'a large piece arrives whole'
+assert time() - asked < 1, 'without waiting for the next one'
+assert following.piece().to_string() == 'the end', 'which follows'
+assert following.piece().is_empty(), 'and then the body ends'
+assert_usable(following, 'and the connection goes on')
+following.close()
+ok('each piece of a download goes out when it is written')
+
+# Windows has no `ps` to ask.
+if os.platform != 'windows' {
+  var memory = @() {
+    return os.exec('ps -o rss= -p ${os.pid()}').output.trim().to_number() / 1024
+  }
+  var endless = Peer.dial(address)
+  var most = 0
+  var coming = 1024 * MEGABYTE
+  var held = memory()
+
+  endless.ask('GET', '/down/${coming}')
+
+  while coming > 0 {
+    coming -= endless.piece().length()
+
+    if coming % (64 * MEGABYTE) == 0 {
+      most = most.max(memory() - held)
+    }
+  }
+
+  endless.close()
+  assert most < 400, 'a 1 GB download needed ${most // 1} MB more'
+  ok('a large download does not pile up in memory')
+}
+
 var head = Peer.dial(address)
 head.ask('HEAD', '/down/500')
 assert head.response('HEAD').status == 200, 'HEAD is answered'

@@ -95,6 +95,25 @@ class Peer {
     return line[0, -2]
   }
 
+  # Reads one piece of a chunked body, and the head before it if that
+  # hasn't been read. Empty at the end.
+  piece() {
+    var line = self._line()
+
+    if line.starts_with('HTTP/') {
+      while line != '' {
+        line = self._line()
+      }
+
+      line = self._line()
+    }
+
+    var content = self._take(line.to_number(16))
+
+    self._take(2)
+    return content
+  }
+
   # Reads one response, as `{ status, fields, body }`. `method` matters
   # only for `HEAD`.
   response(method) {

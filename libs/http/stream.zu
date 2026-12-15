@@ -14,6 +14,7 @@
 #!-- part of the http module
 
 import .errors { ConnectionError, ProtocolError, TimeoutError, TooLargeError }
+import .util
 
 import _http
 import net
@@ -984,6 +985,23 @@ class Connection {
    */
   write(data: string|bytes) {
     self._out.extend(data)
+
+    if self._out.length() >= _WRITE_HIGH_WATER {
+      self.flush()
+    }
+  }
+
+  /**
+   * Queues `data` as one chunk of a chunked body, the same way `write()`
+   * queues anything else. It's framed where it's queued, so a large body
+   * sent in many chunks needs no memory besides the queue.
+   *
+   * @param bytes data: not empty, since an empty chunk ends the body
+   */
+  write_chunk(data: bytes) {
+    self._out.extend('${util.to_hex(data.length())}\r\n')
+    self._out.extend(data)
+    self._out.extend('\r\n')
 
     if self._out.length() >= _WRITE_HIGH_WATER {
       self.flush()

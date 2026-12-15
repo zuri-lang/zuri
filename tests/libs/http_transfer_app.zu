@@ -5,6 +5,7 @@
 
 import http
 import http.sse
+import os
 
 /**
  * Sets up one isolate's server.
@@ -95,6 +96,15 @@ def routes(server) {
         writer.write(size == piece.length() ? piece : piece[0, size])
         left -= size
       }
+    })
+  })
+
+  # Sends a piece, and the next one only a while later.
+  server.transfer('GET', '/pausing', @(request, response) {
+    response.stream(@(writer) {
+      writer.write(bytes(200000))
+      os.sleep(2)
+      writer.write('the end')
     })
   })
 
