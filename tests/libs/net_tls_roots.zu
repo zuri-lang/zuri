@@ -4,8 +4,10 @@
  * that a program asks for.
  *
  * `SSL_CERT_FILE` names the file with the authorities of the machine, on
- * every platform. They're read once, so each case runs in a process of its
- * own, which is this file with the name of the case as its argument.
+ * every platform, and `SSL_CERT_DIR` folders with more of them. Cargo sets
+ * both on Linux, so each case does too. They're read once, so each case runs
+ * in a process of its own, which is this file with the name of the case as
+ * its argument.
  *
  * The certificates are the same test fixture as in `net_tls.zu`.
  */
@@ -120,7 +122,7 @@ for name, content in {
     os.exe_path,
     ['run', __file__, name],
     {
-      env: { SSL_CERT_FILE: path },
+      env: { SSL_CERT_FILE: path, SSL_CERT_DIR: '' },
     },
   )
   var code = child.wait(60000)
