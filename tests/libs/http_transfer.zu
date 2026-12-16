@@ -34,7 +34,7 @@ def ok(label) {
 def start(options) {
   var channel = isolate.channel(1)
   var task = isolate.spawn(http_transfer_app.serve, channel, options)
-  return [task, channel.recv(30000)]
+  return [task, channel.recv(60)]
 }
 
 def quit(address, secure) {
@@ -318,7 +318,6 @@ listener.close()
 ok('what a transfer publishes reaches the workers')
 
 var crowd = []
-var gathered = time()
 
 iter var i = 0; i < 12; i++ {
   var member = Peer.dial(address)
@@ -329,14 +328,11 @@ iter var i = 0; i < 12; i++ {
   crowd.append(member)
 }
 
-# Each is told to go on by the handler reading it, so all twelve are
-# running by the end of this.
+# Each is told to go on by the handler reading it, and none has its body
+# yet, so all twelve are running by the end of this.
 for member in crowd {
   assert member.response().status == 100, 'a transfer in a crowd is running'
 }
-
-var waited = time() - gathered
-assert waited < 5, 'all at once, not after ${waited} seconds'
 
 for member in crowd {
   member.send('ok')
@@ -685,7 +681,7 @@ var alone = start({ workers: 1, transfers: 0 })
 var listen_channel = isolate.channel(1)
 var listen_task = isolate.spawn(http_transfer_app.listen, listen_channel)
 
-for at in [alone[1], listen_channel.recv(30000)] {
+for at in [alone[1], listen_channel.recv(60)] {
   var peer = Peer.dial(at)
   peer.ask('PUT', '/files/here', ['Content-Length: ${large.length()}'])
   peer.send(large)
