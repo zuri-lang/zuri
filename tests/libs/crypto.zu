@@ -229,12 +229,15 @@ assert bytes_equal(cbc_rt128, cbc_pt),
     'AES-128-CBC round-trip must recover plaintext'
 ok('round-trip (AES-128-CBC)')
 
-# Wrong key must fail (bad padding will cause decryption error)
-assert raises(@() {
-  crypto.aes_cbc.decrypt(cbc_key2, cbc_iv, cbc_ct)
-}),
-    'AES-CBC must reject wrong key'
-ok('wrong key raises error')
+# CBC can't tell that a key is wrong. What it decrypts to rarely ends in valid
+# padding, which raises, and is never the plaintext.
+var cbc_wrong = bytes(0)
+catch {
+  cbc_wrong = crypto.aes_cbc.decrypt(cbc_key2, cbc_iv, cbc_ct)
+}
+assert !bytes_equal(cbc_wrong, cbc_pt),
+    'AES-CBC must not recover the plaintext with a wrong key'
+ok('wrong key does not recover the plaintext')
 
 # Plaintext exactly one block: tests boundary padding
 var cbc_block_pt = '0123456789abcdef'.to_bytes() # exactly 16 bytes
