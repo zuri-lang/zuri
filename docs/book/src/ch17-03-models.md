@@ -609,9 +609,11 @@ of loading all of them.
 
 When you assign a record to a `belongs_to` field, the key that refers to it
 is set when the record holding it is saved, and the assigned record has to
-be saved first. `attach()`, `detach()` and `sync()` link records through a
-`belongs_to_many` association's join table, and accept either records or
-keys.
+be saved first. You can also change the key itself. The new key is saved,
+and the field becomes `nil` until you load the association again.
+
+`attach()`, `detach()` and `sync()` link records through a `belongs_to_many`
+association's join table, and accept either records or keys.
 
 ## Transactions
 

@@ -363,8 +363,12 @@ class Model {
    * leaves out every column still nil, so the database's default fills
    * it, then reads those columns back, so the record holds what was
    * stored. A record already saved writes only the columns that
-   * changed, and nothing at all when none did. A record held in a
-   * `belongs_to` association sets the column referring to it.
+   * changed, and nothing at all when none did.
+   *
+   * A record held in a `belongs_to` association sets the column
+   * referring to it. When the column was changed instead, it keeps its
+   * new value, and the association becomes nil, since the record it
+   * held is no longer the one referred to.
    *
    * @param Connection|Transaction db
    * @returns Model The record.
@@ -393,6 +397,7 @@ class Model {
         }
 
         self._insert(target, definition)
+        self._drop_old_owners(definition)
 
         if definition.hooks.after_create {
           self.after_create(target)
@@ -403,6 +408,7 @@ class Model {
         }
 
         self._update(target, definition)
+        self._drop_old_owners(definition)
 
         if definition.hooks.after_update {
           self.after_update(target)
@@ -515,10 +521,10 @@ class Model {
 
     using association.kind {
       when 'belongs_to' {
-        var owner_key = association.key == nil
-            ? target.primary
-            : association.key
-        filter.set(owner_key, getprop(self, association.foreign_key))
+        filter.set(
+          _owner_key(association),
+          getprop(self, association.foreign_key),
+        )
       }
       when 'has_one', 'has_many' {
         filter.set(association.foreign_key, getprop(self, association.key))
@@ -740,6 +746,16 @@ class Model {
         continue
       }
 
+      var key = getprop(owner, _owner_key(association))
+
+      # A record whose key is the one stored is the record that was
+      # loaded, so a column that differs from it was changed on purpose.
+      if key != nil and
+          key == self.original(association.foreign_key) and
+          key != getprop(self, association.foreign_key) {
+        continue
+      }
+
       if !owner.is_persisted() {
         raise ModelError(
           'save the ${typeof(owner)} in ${definition.name}.${name} before the ' +
@@ -748,10 +764,25 @@ class Model {
         )
       }
 
-      var target = definition_of(association.model)
-      var owner_key = association.key == nil ? target.primary : association.key
+      setprop(self, association.foreign_key, key)
+    }
+  }
 
-      setprop(self, association.foreign_key, getprop(owner, owner_key))
+  # Empties each belongs_to field whose record isn't the one that its
+  # column refers to.
+  _drop_old_owners(definition) {
+    for name, association in definition.associations {
+      if association.kind != 'belongs_to' {
+        continue
+      }
+
+      var owner = getprop(self, name)
+
+      if instance_of(owner, Model) and
+          getprop(owner, _owner_key(association)) !=
+              getprop(self, association.foreign_key) {
+        setprop(self, name, nil)
+      }
     }
   }
 
@@ -899,6 +930,13 @@ class Model {
       0,
     )
   }
+}
+
+# The column of the owner that a belongs_to association refers to.
+def _owner_key(association) {
+  return association.key == nil
+      ? definition_of(association.model).primary
+      : association.key
 }
 
 # The driver behind a connection or a transaction.

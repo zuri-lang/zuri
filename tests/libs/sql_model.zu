@@ -779,6 +779,60 @@ def test_associations() {
     orphan.save(db)
   }, ModelError)
 
+  # A changed key is saved although the record it referred to is loaded,
+  # and the association no longer holds that record.
+  var moved = db.model(Post).include('author').find(engines.id)
+  assert moved.author.name == 'Ada'
+
+  moved.author_id = grace.id
+  moved.save(db)
+
+  assert moved.author_id == grace.id
+  assert moved.author == nil
+  assert db.model(Post).find(engines.id).author_id == grace.id
+  assert moved.load(db, 'author').name == 'Grace'
+
+  moved.author_id = nil
+  moved.save(db)
+
+  assert moved.author == nil
+  assert db.model(Post).find(engines.id).author_id == nil
+
+  # An assigned record still sets the key, and stays loaded when another
+  # column is saved.
+  moved.author = grace
+  moved.save(db)
+  moved.author = ada
+  moved.save(db)
+
+  assert db.model(Post).find(engines.id).author_id == ada.id
+
+  moved.title = 'Motors'
+  moved.save(db)
+  moved.title = 'Engines'
+  moved.save(db)
+
+  assert moved.author == ada
+  assert db.model(Post).find(engines.id).author_id == ada.id
+
+  # A key the checks refused is still the one saved once they pass.
+  moved.author_id = grace.id
+  moved.title = ''
+
+  assert raises(@() {
+    moved.save(db)
+  }, RecordInvalid)
+
+  moved.title = 'Engines'
+  moved.save(db)
+
+  assert db.model(Post).find(engines.id).author_id == grace.id
+
+  moved.author_id = ada.id
+  moved.save(db)
+
+  assert db.model(Post).find(engines.id).author_id == ada.id
+
   db.model(Post).create({ title: 'Looms', author_id: ada.id })
   db.model(Post).create({ title: 'Bugs', author_id: grace.id })
   db.model(Post).create({ title: 'Nobody' })
@@ -957,6 +1011,15 @@ def portable(db) {
   })
 
   assert db.model(Author).count() == 2
+
+  # A changed key is saved although the author is loaded.
+  var mary = db.model(Author).create({ name: 'Mary' })
+
+  stored.author_id = mary.id
+  stored.save(db)
+
+  assert stored.author == nil
+  assert db.model(Post).find(post.id).author_id == mary.id
 
   for table in [
     'label_post',
