@@ -231,28 +231,6 @@ def _hex_to_int(s) {
   return result
 }
 
-# Converts a codepoint integer to a UTF-8 string.
-def _codepoint_to_str(cp) {
-  if cp < 0x80 {
-    return cp.chr()
-  }
-
-  if cp < 0x800 {
-    return (0xc0 | (cp >> 6)).chr() + (0x80 | (cp & 0x3f)).chr()
-  }
-
-  if cp < 0x10000 {
-    return (0xe0 | (cp >> 12)).chr() +
-        (0x80 | ((cp >> 6) & 0x3f)).chr() +
-        (0x80 | (cp & 0x3f)).chr()
-  }
-
-  return (0xf0 | (cp >> 18)).chr() +
-      (0x80 | ((cp >> 12) & 0x3f)).chr() +
-      (0x80 | ((cp >> 6) & 0x3f)).chr() +
-      (0x80 | (cp & 0x3f)).chr()
-}
-
 # Core Schema scalar type resolution.
 # Returns the resolved Zuri value for a plain scalar string.
 def _resolve_scalar(s) {
@@ -1034,21 +1012,21 @@ class _Parser {
           self._sc.advance()
           var hex = self._sc.peek(0) + self._sc.peek(1)
           self._sc.skip(2)
-          result += _codepoint_to_str(_hex_to_int(hex))
+          result += _hex_to_int(hex).chr()
         } else if esc == 'u' {
           self._sc.advance()
           var hex = ''
           iter var i = 0; i < 4; i++ {
             hex += self._sc.advance()
           }
-          result += _codepoint_to_str(_hex_to_int(hex))
+          result += _hex_to_int(hex).chr()
         } else if esc == 'U' {
           self._sc.advance()
           var hex = ''
           iter var i = 0; i < 8; i++ {
             hex += self._sc.advance()
           }
-          result += _codepoint_to_str(_hex_to_int(hex))
+          result += _hex_to_int(hex).chr()
         } else if esc == '\n' {
           # Escaped line break: fold: skip the newline and leading spaces.
           self._sc.advance()
@@ -1201,12 +1179,10 @@ class _Parser {
             result += '\n'
           }
         } else {
-          # Skip leading spaces of the continuation line (indentation, not content).
-          while self._sc.peek() == ' ' or self._sc.peek() == '\t' {
-            self._sc.advance()
-          }
           space_buf = ' '
         }
+
+        self._sc.skip_spaces()
         continue
       }
 
@@ -1282,7 +1258,7 @@ class _Parser {
       } else if ch == '+' {
         chomp = _CHOMP_KEEP
         self._sc.advance()
-      } else if ch.ord() >= 49 and ch.ord() <= 57 { # '1'-'9'
+      } else if ch != '' and ch.ord() >= 49 and ch.ord() <= 57 { # '1'-'9'
         explicit_indent = ch.ord() - 48
         self._sc.advance()
       } else {
@@ -1344,8 +1320,11 @@ class _Parser {
         idx++
       }
 
-      # Blank line (only spaces then newline).
-      if idx < self._sc.len and self._sc.src[idx] == '\n' {
+      # Blank line (only spaces then newline). Spaces beyond the indentation
+      # of the block are content.
+      if idx < self._sc.len and
+          self._sc.src[idx] == '\n' and
+          line_indent <= block_indent {
         self._sc.skip(idx - self._sc.pos())
         self._sc.consume_newline()
         lines.append({ text: '', blank: true })
@@ -1378,45 +1357,44 @@ class _Parser {
         result += ln.text + '\n'
       }
     } else {
-      # Folded: newlines between non-blank lines fold to spaces;
-      # blank lines produce a literal newline; leading newline before first
-      # non-blank line is preserved.
-      var keep_blanks = chomp != _CHOMP_KEEP, len = lines.length()
+      # Folded: a newline between two lines becomes a space, and blank
+      # lines between them become one newline each. Newlines around lines
+      # that are indented further are kept.
+      var last = nil
+      var blanks = 0
 
-      iter var i = 0; i < len; i++ {
-        var ln = lines[i]
+      for ln in lines {
         if ln.blank {
-          result += '\n'
-        } else {
-          result += ln.text
-
-          # Determine what follows this non-blank line.
-          if i < len - 1 {
-            if lines[i + 1].blank {
-              # Blank follows: the newline will be added by the blank entry.
-              result += '\n'
-
-              if keep_blanks {
-                # Skip blank lines but preserve their newlines.
-                i++
-              }
-            } else {
-              # Non-blank follows: fold to space.
-              result += ' '
-            }
-          } else {
-            # Last line.
-            result += '\n'
-          }
+          blanks++
+          continue
         }
+
+        var is_deeper = ln.text[0] == ' ' or ln.text[0] == '\t'
+
+        if last == nil {
+          result += '\n' * blanks
+        } else if last.is_deeper or is_deeper {
+          result += '\n' * (blanks + 1)
+        } else {
+          result += blanks == 0 ? ' ' : '\n' * blanks
+        }
+
+        result += ln.text
+        last = { is_deeper }
+        blanks = 0
       }
+
+      result += '\n' * (last == nil ? blanks : blanks + 1)
     }
 
     # Apply chomping.
-    if chomp == _CHOMP_STRIP {
+    if chomp != _CHOMP_KEEP {
       result = result.replace('/\n+$/', '')
-    } else if chomp == _CHOMP_CLIP {
-      result = result.replace('/\n+$/', '') + '\n'
+
+      # Without any content, there's no newline to keep.
+      if chomp == _CHOMP_CLIP and !result.is_empty() {
+        result += '\n'
+      }
     }
     # CHOMP_KEEP: preserve all trailing newlines already in result.
 
@@ -1457,6 +1435,7 @@ class _Parser {
       }
 
       self._sc.advance() # '-'
+      self._sc.skip_inline_ws()
 
       if self._sc.peek() == '\n' or self._sc.at_end() {
         # Dash with no inline content. The item is nil unless the next
@@ -1476,13 +1455,7 @@ class _Parser {
           }
         }
       } else {
-        self._sc.skip_spaces()
-        if self._sc.peek() == '\n' or self._sc.at_end() {
-          items.append(nil)
-        } else {
-          var item = self._parse_node(seq_indent + 1, false)
-          items.append(item)
-        }
+        items.append(self._parse_node(seq_indent + 1, false))
       }
 
       # Consume trailing whitespace/comments on the value line.
@@ -1491,6 +1464,15 @@ class _Parser {
     }
 
     return items
+  }
+
+  # Is the current position the '-' of a block sequence entry?
+  _at_entry() {
+    if self._sc.peek() != '-' {
+      return false
+    }
+    var nx = self._sc.peek(1)
+    return _is_ws(nx) or nx == '\n' or nx == ''
   }
 
   # Parse a block mapping.
@@ -1551,17 +1533,22 @@ class _Parser {
         self._sc.advance()
       }
 
-      self._sc.skip_spaces()
+      # A comment isn't a value.
+      self._sc.skip_inline_ws()
 
       # Value on the same line or next indented block.
       if self._sc.peek() == '\n' or self._sc.at_end() {
         self._sc.consume_newline()
         self._skip_ws_and_comments()
 
-        # Next line may start a nested block.
+        # Next line may start a nested block. The entries of a sequence
+        # can be at the indentation of the key itself, because the dash
+        # counts as part of their indentation.
         var next_col = self._sc.col() - 1
         if next_col > map_indent {
           val = self._parse_node(map_indent + 1, false)
+        } else if next_col == map_indent and self._at_entry() {
+          val = self._parse_block_sequence(map_indent, nil)
         } else {
           val = nil
         }

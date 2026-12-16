@@ -1098,6 +1098,214 @@ _ok_raises(
 )
 
 # ===========================================================================
+# Files as people write them
+#
+# The expected values are the ones of libyaml.
+# ===========================================================================
+
+_begin('Comments, indentation and folding as in real files')
+
+_ok(
+  'a sequence at the indentation of its key',
+  yaml.parse(
+    'on:\n' +
+        '  push:\n' +
+        '    branches:\n' +
+        '    - main\n' +
+        '    - dev\n' +
+        'jobs:\n' +
+        '- one\n' +
+        '- two\n' +
+        'last: 1\n',
+  ),
+  {
+    'on': {
+      push: {
+        branches: ['main', 'dev'],
+      },
+    },
+    jobs: ['one', 'two'],
+    last: 1,
+  },
+)
+
+_ok(
+  'a sequence of mappings at the indentation of its key',
+  yaml.parse(
+    'steps:\n' + '- name: a\n' + '  run: b\n' + '- name: c\n' + 'after: d\n',
+  ),
+  {
+    steps: [
+      { name: 'a', 'run': 'b' },
+      { name: 'c' },
+    ],
+    after: 'd',
+  },
+)
+
+_ok(
+  'a nested mapping after a sequence at the same indentation',
+  yaml.parse('a:\n' + '- b:\n' + '  - c\n' + '  - d\n' + '- e\n' + 'f: g\n'),
+  {
+    a: [
+      {
+        b: ['c', 'd'],
+      },
+      'e',
+    ],
+    f: 'g',
+  },
+)
+
+_ok(
+  'a comment after the colon of a key',
+  yaml.parse(
+    'jobs: # all of them\n' +
+        '  build: # the first\n' +
+        '    runs-on: x\n' +
+        'empty: # nothing\n' +
+        'last: 1\n',
+  ),
+  {
+    jobs: {
+      build: { 'runs-on': 'x' },
+    },
+    empty: nil,
+    last: 1,
+  },
+)
+
+_ok(
+  'a comment after the dash of an entry',
+  yaml.parse('- # first\n' + '  a: 1\n' + '- # second\n' + '- 3\n'),
+  [
+    { a: 1 },
+    nil,
+    3,
+  ],
+)
+
+_ok(
+  'a comment between a key and its sequence',
+  yaml.parse(
+    'list:\n' + '  # why\n' + '  - a\n' + '\n' + '  # more\n' + '  - b\n',
+  ),
+  {
+    list: ['a', 'b'],
+  },
+)
+
+_ok(
+  'escaped characters in double quotes',
+  yaml.parse('a: "\\u00fc \\xe9 \\u4e2d \\U0001F600 \\t|"\n'),
+  { a: 'ü é 中 😀 \t|' },
+)
+
+_ok(
+  'a plain scalar over several lines with a blank one',
+  yaml.parse(
+    'a: first\n' +
+        '  second\n' +
+        '\n' +
+        '  third\n' +
+        '     fourth\n' +
+        'b: 2\n',
+  ),
+  { a: 'first second\nthird fourth', b: 2 },
+)
+
+_ok(
+  'a literal block with deeper blank lines',
+  yaml.parse('a: |\n' + '  one\n' + '    \n' + '  two\n'),
+  { a: 'one\n  \ntwo\n' },
+)
+
+_ok(
+  'a literal block with deeper lines',
+  yaml.parse(
+    'a: |\n' +
+        '  if x\n' +
+        '    then\n' +
+        '\n' +
+        '    else\n' +
+        '  end\n' +
+        'b: 1\n',
+  ),
+  { a: 'if x\n  then\n\n  else\nend\n', b: 1 },
+)
+
+_ok(
+  'a literal block that keeps its end',
+  yaml.parse('a: |+\n' + '  one\n' + '\n' + '\n' + 'b: 1\n'),
+  { a: 'one\n\n\n', b: 1 },
+)
+
+_ok(
+  'a literal block without its end',
+  yaml.parse('a: |-\n' + '  one\n' + '\n' + '\n' + 'b: 1\n'),
+  { a: 'one', b: 1 },
+)
+
+_ok(
+  'a folded block',
+  yaml.parse(
+    'a: >\n' +
+        '  one\n' +
+        '  two\n' +
+        '\n' +
+        '  three\n' +
+        '\n' +
+        '\n' +
+        '  four\n',
+  ),
+  { a: 'one two\nthree\n\nfour\n' },
+)
+
+_ok(
+  'a folded block with deeper lines',
+  yaml.parse(
+    'a: >\n' +
+        '  one\n' +
+        '  two\n' +
+        '    - x\n' +
+        '    - y\n' +
+        '\n' +
+        '    - z\n' +
+        '\n' +
+        '  three\n' +
+        '  four\n',
+  ),
+  { a: 'one two\n  - x\n  - y\n\n  - z\n\nthree four\n' },
+)
+
+_ok(
+  'a folded block that keeps its end',
+  yaml.parse('a: >+\n' + '  one\n' + '  two\n' + '\n' + '\n' + 'b: 1\n'),
+  { a: 'one two\n\n\n', b: 1 },
+)
+
+_ok(
+  'a folded block without its end',
+  yaml.parse('a: >-\n' + '\n' + '  one\n' + '  two\n' + '\n' + 'b: 1\n'),
+  { a: '\none two', b: 1 },
+)
+
+_ok('an empty literal block', yaml.parse('a: |\n' + 'b: 1\n'), { a: '', b: 1 })
+
+_ok('an empty literal block at the end', yaml.parse('a: |'), { a: '' })
+
+_ok('an empty folded block', yaml.parse('a: >\n' + '\n' + 'b: 1\n'), {
+  a: '',
+  b: 1,
+})
+
+_ok(
+  'an explicit indentation',
+  yaml.parse('a: |2\n' + '    one\n' + '  two\n'),
+  { a: '  one\ntwo\n' },
+)
+
+# ===========================================================================
 # Summary
 # ===========================================================================
 
