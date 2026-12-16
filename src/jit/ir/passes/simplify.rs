@@ -275,8 +275,8 @@ fn number_value(f: &mut Func, b: BlockId, pos: &mut usize, x: Number) -> ValueId
 
 /// The answer to `x cmp y` on integers, when their ranges leave only one.
 fn decided(f: &Func, cmp: Cmp, x: ValueId, y: ValueId) -> Option<bool> {
-  let (xl, xh) = ints::range(f, x)?;
-  let (yl, yh) = ints::range(f, y)?;
+  let (xl, xh) = ints::unchecked_range(f, x)?;
+  let (yl, yh) = ints::unchecked_range(f, y)?;
   match cmp {
     Cmp::Lt if xh < yl => Some(true),
     Cmp::Lt if xl >= yh => Some(false),

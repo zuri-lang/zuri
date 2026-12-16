@@ -1,0 +1,144 @@
+# `%` and `//` answer with NaN or an infinity when the divisor is zero. Neither
+# equals an integer nor works as an index, also in a function that only saw
+# other divisors until it was compiled. One with a `catch` is compiled by Kebbi
+# in every mode.
+
+def equal(a, b) {
+  return a % b == 0
+}
+
+def unequal(a, b) {
+  catch {
+    return a % b != 0
+  } as e
+}
+
+def floored(a, b) {
+  catch {
+    return (a - a) // b == 0
+  } as e
+}
+
+def two(a, b) {
+  catch {
+    return a % b == (a + 1) % b
+  } as e
+}
+
+def read(a, b) {
+  var l = [1, 2, 3, 4, 5, 6, 7, 8]
+
+  catch {
+    return l[a % b]
+  } as e
+
+  return 'raised'
+}
+
+def write(a, b) {
+  var l = [1, 2, 3, 4, 5, 6, 7, 8]
+
+  catch {
+    l[a % b] = 9
+    return '${l}'
+  } as e
+
+  return 'raised'
+}
+
+def inner(a, b) {
+  return a % b
+}
+
+def nested(a, b) {
+  return (a % b) % 5
+}
+
+def inlined(a, b) {
+  catch {
+    return '${inner(a % b, 5)}'
+  } as e
+}
+
+def inlined_twice(a, b) {
+  catch {
+    return '${nested(a, b)}'
+  } as e
+}
+
+def through_list(a, b) {
+  catch {
+    var l = [0, 0]
+    l[0] = a % b
+    return l[0] == 0
+  } as e
+}
+
+def through_literal(a, b) {
+  catch {
+    var l = [a % b, 1]
+    return l[0] == 0
+  } as e
+}
+
+def through_max(a, b) {
+  catch {
+    return (a % b).max(a % b) == 0
+  } as e
+}
+
+def through_loop(a, b) {
+  var last = 0
+  catch {
+    for i in 0..3 {
+      last = a % (b - i + i)
+    }
+    return last == 0
+  } as e
+}
+
+def in_branch(a, b) {
+  catch {
+    var x = 0
+    if a > 2 {
+      x = a % b
+    }
+    return x == 0
+  } as e
+}
+
+def infinite(a, b) {
+  catch {
+    return (a + 1) // b == 1
+  } as e
+}
+
+def negated(a, b) {
+  catch {
+    return -(a % b) == 0
+  } as e
+}
+
+def warm(name, f) {
+  for i in 0..20000 {
+    f(i % 50, i % 7 + 1)
+  }
+
+  echo '${name}: ${f(5, 0)}'
+}
+
+warm('equal', equal)
+warm('unequal', unequal)
+warm('floored', floored)
+warm('two', two)
+warm('read', read)
+warm('write', write)
+warm('inlined', inlined)
+warm('inlined twice', inlined_twice)
+warm('through list', through_list)
+warm('through literal', through_literal)
+warm('through max', through_max)
+warm('through loop', through_loop)
+warm('in branch', in_branch)
+warm('infinite', infinite)
+warm('negated', negated)

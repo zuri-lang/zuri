@@ -1632,6 +1632,7 @@ impl IntFacts {
 fn transfer_int(
   in_int: &RegSet,
   in_list: &RegSet,
+  in_num: &RegSet,
   in_bytes: &RegSet,
   instr: &Instr,
   proto: &ObjFunction,
@@ -1681,20 +1682,20 @@ fn transfer_int(
       out_int.set(dst, imm_is_int && in_int.get(a));
     },
 
-    // A bitwise op's result is a whole number BY DEFINITION of what
-    // the operation means, regardless of whether its operands were
-    // already proven int; exactly the same "it just raised
-    // otherwise, so this holds given execution reached here at all"
-    // reasoning `CheckParamType` relies on below, just for a
-    // different kind of guard.
-    Instr::BitAnd { dst, .. }
-    | Instr::BitOr { dst, .. }
-    | Instr::BitXor { dst, .. }
-    | Instr::BitShl { dst, .. }
-    | Instr::BitShr { dst, .. }
-    | Instr::BitUshr { dst, .. }
-    | Instr::BitNot { dst, .. } => {
-      out_int.set(dst, true);
+    // A bitwise op on two numbers is a whole number, fractional
+    // operands included. On bigints it's a bigint, and on an instance
+    // whatever its operator method returns.
+    Instr::BitAnd { dst, a, b }
+    | Instr::BitOr { dst, a, b }
+    | Instr::BitXor { dst, a, b }
+    | Instr::BitShl { dst, a, b }
+    | Instr::BitShr { dst, a, b }
+    | Instr::BitUshr { dst, a, b } => {
+      let is_num = |r: u8| in_int.get(r) || in_num.get(r);
+      out_int.set(dst, is_num(a) && is_num(b));
+    },
+    Instr::BitNot { dst, src } => {
+      out_int.set(dst, in_int.get(src) || in_num.get(src));
     },
 
     // A parameter checked as EXACTLY `int` (not the wider `number`,
@@ -1921,6 +1922,7 @@ pub fn analyze_int(
         transfer_int(
           &entry[ip],
           &claims,
+          &elem[ip].num,
           bytes_facts.entry_set(ip),
           &code[ip],
           proto,
@@ -1975,6 +1977,7 @@ pub fn analyze_int(
         transfer_int(
           &entry[ip],
           &claims,
+          &elem[ip].num,
           bytes_facts.entry_set(ip),
           &code[ip],
           proto,

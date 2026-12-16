@@ -66,6 +66,15 @@ impl RegBits {
 /// out the bounds can carry a value past 2^53 unnoticed.
 const SPAN_SMALL: f64 = (1u64 << 52) as f64;
 
+/// How far from zero an integer may be for its integer view to stand for
+/// it. The view of 2^63 itself is `i64::MAX`, which no other number has.
+const SPAN_I64: f64 = (1u64 << 63) as f64;
+
+/// Where a count by steps of up to `SPAN_STEP` ends for good: the doubles
+/// around it are too far apart for such a step to reach the next one.
+const SPAN_COUNT: f64 = (1u64 << 62) as f64;
+const SPAN_STEP: f64 = 256.0;
+
 /// How many times a position's state may change before growing bounds
 /// there are given up as unbounded.
 const SPAN_WIDEN_AFTER: u16 = 8;
@@ -90,15 +99,21 @@ struct SpanTest {
   cmp: SpanCmp,
   lo: f64,
   hi: f64,
+  /// Whether what it was compared against may be NaN.
+  nan: bool,
+  /// The outcome that a NaN in `reg` leads to.
+  nan_when: bool,
 }
 
-/// What `compute_int_small_defs` knows about a register: the bounds of
-/// its value whenever that is a number other than NaN, whether it is
-/// known truthy or falsy, and the comparison it holds the result of.
+/// What `analyze_int_spans` knows about a register: the bounds of
+/// its value whenever that is a number other than NaN, whether it may be
+/// NaN, whether it is known truthy or falsy, and the comparison it holds
+/// the result of. A bound that is infinite is a value it may have.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Span {
   lo: f64,
   hi: f64,
+  nan: bool,
   truth: Option<bool>,
   test: Option<SpanTest>,
 }
@@ -107,6 +122,16 @@ impl Span {
   const ANY: Span = Span {
     lo: f64::NEG_INFINITY,
     hi: f64::INFINITY,
+    nan: true,
+    truth: None,
+    test: None,
+  };
+
+  /// Any integer that the result of a bitwise operator can be.
+  const I64: Span = Span {
+    lo: -SPAN_I64,
+    hi: SPAN_I64,
+    nan: false,
     truth: None,
     test: None,
   };
@@ -118,8 +143,16 @@ impl Span {
     Span {
       lo,
       hi,
+      nan: false,
       truth: None,
       test: None,
+    }
+  }
+
+  fn or_nan(self, nan: bool) -> Span {
+    Span {
+      nan: self.nan || nan,
+      ..self
     }
   }
 
@@ -130,6 +163,8 @@ impl Span {
         cmp,
         lo: bound.lo,
         hi: bound.hi,
+        nan: bound.nan,
+        nan_when: false,
       }),
       ..Span::ANY
     }
@@ -139,6 +174,7 @@ impl Span {
     Span {
       lo: self.lo.min(other.lo),
       hi: self.hi.max(other.hi),
+      nan: self.nan || other.nan,
       truth: if self.truth == other.truth {
         self.truth
       } else {
@@ -152,22 +188,39 @@ impl Span {
     }
   }
 
-  /// Gives up a bound that grew since `old`.
+  /// Gives up a bound that grew since `old`, first to where counting ends.
   fn widen_from(&mut self, old: &Span) {
     if self.lo < old.lo {
-      self.lo = f64::NEG_INFINITY;
+      self.lo = if self.lo >= -SPAN_COUNT {
+        -SPAN_COUNT
+      } else {
+        f64::NEG_INFINITY
+      };
     }
     if self.hi > old.hi {
-      self.hi = f64::INFINITY;
+      self.hi = if self.hi <= SPAN_COUNT {
+        SPAN_COUNT
+      } else {
+        f64::INFINITY
+      };
     }
   }
 
   fn add(self, other: Span) -> Span {
-    Span::range(self.lo + other.lo, self.hi + other.hi)
+    let opposed = (self.lo == f64::NEG_INFINITY && other.hi == f64::INFINITY)
+      || (self.hi == f64::INFINITY && other.lo == f64::NEG_INFINITY);
+    let mut sum = Span::range(self.lo + other.lo, self.hi + other.hi);
+    if (self.within(SPAN_COUNT) && other.within(SPAN_STEP))
+      || (self.within(SPAN_STEP) && other.within(SPAN_COUNT))
+    {
+      sum.lo = sum.lo.max(-SPAN_COUNT);
+      sum.hi = sum.hi.min(SPAN_COUNT);
+    }
+    sum.or_nan(self.nan || other.nan || opposed)
   }
 
   fn neg(self) -> Span {
-    Span::range(-self.hi, -self.lo)
+    Span::range(-self.hi, -self.lo).or_nan(self.nan)
   }
 
   fn mul(self, other: Span) -> Span {
@@ -180,10 +233,63 @@ impl Span {
     if corners.iter().any(|c| c.is_nan()) {
       return Span::ANY;
     }
+    let has_zero = |s: &Span| s.lo <= 0.0 && s.hi >= 0.0;
     Span::range(
       corners.iter().copied().fold(f64::INFINITY, f64::min),
       corners.iter().copied().fold(f64::NEG_INFINITY, f64::max),
     )
+    .or_nan(
+      self.nan
+        || other.nan
+        || (has_zero(&self) && !other.is_bounded())
+        || (has_zero(&other) && !self.is_bounded()),
+    )
+  }
+
+  /// `//` by a divisor that's never zero.
+  fn floor_div(self, divisor: Span) -> Span {
+    if divisor.nan || divisor.lo < 1.0 && divisor.lo != divisor.hi {
+      return Span::ANY;
+    }
+    if divisor.lo == divisor.hi {
+      let k = divisor.lo;
+      if k == 0.0 || !k.is_finite() {
+        return Span::ANY;
+      }
+      let ends = ((self.lo / k).floor(), (self.hi / k).floor());
+      return Span::range(ends.0.min(ends.1), ends.0.max(ends.1)).or_nan(self.nan);
+    }
+    // At least 1, so it only brings the value closer to zero, or to -1.
+    Span::range(self.lo.floor().min(0.0), self.hi.floor().max(0.0))
+      .or_nan(self.nan || (!self.is_bounded() && !divisor.is_bounded()))
+  }
+
+  /// `%`, which takes the sign of what is divided, and is no larger than
+  /// that and no larger than the divisor.
+  fn rem(self, divisor: Span) -> Span {
+    let most = self
+      .lo
+      .abs()
+      .max(self.hi.abs())
+      .min(divisor.lo.abs().max(divisor.hi.abs()));
+    let has_zero = divisor.lo <= 0.0 && divisor.hi >= 0.0;
+    Span::range(
+      if self.lo >= 0.0 { 0.0 } else { -most },
+      if self.hi <= 0.0 { 0.0 } else { most },
+    )
+    .or_nan(self.nan || divisor.nan || has_zero || !self.is_bounded())
+  }
+
+  /// `&`: with a whole number that is never negative, it keeps no more than
+  /// its bits.
+  fn and(self, other: Span) -> Span {
+    let mask = |s: &Span| !s.nan && s.lo >= 0.0 && s.hi < SPAN_I64;
+    match (mask(&self), mask(&other)) {
+      (true, true) => Span::range(0.0, self.hi.min(other.hi)),
+      (true, false) => Span::range(0.0, self.hi),
+      (false, true) => Span::range(0.0, other.hi),
+      (false, false) => Span::I64,
+    }
   }
 
   /// The result of `!` on this value: the opposite truth, and the
@@ -198,23 +304,30 @@ impl Span {
           SpanCmp::Gt => SpanCmp::Le,
           SpanCmp::Ge => SpanCmp::Lt,
         },
+        nan_when: !t.nan_when,
         ..t
       }),
       ..Span::ANY
     }
   }
 
+  fn is_bounded(&self) -> bool {
+    self.lo != f64::NEG_INFINITY && self.hi != f64::INFINITY
+  }
+
+  /// Whether it's a number no further than `limit` from zero.
   fn within(&self, limit: f64) -> bool {
-    self.lo >= -limit && self.hi <= limit
+    !self.nan && self.lo >= -limit && self.hi <= limit
   }
 }
 
 /// `state` along an edge where register `cond` was `truth`, or `None`
 /// when the state already says it never is.
 ///
-/// A comparison that came out false says its opposite holds. For a NaN
-/// that opposite does not hold either, but bounds describe numbers other
-/// than NaN, so that costs nothing.
+/// A comparison that came out false says its opposite holds, unless one of
+/// the two is NaN. Bounds describe numbers other than NaN, so that costs
+/// nothing for the register itself, but nothing is learned from a NaN it
+/// was compared against. One that came out true rules out NaN.
 fn span_refine(mut state: Vec<Span>, cond: u8, truth: bool) -> Option<Vec<Span>> {
   let c = state[cond as usize];
   if c.truth == Some(!truth) {
@@ -235,6 +348,11 @@ fn span_refine(mut state: Vec<Span>, cond: u8, truth: bool) -> Option<Vec<Span>>
     }
   };
   let r = &mut state[t.reg as usize];
+  if truth != t.nan_when {
+    r.nan = false;
+  } else if t.nan {
+    return Some(state);
+  }
   match cmp {
     SpanCmp::Lt | SpanCmp::Le => r.hi = r.hi.min(t.hi),
     SpanCmp::Gt | SpanCmp::Ge => r.lo = r.lo.max(t.lo),
@@ -1061,8 +1179,10 @@ struct FuncCompiler<'a, 'b> {
   int_tracked: Vec<bool>,
   /// See `compute_int_exact_defs`.
   int_exact_defs: Vec<bool>,
-  /// See `compute_int_small_defs`.
+  /// See `analyze_int_spans`.
   int_small_defs: Vec<bool>,
+  /// See `analyze_int_spans`.
+  int_ranged: Vec<RegBits>,
   /// Registers that some float-path instruction reads or writes, found
   /// by a plain syntactic scan of the bytecode. Purely a budget on how
   /// many `reg_vars_f64` entries are worth materializing: a register
@@ -1919,6 +2039,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
       int_tracked: Vec::new(),
       int_exact_defs: Vec::new(),
       int_small_defs: Vec::new(),
+      int_ranged: Vec::new(),
       f64_tracked: Vec::new(),
       f64_canonical: CanonicalWebs::default(),
       canonical_written: SmallVec::new(),
@@ -2081,6 +2202,32 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
   #[inline]
   fn proven_int(&self, ip: usize, r: u8) -> bool {
     self.int_facts.is_int(ip, r) && self.int_tracked.get(r as usize).copied().unwrap_or(false)
+  }
+
+  /// `proven_int`, and the integer view stands for the number: it's an
+  /// integer no further than 2^63 from zero, and neither NaN nor an
+  /// infinity. Only there do the two compare alike and have the same bits.
+  #[inline]
+  fn proven_exact_int(&self, ip: usize, r: u8) -> bool {
+    self.proven_int(ip, r) && self.in_i64_range(ip, r)
+  }
+
+  #[inline]
+  fn in_i64_range(&self, ip: usize, r: u8) -> bool {
+    self.int_ranged.get(ip).is_some_and(|set| set.get(r))
+  }
+
+  fn is_name(&self, name_const: u16, name: &str) -> bool {
+    let value = self.proto.chunk.constants.get(name_const as usize);
+    value.is_some_and(|v| v.is_string() && v.as_str() == name)
+  }
+
+  /// Whether `guard_snapshot_int_global` checks the global read at `ip`.
+  fn is_int_snapshot(&self, ip: usize, dst: u8, name_const: u16) -> bool {
+    let name = self.proto.chunk.constants.get(name_const as usize);
+    ip + 1 < self.proto.chunk.code.len()
+      && self.int_facts.is_int(ip + 1, dst)
+      && name.is_some_and(|v| v.is_string() && self.global_ints.contains(v.as_str()))
   }
 
   #[inline]
@@ -2467,23 +2614,30 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     self.inline_plan(ip, callee, func, num_args).is_some()
   }
 
-  /// Per instruction, whether the arithmetic result it writes provably
-  /// stays within 2^52 of zero. There its integer view cannot drift from
-  /// the double, so the check `arith_int_view` makes for an exact reader
-  /// is not needed. `i--` counting down from 50 while `i > 0` is the
-  /// shape that matters: the count is bounded by the test that keeps the
-  /// loop going.
+  /// Works out how far from zero numbers can get, for two questions.
   ///
-  /// Ranges come from constants, copies, arithmetic, a remainder by a
-  /// constant and an `&` with a constant, and are narrowed along the way
-  /// a branch on a comparison goes. A range that keeps growing round a
-  /// loop is given up, and a few narrowing passes then take back what
-  /// the tests bound.
-  fn compute_int_small_defs(&self) -> Vec<bool> {
+  /// `int_small_defs` says per instruction whether the arithmetic result
+  /// it writes provably stays within 2^52. There its integer view cannot
+  /// drift from the double, so the check `arith_int_view` makes for an
+  /// exact reader is not needed. `i--` counting down from 50 while
+  /// `i > 0` is the shape that matters: the count is bounded by the test
+  /// that keeps the loop going.
+  ///
+  /// `int_ranged` has the registers that stay within 2^63 and cannot be
+  /// NaN, on entry to each position. See `proven_exact_int`.
+  ///
+  /// Ranges come from constants, copies, arithmetic, the bitwise
+  /// operators, lengths, bytes and the checks of the specialized body on
+  /// its parameters, and are narrowed along the way a branch on a
+  /// comparison goes. A range that keeps growing round a loop is given
+  /// up, and a few narrowing passes then take back what the tests bound.
+  fn analyze_int_spans(&mut self) {
     let code = &self.proto.chunk.code;
     let n = code.len();
-    if !self.int_exact_defs.iter().any(|&e| e) {
-      return vec![false; n];
+    if !self.int_tracked.iter().any(|&t| t) {
+      self.int_small_defs = vec![false; n];
+      self.int_ranged = vec![RegBits::default(); n];
+      return;
     }
     let regs = self.proto.num_registers as usize;
     let succs: Vec<Vec<usize>> = (0..n)
@@ -2492,7 +2646,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     let mut entry: Vec<Option<Vec<Span>>> = vec![None; n];
     if n > 0 {
-      entry[0] = Some(vec![Span::ANY; regs]);
+      entry[0] = Some(self.param_spans(regs));
     }
     let mut changes = vec![0u16; n];
     let mut work: BTreeSet<usize> = BTreeSet::from([0]);
@@ -2543,7 +2697,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
       }
     }
 
-    (0..n)
+    let small = (0..n)
       .map(|ip| {
         if !self.int_exact_defs[ip] {
           return false;
@@ -2557,7 +2711,38 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let out = self.span_transfer(ip, &code[ip], state);
         out[d as usize].within(SPAN_SMALL)
       })
-      .collect()
+      .collect();
+    let ranged = entry
+      .iter()
+      .map(|state| {
+        let mut set = RegBits::default();
+        for (r, span) in state.iter().flatten().enumerate() {
+          set.set(r as u8, span.within(SPAN_I64));
+        }
+        set
+      })
+      .collect();
+    self.int_small_defs = small;
+    self.int_ranged = ranged;
+  }
+
+  /// What is known about the registers when the function starts. The
+  /// specialized body checks that some parameters are integers in `i64`
+  /// range. An on-stack-replacement entry checks registers as they are at
+  /// that point, so only a parameter that is never written counts.
+  fn param_spans(&self, regs: usize) -> Vec<Span> {
+    let mut spans = vec![Span::ANY; regs];
+    if !self.is_specialized_pass {
+      return spans;
+    }
+    let checked = self.speculative_ints.unwrap_or(0);
+    for r in (0..regs.min(64)).filter(|r| checked >> r & 1 != 0 && !self.captured[*r]) {
+      spans[r] = Span::I64;
+    }
+    for d in self.proto.chunk.code.iter().filter_map(typeflow::any_dst) {
+      spans[d as usize] = Span::ANY;
+    }
+    spans
   }
 
   /// The state along each edge out of `ip`, `None` for an edge the
@@ -2675,7 +2860,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
   }
 
-  /// One instruction of `compute_int_small_defs`.
+  /// One instruction of `analyze_int_spans`.
   fn span_transfer(&self, ip: usize, instr: &Instr, state: &[Span]) -> Vec<Span> {
     let mut out = state.to_vec();
     let num = |r: u8| self.proven_numeric(ip, r);
@@ -2742,32 +2927,66 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
           Span::ANY
         },
       )),
-      // The remainder takes the sign of what is divided and stays short
-      // of the divisor's size.
       Instr::Mod { dst, a, b } => Some((
         dst,
-        match self.proven_const(ip, b) {
-          Some(k) if num(a) && k.is_finite() && k != 0.0 => {
-            if state[a as usize].lo >= 0.0 {
-              Span::range(0.0, k.abs())
-            } else {
-              Span::range(-k.abs(), k.abs())
-            }
-          },
-          _ => Span::ANY,
+        if num(a) && num(b) {
+          state[a as usize].rem(state[b as usize])
+        } else {
+          Span::ANY
         },
       )),
-      // Anding with a whole number that is never negative keeps no more
-      // than its bits.
+      Instr::Floor { dst, a, b } => Some((
+        dst,
+        if num(a) && num(b) {
+          state[a as usize].floor_div(state[b as usize])
+        } else {
+          Span::ANY
+        },
+      )),
       Instr::BitAnd { dst, a, b } => Some((
         dst,
-        match (self.proven_const(ip, a), self.proven_const(ip, b)) {
-          (_, Some(k)) | (Some(k), _) if num(a) && num(b) && k >= 0.0 && k.fract() == 0.0 => {
-            Span::range(0.0, k)
-          },
-          _ => Span::ANY,
+        if num(a) && num(b) {
+          state[a as usize].and(state[b as usize])
+        } else {
+          Span::ANY
         },
       )),
+      Instr::BitOr { dst, a, b }
+      | Instr::BitXor { dst, a, b }
+      | Instr::BitShl { dst, a, b }
+      | Instr::BitShr { dst, a, b } => Some((
+        dst,
+        if num(a) && num(b) {
+          Span::I64
+        } else {
+          Span::ANY
+        },
+      )),
+      // It works on 32 bits.
+      Instr::BitUshr { dst, a, b } => Some((
+        dst,
+        if num(a) && num(b) {
+          Span::range(0.0, u32::MAX as f64)
+        } else {
+          Span::ANY
+        },
+      )),
+      Instr::BitNot { dst, src } => Some((dst, if num(src) { Span::I64 } else { Span::ANY })),
+      Instr::GetIndex { dst, obj, .. } if self.proven_bytes(ip, obj) => {
+        Some((dst, Span::range(0.0, 255.0)))
+      },
+      // `guard_snapshot_int_global` checks the value at this instruction.
+      Instr::GetGlobal { dst, name_const } if self.is_int_snapshot(ip, dst, name_const) => {
+        Some((dst, Span::I64))
+      },
+      Instr::Invoke {
+        dst,
+        obj,
+        method_const,
+        num_args: 0,
+      } if self.proven_list(ip, obj) && self.is_name(method_const, "length") => {
+        Some((dst, Span::range(0.0, SPAN_SMALL)))
+      },
       Instr::Lt { dst, a, b } => Some((dst, Span::test(a, SpanCmp::Lt, state[b as usize]))),
       Instr::Le { dst, a, b } => Some((dst, Span::test(a, SpanCmp::Le, state[b as usize]))),
       Instr::Gt { dst, a, b } => Some((dst, Span::test(a, SpanCmp::Gt, state[b as usize]))),
@@ -2899,7 +3118,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     self.f64_tracked = Self::compute_f64_tracked(self.proto);
     self.int_tracked = self.compute_int_tracked();
     self.int_exact_defs = self.compute_int_exact_defs();
-    self.int_small_defs = self.compute_int_small_defs();
+    self.analyze_int_spans();
     // Declared for every register, but only ever defined or used for
     // the tracked ones; an untracked entry is inert.
     self.reg_vars_f64 = (0..num_regs)
@@ -3142,6 +3361,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
       let general_blocks = std::mem::replace(&mut self.blocks, spec_blocks);
       let code_len = self.blocks.len();
       self.is_specialized_pass = true;
+      self.analyze_int_spans();
       self.list_headers.clear();
       self.active_guarded.clear();
       self.active_guarded_classes.clear();
@@ -6594,7 +6814,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
       let src = func + 1 + i;
       let v = self.load_reg(src);
       regs[i as usize] = self.to_f64(v);
-      integral[i as usize] = self.proven_int(ip, src);
+      integral[i as usize] = self.proven_exact_int(ip, src);
       if integral[i as usize] {
         int_view[i as usize] = Some(self.fb.use_var(self.reg_vars_int[src as usize]));
       }
@@ -6814,7 +7034,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
           self.fb.ins().jump(join_block, &[fallback.into()]);
 
           self.fb.switch_to_block(join_block);
-          integral[dst as usize] = integral[a as usize] && integral[b as usize];
+          // NaN for a divisor of zero, which isn't ruled out here.
+          integral[dst as usize] = false;
           // The merge can carry an `fmod` result, so there is no integer
           // value that is valid on both edges.
           int_view[dst as usize] = None;
@@ -7929,13 +8150,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
   /// guard: a global nothing downstream treats as an integer should not
   /// pay for the check.
   fn guard_snapshot_int_global(&mut self, ip: usize, dst: u8, name_const: u16) -> bool {
-    if ip + 1 >= self.proto.chunk.code.len() || !self.int_facts.is_int(ip + 1, dst) {
-      return false;
-    }
-    let Some(name) = self.proto.chunk.constants.get(name_const as usize) else {
-      return false;
-    };
-    if !name.is_string() || !self.global_ints.contains(name.as_str()) {
+    if !self.is_int_snapshot(ip, dst, name_const) {
       return false;
     }
 
@@ -14143,11 +14358,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let const_val = self.proto.chunk.constants[const_idx as usize];
         if const_val.is_number() {
           let num = const_val.as_number();
-          if num.fract() == 0.0
-            && num >= (i64::MIN as f64)
-            && num <= (i64::MAX as f64)
-            && self.int_tracked[dst as usize]
-          {
+          if num.fract() == 0.0 && self.int_tracked[dst as usize] {
             let iv = self.fb.ins().iconst(types::I64, num as i64);
             self.fb.def_var(self.reg_vars_int[dst as usize], iv);
           }
@@ -14209,7 +14420,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let ia = self.fb.use_var(self.reg_vars_int[a as usize]);
             let ib = self.fb.use_var(self.reg_vars_int[b as usize]);
             let f = self.load_reg_f64(dst);
-            let iv = self.arith_int_view(ip, IntOp::Add(ia, ib), f);
+            let iv = self.arith_int_view(ip, IntOp::Add(ia, ib), &[a, b], f);
             self.fb.def_var(self.reg_vars_int[dst as usize], iv);
           }
         } else if self.both_proven_numeric(ip, a, b) {
@@ -14256,7 +14467,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let ia = self.fb.use_var(self.reg_vars_int[a as usize]);
             let ib = self.fb.use_var(self.reg_vars_int[b as usize]);
             let f = self.load_reg_f64(dst);
-            let iv = self.arith_int_view(ip, IntOp::Sub(ia, ib), f);
+            let iv = self.arith_int_view(ip, IntOp::Sub(ia, ib), &[a, b], f);
             self.fb.def_var(self.reg_vars_int[dst as usize], iv);
           }
         } else if self.both_proven_numeric(ip, a, b) {
@@ -14286,7 +14497,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
           if self.int_tracked[dst as usize] {
             let ia = self.fb.use_var(self.reg_vars_int[a as usize]);
             let ib = self.fb.use_var(self.reg_vars_int[b as usize]);
-            let iv = self.arith_int_view(ip, IntOp::Mul(ia, ib), prod);
+            let iv = self.arith_int_view(ip, IntOp::Mul(ia, ib), &[a, b], prod);
             self.fb.def_var(self.reg_vars_int[dst as usize], iv);
           }
         } else if self.both_proven_numeric(ip, a, b) {
@@ -14354,7 +14565,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             fc.fb.ins().floor(q)
           });
         }
-        if self.both_proven_int(ip, a, b) {
+        // The integer view comes from the quotient itself, so it's due
+        // whenever the analysis calls the result an int, whether or not
+        // the operands have a view of their own.
+        if self.int_tracked[dst as usize]
+          && self.int_facts.is_int(ip, a)
+          && self.int_facts.is_int(ip, b)
+        {
           let f = self.load_reg_f64(dst);
           let iv = self.fb.ins().fcvt_to_sint_sat(types::I64, f);
           self.fb.def_var(self.reg_vars_int[dst as usize], iv);
@@ -14629,7 +14846,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         false
       },
       Instr::BitNot { dst, src } => {
-        if self.proven_int(ip, src) {
+        if self.proven_exact_int(ip, src) {
           let i = self.fb.use_var(self.reg_vars_int[src as usize]);
           let i = self.unsaturate(i);
           let inv = self.fb.ins().bnot(i);
@@ -14687,7 +14904,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
           self.store_reg_f64(dst, neg);
           if self.int_tracked[dst as usize] {
             let is = self.fb.use_var(self.reg_vars_int[src as usize]);
-            let iv = self.arith_int_view(ip, IntOp::Neg(is), neg);
+            let iv = self.arith_int_view(ip, IntOp::Neg(is), &[src], neg);
             self.fb.def_var(self.reg_vars_int[dst as usize], iv);
           }
         } else if self.proven_numeric(ip, src) {
@@ -15476,7 +15693,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             count,
             iidx,
             self.proven_numeric(ip, iidx),
-            self.proven_int(ip, iidx),
+            self.proven_exact_int(ip, iidx),
           );
           return false;
         }
@@ -15487,7 +15704,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             obj,
             iidx,
             self.proven_numeric(ip, iidx),
-            self.proven_int(ip, iidx),
+            self.proven_exact_int(ip, iidx),
           );
           return false;
         }
@@ -15515,7 +15732,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             obj,
             iidx,
             self.proven_numeric(ip, iidx),
-            self.proven_int(ip, iidx),
+            self.proven_exact_int(ip, iidx),
           );
           return false;
         }
@@ -15525,7 +15742,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
           obj,
           iidx,
           self.proven_numeric(ip, iidx),
-          self.proven_int(ip, iidx),
+          self.proven_exact_int(ip, iidx),
         );
         false
       },
@@ -15541,7 +15758,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             iidx,
             src,
             self.proven_numeric(ip, iidx),
-            self.proven_int(ip, iidx),
+            self.proven_exact_int(ip, iidx),
           );
           return false;
         }
@@ -15564,7 +15781,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             iidx,
             src,
             self.proven_numeric(ip, iidx),
-            self.proven_int(ip, iidx),
+            self.proven_exact_int(ip, iidx),
           );
           return false;
         }
@@ -15574,7 +15791,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
           iidx,
           src,
           self.proven_numeric(ip, iidx),
-          self.proven_int(ip, iidx),
+          self.proven_exact_int(ip, iidx),
         );
         false
       },
@@ -15698,11 +15915,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
           if self.int_tracked[dst as usize] {
             let ia = self.fb.use_var(self.reg_vars_int[a as usize]);
             let f = self.load_reg_f64(dst);
-            let iv = self.arith_int_view(ip, IntOp::AddImm(ia, imm_val as i64), f);
+            let iv = self.arith_int_view(ip, IntOp::AddImm(ia, imm_val as i64), &[a], f);
             self.fb.def_var(self.reg_vars_int[dst as usize], iv);
           }
         } else if self.proven_numeric(ip, a) {
           self.emit_addimm_proven(dst, a, imm_const);
+          self.convert_int_view(ip, dst, a, imm_val);
         } else {
           self.emit_addimm(dst, a, imm_const);
         }
@@ -15725,12 +15943,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let ia = self.fb.use_var(self.reg_vars_int[a as usize]);
             let f = self.load_reg_f64(dst);
             let step = (imm_val as i64).wrapping_neg();
-            let iv = self.arith_int_view(ip, IntOp::AddImm(ia, step), f);
+            let iv = self.arith_int_view(ip, IntOp::AddImm(ia, step), &[a], f);
             self.fb.def_var(self.reg_vars_int[dst as usize], iv);
           }
         } else if self.proven_numeric(ip, a) {
           self
             .emit_imm_numeric_proven(dst, a, imm_const, |fc, fa, fimm| fc.fb.ins().fsub(fa, fimm));
+          self.convert_int_view(ip, dst, a, imm_val);
         } else {
           self.emit_imm_numeric_guarded(
             dst,
@@ -15757,12 +15976,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
           self.store_reg_f64(dst, prod);
           if self.int_tracked[dst as usize] {
             let ia = self.fb.use_var(self.reg_vars_int[a as usize]);
-            let iv = self.arith_int_view(ip, IntOp::MulImm(ia, imm_val as i64), prod);
+            let iv = self.arith_int_view(ip, IntOp::MulImm(ia, imm_val as i64), &[a], prod);
             self.fb.def_var(self.reg_vars_int[dst as usize], iv);
           }
         } else if self.proven_numeric(ip, a) {
           self
             .emit_imm_numeric_proven(dst, a, imm_const, |fc, fa, fimm| fc.fb.ins().fmul(fa, fimm));
+          self.convert_int_view(ip, dst, a, imm_val);
         } else {
           self.emit_imm_numeric_guarded(
             dst,
@@ -16249,18 +16469,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
   /// `emit_binary_numeric_proven`'s docs.
   fn emit_bitwise_proven(
     &mut self,
-    _ip: usize,
+    ip: usize,
     dst: u8,
     a: u8,
     b: u8,
     exact: bool,
     fast: impl FnOnce(&mut FunctionBuilder, IrValue, IrValue) -> IrValue,
   ) {
-    // A proven int is read straight out of the integer cache: the cache
-    // is filled by wrapping integer arithmetic, which is exactly the
-    // narrowing these operators want. Anything else is narrowed from the
-    // float. The result always fits `i64`, so it can seed the cache.
-    let ia = if self.proven_int(_ip, a) {
+    // An integer that the cache stands for is read straight out of it.
+    // Anything else is narrowed from the float. The result always fits
+    // `i64`, so it can seed the cache.
+    let ia = if self.proven_exact_int(ip, a) {
       let i = self.fb.use_var(self.reg_vars_int[a as usize]);
       self.unsaturate(i)
     } else {
@@ -16268,7 +16487,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
       let fa = self.f64_view(a, va);
       self.emit_narrow_to_i64(fa)
     };
-    let ib = if self.proven_int(_ip, b) {
+    let ib = if self.proven_exact_int(ip, b) {
       let i = self.fb.use_var(self.reg_vars_int[b as usize]);
       self.unsaturate(i)
     } else {
@@ -16390,7 +16609,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
   /// double has rounded, and the view takes the double converted back,
   /// on a cold branch, wherever `compute_int_exact_defs` says a reader
   /// depends on it. Everywhere else the plain wrapping op is enough.
-  fn arith_int_view(&mut self, ip: usize, op: IntOp, f: IrValue) -> IrValue {
+  ///
+  /// The views of `operands` have to stand for their numbers for any of
+  /// that to hold. Where that isn't known, the view is the double
+  /// converted: `i64::MAX` minus `i64::MAX` says nothing about two numbers
+  /// past 2^63, or two infinities.
+  fn arith_int_view(&mut self, ip: usize, op: IntOp, operands: &[u8], f: IrValue) -> IrValue {
+    if !operands.iter().all(|&r| self.in_i64_range(ip, r)) {
+      return self.fb.ins().fcvt_to_sint_sat(types::I64, f);
+    }
     let exact = self.int_exact_defs.get(ip).copied().unwrap_or(true)
       && !self.int_small_defs.get(ip).copied().unwrap_or(false);
     let (ir, overflow) = match op {
@@ -16446,6 +16673,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     self.fb.ins().jump(done, &[rounded.into()]);
     self.fb.switch_to_block(done);
     self.fb.block_params(done)[0]
+  }
+
+  /// Fills the integer view of `a` with an immediate past `i64`, from the
+  /// double in `dst`.
+  fn convert_int_view(&mut self, ip: usize, dst: u8, a: u8, imm: f64) {
+    if self.int_tracked[dst as usize] && self.int_facts.is_int(ip, a) && imm.fract() == 0.0 {
+      let f = self.load_reg_f64(dst);
+      let iv = self.fb.ins().fcvt_to_sint_sat(types::I64, f);
+      self.fb.def_var(self.reg_vars_int[dst as usize], iv);
+    }
   }
 
   fn bitwise_exact_at(&self, ip: usize, instr: &Instr, a: u8, b: u8) -> bool {
@@ -16653,7 +16890,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // are the values themselves and cost it nothing, so the arithmetic
     // feeding a loop condition needs no exactness check of its own.
     let ordered = !matches!(cc, IntCC::Equal | IntCC::NotEqual);
-    let cmp = if self.both_proven_int(ip, a, b) && !ordered {
+    let exact = self.proven_exact_int(ip, a) && self.proven_exact_int(ip, b);
+    let cmp = if exact && !ordered {
       let ia = self.fb.use_var(self.reg_vars_int[a as usize]);
       let ib = self.fb.use_var(self.reg_vars_int[b as usize]);
       self.fb.ins().icmp(cc, ia, ib)
@@ -16924,7 +17162,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
   /// is PROVEN numeric.
   fn emit_imm_eq_proven(&mut self, ip: usize, dst: u8, a: u8, imm_const: u16, want_eq: bool) {
     let imm_val = self.proto.chunk.constants[imm_const as usize].as_number();
-    let bits_num = if self.proven_int(ip, a)
+    let bits_num = if self.proven_exact_int(ip, a)
       && imm_val.fract() == 0.0
       && imm_val >= (i64::MIN as f64)
       && imm_val <= (i64::MAX as f64)

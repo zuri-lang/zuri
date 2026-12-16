@@ -1,0 +1,149 @@
+# Compiled code keeps whole numbers as integers next to the doubles they stand
+# for. Past 2^53 a double skips integers, past 2^63 an integer can't hold the
+# number, and infinity, NaN and bigints have no integer at all. The results have
+# to be those of the interpreter in every case. A function with a `catch` is
+# compiled by Kebbi in every mode, one without it by Bayelsa.
+
+def wide_mask(a) {
+  return (a * 257) & 4294967295
+}
+
+def wide_mask_in_catch(a) {
+  catch {
+    return (a * 257) & 4294967295
+  } as e
+}
+
+def rounds(n) {
+  var h = 5381
+
+  for i in 0..n {
+    h = (h * 1099511628211) & 4503599627370495
+  }
+
+  return h
+}
+
+def rounds_in_catch(n) {
+  catch {
+    var h = 5381
+
+    for i in 0..n {
+      h = (h * 1099511628211) & 4503599627370495
+    }
+
+    return h
+  } as e
+}
+
+def overflow(a) {
+  return a * a - a * a == 0
+}
+
+def overflow_in_catch(a) {
+  catch {
+    return a * a - a * a == 0
+  } as e
+}
+
+def flip(a, b) {
+  return ~(a // b)
+}
+
+def flip_in_catch(a, b) {
+  catch {
+    return ~(a // b)
+  } as e
+}
+
+def both(a, b) {
+  return (a & b) | 1
+}
+
+def both_in_catch(a, b) {
+  catch {
+    return (a & b) | 1
+  } as e
+
+  return 'raised'
+}
+
+def is_one(a, b) {
+  return (a & b) == 1
+}
+
+def is_one_in_catch(a, b) {
+  catch {
+    return (a & b) == 1
+  } as e
+}
+
+def pick(a, b) {
+  return [10, 20, 30][a & b]
+}
+
+def pick_in_catch(a, b) {
+  catch {
+    return [10, 20, 30][a & b]
+  } as e
+
+  return 'raised'
+}
+
+def is_edge(a) {
+  return 9007199254740992 - (a & 1) == 9007199254740992
+}
+
+def is_not_edge(a) {
+  return 9007199254740992 - (a & 1) != 9007199254740992
+}
+
+def is_past_edge(a) {
+  return -9007199254740992 - a < -9007199254740992
+}
+
+def tried(fn) {
+  catch {
+    return fn()
+  } as e
+
+  return 'raised'
+}
+
+for i in 0..20000 {
+  var small = i % 9
+
+  wide_mask(i)
+  wide_mask_in_catch(i)
+  rounds(small)
+  rounds_in_catch(small)
+  overflow(i)
+  overflow_in_catch(i)
+  flip(i, 3)
+  flip_in_catch(i, 3)
+  both(i, 1)
+  both_in_catch(i, 1)
+  is_one(i, 1)
+  is_one_in_catch(i, 1)
+  pick(i, 1)
+  pick_in_catch(i, 1)
+  is_edge(1)
+  is_not_edge(1)
+  is_past_edge(-small)
+}
+
+var wide = 9007199254740994
+
+echo [wide_mask(wide), wide_mask_in_catch(wide)]
+echo [wide_mask(2 ** 62), wide_mask_in_catch(2 ** 62)]
+echo [wide_mask(2 ** 70), wide_mask_in_catch(2 ** 70)]
+echo [rounds(1), rounds_in_catch(1)]
+echo [rounds(40), rounds_in_catch(40)]
+echo [rounds(5000), rounds_in_catch(5000)]
+echo [overflow(1e200), overflow_in_catch(1e200)]
+echo [flip(5, 0), flip_in_catch(5, 0)]
+echo [flip(0, 0), flip_in_catch(0, 0)]
+echo [tried(@() => both(3n, 1n)), both_in_catch(3n, 1n)]
+echo [is_one(3n, 1n), is_one_in_catch(3n, 1n)]
+echo [tried(@() => pick(3n, 1n)), pick_in_catch(3n, 1n)]
+echo [is_edge(0), is_not_edge(0), is_past_edge(2)]
