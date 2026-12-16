@@ -1,0 +1,126 @@
+/**
+ * test_http_small_pool.zu
+ *
+ * `http.serve()` in an isolate, where it holds a thread of the pool itself,
+ * with few other threads to run on.
+ *
+ * The size of the pool is fixed once it's in use, so each case runs in a
+ * process of its own, which is this file with the name of the case as its
+ * argument.
+ */
+
+import isolate
+import json
+import os
+import .http_transfer_app
+import .http_transfer_peer { Peer, Session }
+
+def start(options) {
+  var channel = isolate.channel(1)
+  var task = isolate.spawn(http_transfer_app.serve, channel, options)
+
+  return [task, channel]
+}
+
+# Checks that the server works, transfers and publishing included, and stops
+# it.
+def use(server) {
+  var address = server[1].recv(60)
+  var upload = Peer.dial(address)
+
+  upload.ask('PUT', '/files/one', ['Content-Length: 5'])
+  upload.send('hello')
+  assert json.decode(upload.response().body.to_string()).total == 5,
+      'an upload arrives'
+
+  var listener = Session.dial(address)
+  var news = listener.ask('GET', '/news', nil, true)
+
+  while listener.replies[news].status == nil {
+    listener.step()
+  }
+
+  upload.ask('PUT', '/announce', ['Content-Length: 5'])
+  upload.send('hello')
+  assert upload.response().body.to_string() == 'announced', 'it is sent'
+
+  while listener.replies[news].body.length() == 0 {
+    listener.step()
+  }
+
+  assert listener.replies[news].body.to_string() == 'data: hello\n\n',
+      'what is published arrives'
+  listener.close()
+
+  upload.ask('GET', '/quit')
+  upload.response()
+  upload.close()
+  server[0].join(60)
+}
+
+# What `http.serve()` says when it can't run.
+def refusal(options) {
+  catch {
+    start(options)[0].join(60)
+  } as error {
+    return error.message
+  }
+
+  return ''
+}
+
+def wait(channel) {
+  channel.recv()
+}
+
+def run_case(name: string) {
+  if name == 'a pool of two runs one worker, which serves transfers' {
+    isolate.configure(2)
+    use(start({ workers: 1 }))
+  } else if name == 'a pool of three has room for one transfer' {
+    isolate.configure(3)
+    use(start({ workers: 1 }))
+  } else if name == 'threads that other isolates hold are not counted on' {
+    isolate.configure(4)
+
+    var channel = isolate.channel()
+    var others = [isolate.spawn(wait, channel), isolate.spawn(wait, channel)]
+
+    use(start({ workers: 1 }))
+    channel.close()
+
+    for other in others {
+      other.join(60)
+    }
+  } else if name == 'two workers and their relay need a pool of four' {
+    isolate.configure(4)
+    assert refusal({ workers: 3 }).contains('needs 5 isolate pool threads'),
+        'three workers need a thread more than there are'
+    use(start({ workers: 2 }))
+  } else {
+    isolate.configure(4)
+    assert refusal({ workers: 1, transfers: 3 })
+        .contains('they need 5 isolate pool threads'),
+        'a number of transfers without room for them is an error'
+    use(start({ workers: 1, transfers: 2 }))
+  }
+}
+
+if os.args.length() > 2 {
+  run_case(os.args[2])
+  os.exit(0)
+}
+
+for name in [
+  'a pool of two runs one worker, which serves transfers',
+  'a pool of three has room for one transfer',
+  'threads that other isolates hold are not counted on',
+  'two workers and their relay need a pool of four',
+  'a number of transfers has to fit into the pool',
+] {
+  var child = os.spawn(os.exe_path, ['run', __file__, name])
+  var code = child.wait(120000)
+
+  assert code == 0, '${name}: ${child.read_stderr().to_string()}'
+  echo '  [PASS] ' + name
+}

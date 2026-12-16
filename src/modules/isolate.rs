@@ -45,6 +45,7 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
       "started_count",
       native(vm, "started_count", 0, false, started_count),
     ),
+    ("is_isolate", native(vm, "is_isolate", 0, false, is_isolate)),
     (
       "is_shutdown",
       native(vm, "is_shutdown", 0, false, is_shutdown),
@@ -253,6 +254,13 @@ fn active_count(ctx: &mut ZuriContext) -> Result<Value, String> {
 fn queued_count(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_arg_count!(ctx, 0);
   Ok(Value::number(pool::queued_count() as f64))
+}
+
+/// Whether the caller runs on a thread of the pool, which it then holds
+/// for as long as it runs.
+fn is_isolate(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_arg_count!(ctx, 0);
+  Ok(Value::bool(pool::in_isolate_context()))
 }
 
 fn is_shutdown(ctx: &mut ZuriContext) -> Result<Value, String> {

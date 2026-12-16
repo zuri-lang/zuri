@@ -1475,6 +1475,13 @@ Two options of `http.serve()` decide how many there can be:
 | `transfers` | `16` | How many transfers run at once. With `0`, they run on the workers. |
 | `max_waiting_transfers` | Same as `transfers` | How many more can wait for their turn |
 
+Each transfer that runs uses a thread of the isolate pool. If your program
+has used an isolate before it calls `http.serve()`, the pool already has a
+fixed size, and the default is at most the number of threads left in it. If
+none are left, transfers run on the workers. To make room for them, call
+[`isolate.configure()`](ch11-00-isolates.md#why-the-pool-size-matters) at the
+start of the program.
+
 A transfer past both limits gets a `503` with a `Retry-After` header.
 `server.busy()` sets a handler that writes the rest of that response:
 

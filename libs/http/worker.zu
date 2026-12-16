@@ -26,6 +26,7 @@ import .server { HttpServer }
 import .transfer
 
 import isolate
+import _isolate
 import net
 import os
 
@@ -429,8 +430,9 @@ def _admit_waiting(loop, connections) {
  * routes by calling `setup`.
  *
  * @note Each worker uses a thread from the isolate pool for as long as
- *    the server runs, and so does one more isolate, which passes what
- *    `HttpServer.publish()` sends on to every worker. If `serve()` is
+ *    the server runs. With more than one worker, so does the isolate that
+ *    passes what `HttpServer.publish()` sends on to every worker, and so
+ *    does `serve()` itself when it's called in an isolate. If `serve()` is
  *    the first thing in the process to use an isolate, it sizes the
  *    pool accordingly. Otherwise, the pool's size is already fixed,
  *    because something else has already spawned an isolate, so
@@ -453,7 +455,9 @@ def _admit_waiting(loop, connections) {
  * to do. `max_waiting_transfers` is how many more can wait their turn. Any
  * past that get the response `HttpServer.busy()` decides. With `transfers`
  * set to `0`, they run on the workers, where each one holds up the other
- * connections of its worker.
+ * connections of its worker. Without the option, there are at most as many
+ * as the pool has threads to spare when the server starts, which can be
+ * none.
  *
  * The socket is bound first, so a port that's already in use fails at
  * once. Connections aren't accepted until every worker has run `setup`,
@@ -553,7 +557,8 @@ def serve(setup, options: ?dict) {
 
   # Each worker occupies an isolate pool thread for the whole life of
   # the server: `worker_main` blocks on the channel and never returns.
-  # So does the relay that passes published messages between them.
+  # So does the relay that passes published messages between several
+  # workers, and so does this function in an isolate of its own.
   # The pool is a fixed number of threads, so a server sized to the
   # machine's cores claims every one of them, and anything else the
   # application later spawns is queued behind tasks that never finish.
@@ -563,7 +568,9 @@ def serve(setup, options: ?dict) {
   # effect when `serve()` is the first thing to touch it - the usual
   # case for a server process. When it is not, the check below turns
   # what would have been a hang into something that says so.
-  var threads = workers + 1
+  var is_relayed = workers > 1
+  var own = _isolate.is_isolate() ? 1 : 0
+  var threads = workers + (is_relayed ? 1 : 0) + own
 
   catch {
     isolate.configure(threads + most + _POOL_HEADROOM)
@@ -573,34 +580,42 @@ def serve(setup, options: ?dict) {
 
   if available < threads {
     raise HttpError(
-      'cannot run ${workers} workers: with the relay between them they need ' +
-          '${threads} isolate pool threads, and the pool has only ${available}. ' +
+      'cannot run ${workers} workers: the server needs ${threads} isolate ' +
+          'pool threads in all, and the pool has only ${available}. ' +
           'Call isolate.configure(${threads + _POOL_HEADROOM}) before anything ' +
           'else uses an isolate, or ask for fewer workers.',
     )
   }
 
   # In a pool someone else has sized, transfers make do with what's left,
-  # unless they asked for a number.
-  if threads + most > available {
-    if asked != nil {
-      raise HttpError(
-        'cannot run ${most} transfers beside ${workers} workers: together ' +
-            'they need ${threads + most} isolate pool threads, and the pool ' +
-            'has only ${available}. Call isolate.configure(${threads + most + _POOL_HEADROOM}) ' +
-            'before anything else uses an isolate, or ask for fewer.',
-      )
-    }
+  # unless they asked for a number. With nothing left, the workers serve
+  # them. What else is running or waiting in the pool may never end.
+  var others = (isolate.active_count() + isolate.queued_count() - own).max(0)
 
-    most = available - threads
+  if asked == nil {
+    most = most.min(available - threads - others).max(0)
+  } else if threads + most > available {
+    raise HttpError(
+      'cannot run ${most} transfers beside ${workers} workers: together ' +
+          'they need ${threads + most} isolate pool threads, and the pool ' +
+          'has only ${available}. Call isolate.configure(${threads + most + _POOL_HEADROOM}) ' +
+          'before anything else uses an isolate, or ask for fewer.',
+    )
   }
 
   var connections = isolate.channel(backlog)
   var halt = isolate.channel()
-  var relay = isolate.channel()
   var ready = isolate.channel()
   var started = isolate.channel()
   var away = isolate.channel()
+  var inboxes = []
+
+  iter var i = 0; i < workers; i++ {
+    inboxes.append(isolate.channel())
+  }
+
+  # What a single worker publishes only has to reach its own inbox.
+  var relay = is_relayed ? isolate.channel() : inboxes[0]
   var transfers = _Transfers(most, away, started, @(patience) {
     return isolate.spawn(
       transfer_main,
@@ -614,12 +629,7 @@ def serve(setup, options: ?dict) {
       patience,
     )
   })
-  var inboxes = []
   var pool = []
-
-  iter var i = 0; i < workers; i++ {
-    inboxes.append(isolate.channel())
-  }
 
   iter var i = 0; i < workers; i++ {
     pool.append(
@@ -640,7 +650,18 @@ def serve(setup, options: ?dict) {
 
   # Started after the workers, so it never stands in their way while
   # they start up.
-  var relaying = isolate.spawn(relay_main, relay, inboxes)
+  var relaying = is_relayed ? isolate.spawn(relay_main, relay, inboxes) : nil
+
+  # Ends the relay, once nothing more will be published.
+  var stop_relay = @() {
+    relay.close()
+
+    if relaying != nil {
+      catch {
+        relaying.join()
+      }
+    }
+  }
 
   # Nothing is accepted, and `on_ready` isn't called, until every worker
   # has run `setup`. Connections that arrive in the meantime wait in the
@@ -667,11 +688,7 @@ def serve(setup, options: ?dict) {
       }
     }
 
-    relay.close()
-
-    catch {
-      relaying.join()
-    }
+    stop_relay()
 
     catch {
       listener.close()
@@ -734,12 +751,7 @@ def serve(setup, options: ?dict) {
 
   _close_waiting(connections)
 
-  # Every worker has finished, so nothing more will be published.
-  relay.close()
-
-  catch {
-    relaying.join()
-  }
+  stop_relay()
 
   catch {
     listener.close()

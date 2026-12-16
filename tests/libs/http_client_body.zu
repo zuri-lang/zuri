@@ -15,6 +15,8 @@ import .http_listen_app
 
 var _passed = 0
 
+isolate.configure(8)
+
 def ok(label) {
   _passed++
   echo '  [PASS] ' + label
@@ -79,7 +81,7 @@ for version in ['1.1', '2'] {
         ? { cert_chain: http_listen_app.CERT, private_key: http_listen_app.KEY }
         : {},
   )
-  var address = channel.recv(30000)
+  var address = channel.recv(60)
   var client = http.HttpClient('${is_secure ? "https" : "http"}://${address}', {
     verify: false,
   })
