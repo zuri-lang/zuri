@@ -18,13 +18,13 @@ import html
 import http.csrf
 import json
 import os
+import semver
 import url
 import wire
 
 import .._shared.fsx
 import .._shared.manifest { DEFAULT_REGISTRY }
 import .._shared.names
-import .._shared.semver
 import .context { fail, iso }
 import .highlight
 import .markup

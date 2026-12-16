@@ -13,11 +13,11 @@
  */
 
 import args
+import semver
 
 import .._shared.cli
 import .._shared.errors { UsageError, run }
 import .._shared.names
-import .._shared.semver
 
 def parser() {
   var parser = args.Parser('zuri yank', true)

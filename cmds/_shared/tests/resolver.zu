@@ -1,10 +1,10 @@
 # Choosing versions: the highest that works, backing out of choices
 # that lead nowhere, and saying why when nothing works.
 
+import semver
 import test { * }
 
 import ..resolver { SolveError, solve }
-import ..semver
 
 # A registry in memory: name -> version -> dependencies.
 class Catalog {

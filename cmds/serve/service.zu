@@ -13,6 +13,7 @@ import crypto
 import io
 import json
 import os
+import semver
 import toml
 import url
 
@@ -21,7 +22,6 @@ import .._shared.fsx
 import .._shared.manifest as manifest_module
 import .._shared.names
 import .._shared.paths
-import .._shared.semver
 import ..doc.build as doc_build
 import ..doc.config as doc_config
 import ..doc.reference

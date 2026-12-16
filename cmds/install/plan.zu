@@ -7,12 +7,12 @@
 
 import args
 import os
+import semver
 
 import .._shared.cli
 import .._shared.errors { UsageError }
 import .._shared.manifest as manifest_module
 import .._shared.names
-import .._shared.semver
 
 /**
  * The command's parser.

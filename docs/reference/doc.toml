@@ -48,7 +48,7 @@ modules = ["html", "markdown", "wire", "url", "mime", "colors"]
 [[reference.groups]]
 title = "Data Formats"
 description = "Reading and writing the formats other programs speak."
-modules = ["json", "yaml", "toml", "csv", "base64", "struct"]
+modules = ["json", "yaml", "toml", "csv", "base64", "struct", "semver"]
 
 [[reference.groups]]
 title = "Numbers and Collections"

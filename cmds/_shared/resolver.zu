@@ -29,8 +29,9 @@
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
+import semver
+
 import .errors { CommandError }
-import .semver
 
 /** The key the project itself is solved under. */
 var ROOT = '$root'

@@ -8,6 +8,7 @@
 import args
 import os
 import os.process { spawn }
+import semver
 
 import .._shared.cli
 import .._shared.errors { UsageError }
@@ -15,7 +16,6 @@ import .._shared.files
 import .._shared.manifest as manifest_module
 import .._shared.fsx
 import .._shared.names
-import .._shared.semver
 import ..doc.reference
 
 # A license written as an SPDX expression: identifiers joined by AND,

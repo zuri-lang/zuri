@@ -1,8 +1,6 @@
-# Versions, their ordering, and what a range admits.
-
 import test { * }
 
-import ..semver {
+import semver {
   Range,
   SemverError,
   compare,

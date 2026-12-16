@@ -47,12 +47,12 @@
  */
 
 import os
+import semver
 import toml
 
 import .errors { UsageError }
 import .fsx
 import .names
-import .semver
 
 /** The section runtime dependencies are declared in. */
 var DEPENDENCIES = 'dependencies'

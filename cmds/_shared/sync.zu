@@ -22,6 +22,7 @@
  */
 
 import os
+import semver
 
 import .config
 import .errors { CommandError, UsageError }
@@ -36,7 +37,6 @@ import .names
 import .paths
 import .registry { Registry, RegistryError }
 import .resolver
-import .semver
 import .store
 
 /**

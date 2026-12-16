@@ -18,6 +18,7 @@
 import compress.zip
 import os
 import os.process { spawn }
+import semver
 
 import .._shared.archive
 import .._shared.cli
@@ -29,7 +30,6 @@ import .._shared.manifest as manifest_module
 import .._shared.names
 import .._shared.paths
 import .._shared.releases
-import .._shared.semver
 import .._shared.store
 import .._shared.sync
 import .._shared.ui

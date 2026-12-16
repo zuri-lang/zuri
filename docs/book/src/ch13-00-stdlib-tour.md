@@ -431,6 +431,37 @@ echo Color.RED
 
 Pass a dictionary instead of a list to choose the values yourself.
 
+### `semver`
+
+Compares [semantic versions](https://semver.org), and checks them against the
+same ranges that you can use in `project.toml`.
+
+```zuri
+import semver
+
+echo semver.compare('1.10.0', '1.9.3')
+echo semver.sorted(['1.10.0', '2.0.0-rc.1', '1.9.3'])
+
+var range = semver.Range('^1.4')
+
+echo range.satisfies('1.10.0')
+echo range.satisfies('2.0.0')
+echo semver.max_satisfying(['1.3.0', '1.4.2', '1.10.0', '2.0.0'], range)
+```
+
+```console
+1
+[1.9.3, 1.10.0, 2.0.0-rc.1]
+true
+false
+1.10.0
+```
+
+A range accepts pre-releases only if it names one. [Version
+Ranges](ch27-01-projects.md#version-ranges) lists every way to write a range.
+`parse()` raises a `SemverError` if a text isn't a version, and `is_valid()`
+and `is_valid_range()` tell you in advance.
+
 ### `array`
 
 Typed numeric arrays with a fixed width, from `Int8Array` to `Uint64Array`,

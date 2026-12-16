@@ -9,6 +9,7 @@
  */
 
 import os.process { exit }
+import semver { SemverError }
 
 import .ui
 
@@ -34,7 +35,9 @@ class CommandError < Error {}
  * @returns bool
  */
 def is_reported(error) {
-  return instance_of(error, UsageError) or instance_of(error, CommandError)
+  return instance_of(error, UsageError) or
+      instance_of(error, CommandError) or
+      instance_of(error, SemverError)
 }
 
 /**

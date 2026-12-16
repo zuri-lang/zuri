@@ -56,6 +56,7 @@ its edge cases.
 | `types` | Type checks, one for each type | [13](ch13-00-stdlib-tour.md) |
 | `set` | An ordered set with the usual algebra | [13](ch13-00-stdlib-tour.md) |
 | `enum` | Named constants from a list or a dictionary | [13](ch13-00-stdlib-tour.md) |
+| `semver` | Compare semantic versions and check them against ranges | [13](ch13-00-stdlib-tour.md) |
 | `array` | Typed fixed-width numeric arrays, `Int8` through `Double` | [13](ch13-00-stdlib-tour.md) |
 
 ## The Operating System

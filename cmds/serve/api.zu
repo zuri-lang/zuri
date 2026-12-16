@@ -30,10 +30,10 @@
 
 import hash
 import json
+import semver
 
 import .._shared.names
 import .._shared.registry { API_VERSION }
-import .._shared.semver
 import .context { fail, iso, latest_of }
 import .service
 

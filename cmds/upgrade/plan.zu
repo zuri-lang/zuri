@@ -7,10 +7,10 @@
 
 import args
 import os
+import semver
 
 import .._shared.errors { CommandError, UsageError }
 import .._shared.fsx
-import .._shared.semver
 import .._shared.ui
 
 /** What a release install holds beside the executable. */

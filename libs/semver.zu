@@ -1,47 +1,60 @@
 /**
- * Semantic versions and the ranges dependencies are written in.
+ * @module semver
  *
- * A version is `major.minor.patch`, optionally followed by a
- * pre-release (`-rc.1`) and build metadata (`+build.5`), exactly as
- * Semantic Versioning 2.0.0 lays it out, and versions order by its
- * precedence rules: pre-releases sort below their release, numeric
- * pre-release identifiers compare as numbers, and build metadata is
- * ignored.
+ * Reads and compares semantic versions, and checks which ones fit a range
+ * such as `^1.4`.
  *
- * A range is one or more comparator sets joined by `||`, and matches a
- * version when any set does. A set is comparators separated by spaces
- * or commas, and matches when all of them do.
+ * ```zuri
+ * import semver
  *
- * - `1.2.3` and `^1.2.3` mean `>=1.2.3, <2.0.0`.
- * - `^0.2.3` means `>=0.2.3, <0.3.0`, and `^0.0.3` means
- *   `>=0.0.3, <0.0.4`: below `1.0.0`, the first number that is not
- *   zero is the one that may break.
- * - `~1.2.3` means `>=1.2.3, <1.3.0`.
- * - `=1.2.3` means exactly `1.2.3`.
- * - `1.2.*` and `1.2.x` mean `>=1.2.0, <1.3.0`. A partial version
- *   with nothing wildcarded is a caret range like any bare version:
- *   `1.2` means `>=1.2.0, <2.0.0`.
- * - `*` means any release.
- * - `>1.2.3`, `>=1.2.3`, `<2` and `<=2.1` mean what they say.
+ * echo semver.compare('1.10.0', '1.9.3')                       # 1
+ * echo semver.Range('^1.4').satisfies('1.10.0')                # true
+ * echo semver.max_satisfying(['1.4.2', '1.10.0', '2.0.0'], '^1.4')   # 1.10.0
+ * ```
  *
- * A bare version is a caret range, so a dependency written as `1.2.3`
- * takes compatible updates. `=` pins it.
+ * ## Versions
  *
- * A pre-release only matches a set that names a pre-release of the
- * same `major.minor.patch` itself: `^1.2.3-beta.1` accepts
- * `1.2.3-beta.4` but not `1.3.0-alpha.1`, and `^1.2.3` accepts
- * neither. Nobody who asked for releases is handed an unfinished
- * version by accident.
+ * A version is `major.minor.patch`, optionally followed by a pre-release
+ * (`-rc.1`) and build metadata (`+build.5`), as in [Semantic Versioning
+ * 2.0.0](https://semver.org). Versions are ordered by its precedence rules:
+ *
+ * - A pre-release comes before its release.
+ * - Numeric identifiers of a pre-release are compared as numbers.
+ * - Build metadata is ignored.
+ *
+ * ## Ranges
+ *
+ * A range is one or more sets of comparators joined by `||`, and accepts a
+ * version if any set does. The comparators in a set are separated by spaces
+ * or commas, and all of them have to accept the version.
+ *
+ * | Range | Accepts |
+ * |-------|---------|
+ * | `1.2.3`, `^1.2.3` | `>=1.2.3, <2.0.0` |
+ * | `^0.2.3` | `>=0.2.3, <0.3.0` |
+ * | `^0.0.3` | `>=0.0.3, <0.0.4` |
+ * | `1.2`, `^1.2` | `>=1.2.0, <2.0.0` |
+ * | `~1.2.3` | `>=1.2.3, <1.3.0` |
+ * | `=1.2.3` | Only `1.2.3` |
+ * | `1.2.*`, `1.2.x` | `>=1.2.0, <1.3.0` |
+ * | `*` | Any release |
+ * | `>1.2.3`, `>=1.2`, `<2`, `<=2.1` | The versions above or below |
+ *
+ * A caret accepts every version that isn't allowed to break anything. Below
+ * `1.0.0`, that's decided by the first number that isn't zero. A version
+ * without an operator is a caret range, and `=` pins it.
+ *
+ * A pre-release is only accepted by a set that names a pre-release of the
+ * same `major.minor.patch`. `^1.2.3-beta.1` accepts `1.2.3-beta.4`, but not
+ * `1.3.0-alpha.1`, and `^1.2.3` accepts neither.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
-import .errors { UsageError }
-
 /**
- * Raised for text that is not a version or not a range.
+ * Raised for a text that isn't a version or a range.
  */
-class SemverError < UsageError {}
+class SemverError < ValueError {}
 
 var _CORE = '/^v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)' +
     '(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?' +

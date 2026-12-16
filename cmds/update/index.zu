@@ -19,11 +19,11 @@
 import args
 import os
 import os.process { exit }
+import semver
 
 import .._shared.cli
 import .._shared.errors { UsageError, run }
 import .._shared.names
-import .._shared.semver
 import .._shared.sync
 import .._shared.ui
 

@@ -128,7 +128,7 @@ support for vendoring, so you don't need any other tools for that either.
 | **Mail** | `mail` (SMTP, IMAP and POP3 clients and servers) |
 | **Networking** | `net` (TCP, UDP, TLS, DTLS, addresses, polling), `rpc` (JSON-RPC 2.0) |
 | **Data** | `sql` (SQLite, PostgreSQL, MySQL, MariaDB), `json`, `yaml`, `toml`, `csv`, `struct`, `base64`, `convert` |
-| **Validation and types** | `validate`, `types`, `enum` |
+| **Validation and types** | `validate`, `types`, `enum`, `semver` |
 | **Security** | `crypto`, `hash`, `bcrypt`, `jwt`, `uuid` |
 | **System** | `os`, `env`, `io`, `args`, `log`, `stat`, `date` (with IANA time zones) |
 | **Concurrency** | `isolate` (OS threads with separate heaps and message passing) |

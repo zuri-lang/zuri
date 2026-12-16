@@ -13,9 +13,9 @@
 import date
 import mail
 import os
+import semver
 
 import .._shared.names
-import .._shared.semver
 import .auth
 import .blobs { Blobs }
 import .db { Database }
