@@ -153,6 +153,101 @@ copy.close()
 original_copy.close()
 ok('GzFile.copy() is independent of the original, not aliased')
 
+# ---------------------------------------------------------------------------
+# Large files, which don't have to fit into memory
+# ---------------------------------------------------------------------------
+var large = bytes(3000000)
+
+for i in 0..(large.length()) {
+  large[i] = (i * 31 + i // 977) % 251
+}
+
+var large_path = os.join_paths(_root, 'large.gz')
+var large_writer = gzip.GzFile(large_path, 'wb')
+
+iter var i = 0; i < large.length(); i += 100000 {
+  large_writer.puts(large[i, i + 100000])
+}
+large_writer.close()
+assert gzip.decompress(file(large_path, 'rb').read()) == large,
+    'a file written in pieces must hold all of them'
+
+# Without a mode, it's opened for reading.
+var large_reader = gzip.GzFile(large_path)
+
+assert large_reader.gets(1000000) == large[0, 1000000],
+    'gets(length) must return that many bytes, however many pieces it takes'
+large_reader.seek(-10, 1)
+assert large_reader.gets(10) == large[999990, 1000000],
+    'seek() must be able to go back'
+large_reader.seek(-5, 2)
+assert large_reader.gets() == large[2999995,],
+    'seek() must be able to count from the end'
+assert large_reader.gets(1).is_empty(), 'there must be nothing after the end'
+large_reader.close()
+ok('GzFile reads and writes large files in pieces')
+
+var cut_path = os.join_paths(_root, 'cut.gz')
+var cut = file(large_path, 'rb').read()
+
+file(cut_path, 'wb').write(cut[0, cut.length() - 100])
+assert raises(@() => gzip.GzFile(cut_path).read()),
+    'a file that ends too early must raise'
+ok('GzFile notices a file that ends too early')
+
+# Files can have several parts, for example from compressing them on several
+# processors.
+var parts = gzip.compress('first ')
+
+parts.extend(gzip.compress(large))
+parts.extend(gzip.compress(''))
+parts.extend(gzip.compress(' last'))
+
+var parts_path = os.join_paths(_root, 'parts.gz')
+
+for rest in ['', 'ignored'] {
+  var data = parts.clone()
+
+  data.extend(rest.to_bytes())
+  file(parts_path, 'wb').write(data)
+
+  var parts_reader = gzip.GzFile(parts_path)
+
+  assert parts_reader.gets(6).to_string() == 'first ' and
+      parts_reader.gets(large.length()) == large and
+      parts_reader.is_open() and
+      parts_reader.gets().to_string() == ' last' and
+      parts_reader.is_closed(),
+      'the content of every part must be read'
+  parts_reader.seek(3, 0)
+  assert parts_reader.gets(3).to_string() == 'st ',
+      'seek() must be able to go back to an earlier part'
+  parts_reader.close()
+}
+ok('GzFile reads files that consist of several parts')
+
+# ---------------------------------------------------------------------------
+# Output in pieces
+# ---------------------------------------------------------------------------
+var encoder = gzip.GzipEncoder()
+var whole = gzip.GzipEncoder()
+var taken = bytes(0)
+
+iter var i = 0; i < large.length(); i += 100000 {
+  encoder.write(large[i, i + 100000])
+  whole.write(large[i, i + 100000])
+  taken.extend(encoder.take())
+  assert encoder.available() == 0, 'take() must empty the output buffer'
+}
+assert !taken.is_empty(), 'take() must return what is ready before the end'
+taken.extend(encoder.finish())
+
+assert taken.length() == whole.finish().length(),
+    'take() must not make the result larger'
+assert gzip.decompress(taken) == large,
+    'the pieces must be a valid stream together'
+ok('GzipEncoder.take() returns the compressed data while it is made')
+
 os.remove_dir(_root, true)
 
 # ===========================================================================

@@ -7,6 +7,7 @@
  */
 
 import _compress
+import .source { CompressedSource }
 
 /**
  * Compress data using the default options for GZip.
@@ -111,6 +112,21 @@ class GzipEncoder {
    */
   flush() {
     return _compress.gzip_encoder_flush(self._ptr)
+  }
+
+  /**
+   * Returns the compressed data that's ready, and removes it from the
+   * encoder's output buffer.
+   *
+   * Unlike `flush()`, it leaves what the encoder is still working on, so
+   * calling it after every `write()` doesn't make the result larger. It
+   * keeps the buffer small when there's more output than fits into
+   * memory.
+   *
+   * @returns bytes
+   */
+  take() {
+    return _compress.gzip_encoder_take(self._ptr)
   }
 
   /**
@@ -345,6 +361,10 @@ class GzipDecoder {
 class GzFile {
   var _is_encoder
   var _inner
+  var _mode
+
+  # The decompressed data. `nil` when writing.
+  var _source
 
   /**
    * Returns a new GzFile object bounded to a physical file at
@@ -360,8 +380,11 @@ class GzFile {
       mode = 'r'
     }
 
+    self._mode = mode
     self._is_encoder = !mode.contains('r')
-    self._file = file(path, mode)
+
+    # Compressed data is never text.
+    self._file = file(path, mode.contains('b') ? mode : '${mode}b')
     self._file.open()
 
     if _inner {
@@ -369,10 +392,15 @@ class GzFile {
     } else if self._is_encoder {
       self._inner = GzipEncoder()
     } else {
-      # gets(), not read(): read() auto-closes self._file once it hits
-      # EOF, and later operations here (seek(), close(), stats(), ...)
-      # still need it open.
-      self._inner = GzipDecoder(self._file.gets())
+      self._inner = GzipDecoder(bytes(0))
+    }
+
+    if !self._is_encoder {
+      self._source = CompressedSource(
+        self._file,
+        self._inner,
+        bytes([0x1f, 0x8b]),
+      )
     }
   }
 
@@ -396,7 +424,7 @@ class GzFile {
       # finish() again for file-API-compatibility, and the stream is
       # already finished at this point: calling it a second time
       # raises (Invalid stream state).
-      self._file.write(self._inner.finish())
+      self._file.puts(self._inner.finish())
     } else {
       self._inner.close()
     }
@@ -412,7 +440,7 @@ class GzFile {
    */
   flush() {
     if self._is_encoder {
-      self._file.write(self._inner.flush())
+      self._file.puts(self._inner.flush())
     }
 
     return self._file.flush()
@@ -429,7 +457,13 @@ class GzFile {
    * @returns bool
    */
   open() {
-    return self._file.open()
+    var result = self._file.open()
+
+    if self._source != nil {
+      self._source.restart()
+    }
+
+    return result
   }
 
   /**
@@ -451,7 +485,7 @@ class GzFile {
    */
   read(length: ?number) {
     var result = self.gets(length)
-    self._inner.close()
+    self.close()
     return result
   }
 
@@ -471,11 +505,7 @@ class GzFile {
       raise Error('Invalid stream state')
     }
 
-    if length != nil {
-      return self._inner.read(length)
-    } else {
-      return self._inner.read_all()
-    }
+    return self._source.gets(length)
   }
 
   /**
@@ -495,7 +525,7 @@ class GzFile {
       raise Error('Invalid stream state')
     }
 
-    return self._inner.write(data)
+    return self._write(data)
   }
 
   /**
@@ -510,7 +540,19 @@ class GzFile {
       raise Error('Invalid stream state')
     }
 
-    return self._inner.write(data)
+    return self._write(data)
+  }
+
+  # Writes what's ready into the file, so that only a part of the compressed
+  # data is in memory.
+  _write(data) {
+    var written = self._inner.write(data)
+
+    if self._inner.available() > 0 {
+      self._file.puts(self._inner.take())
+    }
+
+    return written
   }
 
   /**
@@ -542,7 +584,8 @@ class GzFile {
    * @returns bool
    */
   is_open() {
-    return self._file.is_open() and !self._inner.finished()
+    return self._file.is_open() and
+        !(self._is_encoder ? self._inner.finished() : self._source.is_over())
   }
 
   /**
@@ -550,7 +593,7 @@ class GzFile {
    * writing and `false` otherwise.
    */
   is_closed() {
-    return self._file.is_closed() or self._inner.finished()
+    return !self.is_open()
   }
 
   /**
@@ -583,7 +626,10 @@ class GzFile {
    * @returns bool
    */
   delete() {
-    self._inner.finish()
+    if self._file.is_open() {
+      self._file.close()
+    }
+
     return self._file.delete()
   }
 
@@ -605,7 +651,7 @@ class GzFile {
    * @returns [[io.GzFile]]
    */
   copy() {
-    return GzFile(self._file.path(), self._file.mode())
+    return GzFile(self._file.path(), self._mode)
   }
 
   /**
@@ -691,11 +737,8 @@ class GzFile {
     var target
     using seek_type {
       when 0 target = position
-      when 1 target = self._inner.total_out() + position
-      when 2 {
-        self._inner.read_all()
-        target = self._inner.total_out() + position
-      }
+      when 1 target = self._source.tell() + position
+      when 2 target = self._source.seek_to_end() + position
       default raise ValueError('invalid seek type')
     }
 
@@ -703,16 +746,7 @@ class GzFile {
       raise ValueError('cannot seek before the start of the stream')
     }
 
-    if target < self._inner.total_out() {
-      self._file.close()
-      self._file.open()
-      self._inner.reset(self._file.gets())
-    }
-
-    var remaining = target - self._inner.total_out()
-    if remaining > 0 {
-      self._inner.read(remaining)
-    }
+    self._source.seek(target)
 
     return true
   }
@@ -730,7 +764,7 @@ class GzFile {
     if self._is_encoder {
       return self._inner.total_in()
     }
-    return self._inner.total_out()
+    return self._source.tell()
   }
 
   /**
@@ -739,7 +773,7 @@ class GzFile {
    * @return string
    */
   mode() {
-    return self._file.mode()
+    return self._mode
   }
 
   /**

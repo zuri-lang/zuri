@@ -77,6 +77,16 @@ assert dec2.read_as_string() == 'hello streaming deflate world',
     'reset() with a fresh copy of the same stream must decode correctly at deflate\'s own (headerless) configuration'
 ok('DeflateDecoder.reset() correctly reinitializes and can decode again')
 
+var again = deflate.DeflateEncoder(9)
+
+for text in ['first stream', 'second stream', ''] {
+  again.write(text)
+  assert deflate.decompress(again.reset()).to_string() == text,
+      'reset() must return the stream that it finishes'
+  assert !again.finished(), 'the next stream must not be finished yet'
+}
+ok('DeflateEncoder.reset() finishes a stream and starts the next one')
+
 # ---------------------------------------------------------------------------
 # Cross-check against gzip/zlib: raw deflate output must not be
 # interchangeable with either wrapped format

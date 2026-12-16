@@ -76,6 +76,10 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
       native(vm, "flush", 1, false, gzip_encoder_flush),
     ),
     (
+      "gzip_encoder_take",
+      native(vm, "take", 1, false, gzip_encoder_take),
+    ),
+    (
       "gzip_encoder_available",
       native(vm, "available", 1, false, gzip_encoder_available),
     ),
@@ -164,6 +168,10 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
       native(vm, "flush", 1, false, bzip2_encoder_flush),
     ),
     (
+      "bzip2_encoder_take",
+      native(vm, "take", 1, false, bzip2_encoder_take),
+    ),
+    (
       "bzip2_encoder_available",
       native(vm, "available", 1, false, bzip2_encoder_available),
     ),
@@ -186,6 +194,10 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
     (
       "bzip2_decoder_reset",
       native(vm, "reset", 2, false, bzip2_decoder_reset),
+    ),
+    (
+      "bzip2_decoder_feed",
+      native(vm, "feed", 2, true, bzip2_decoder_feed),
     ),
     (
       "bzip2_decoder_read",
@@ -748,6 +760,18 @@ fn gzip_encoder_flush(ctx: &mut ZuriContext) -> Result<Value, String> {
   Ok(ctx.heap().alloc_bytes(data))
 }
 
+fn gzip_encoder_take(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 0);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(GZIP_ENCODER_NAME));
+
+  let data = {
+    let mut ptr = ctx.args[0].as_ptr_cell().borrow_mut();
+    ptr.downcast_mut::<DeflateEncoder>().unwrap().take_output()
+  };
+
+  Ok(ctx.heap().alloc_bytes(data))
+}
+
 fn gzip_encoder_available(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_method_arg_count!(ctx, 0);
   enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(GZIP_ENCODER_NAME));
@@ -1050,6 +1074,18 @@ fn bzip2_encoder_flush(ctx: &mut ZuriContext) -> Result<Value, String> {
   Ok(ctx.heap().alloc_bytes(data))
 }
 
+fn bzip2_encoder_take(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 0);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(BZIP2_ENCODER_NAME));
+
+  let data = {
+    let mut ptr = ctx.args[0].as_ptr_cell().borrow_mut();
+    ptr.downcast_mut::<Bzip2Encoder>().unwrap().take_output()
+  };
+
+  Ok(ctx.heap().alloc_bytes(data))
+}
+
 fn bzip2_encoder_available(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_method_arg_count!(ctx, 0);
   enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(BZIP2_ENCODER_NAME));
@@ -1109,6 +1145,32 @@ fn bzip2_decoder_reset(ctx: &mut ZuriContext) -> Result<Value, String> {
 
   decoder.reset(ctx.args[1].as_bytes());
   Ok(Value::nil())
+}
+
+fn bzip2_decoder_feed(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_range!(ctx, 1, 2);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(BZIP2_DECODER_NAME));
+  enforce_method_arg_type!(ctx, 1, ArgType::Bytes);
+
+  let limit = match ctx.args.get(2) {
+    Some(v) if v.is_number() => Some(v.as_number().max(0.0) as usize),
+    _ => None,
+  };
+  let data = ctx.args[1].as_bytes();
+
+  let output = {
+    let mut ptr = ctx.args[0].as_ptr_cell().borrow_mut();
+    let decoder = ptr.downcast_mut::<Bzip2Decoder>().unwrap();
+    decoder.feed(&data, limit).map_err(parse_bzip2_error)?
+  };
+
+  match output {
+    Some(output) => Ok(ctx.heap().alloc_bytes(output)),
+    None => Err(format!(
+      "feed(): the data decompresses to more than {} bytes",
+      limit.unwrap_or(0)
+    )),
+  }
 }
 
 fn bzip2_decoder_read(ctx: &mut ZuriContext) -> Result<Value, String> {

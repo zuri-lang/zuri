@@ -1,0 +1,182 @@
+/**
+ * @module compress.source
+ *
+ * Reads a compressed file in pieces, for `GzFile` and `BzFile`.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+# How much of the compressed file is read at once.
+var _PIECE = 65536
+
+/**
+ * The decompressed content of a file. Only a piece of it is in memory at a
+ * time.
+ *
+ * Some programs compress a file in several parts, one after another, to do it
+ * on several processors. The content of all parts is returned.
+ */
+class CompressedSource {
+  var _file
+  var _decoder
+  var _mark
+
+  # Compressed data that was read, but belongs to the next part.
+  var _rest = bytes(0)
+
+  # What was decompressed last, and how much of it has been returned.
+  var _ready = bytes(0)
+  var _at = 0
+  var _position = 0
+
+  /**
+   * @param file file: open in binary mode
+   * @param any decoder: has `feed()`, `reset()`, `finished()` and
+   *    `total_in()`
+   * @param bytes mark: the first bytes of each part
+   */
+  @new(file, decoder, mark) {
+    self._file = file
+    self._decoder = decoder
+    self._mark = mark
+    self._ready = bytes(0)
+    self._rest = bytes(0)
+  }
+
+  # Decompresses the next piece. Returns `false` at the end of the last part.
+  _advance() {
+    if self._decoder.finished() and !self._start_part() {
+      return false
+    }
+
+    var piece = self._rest.is_empty() ? self._file.gets(_PIECE) : self._rest
+
+    if piece.is_empty() {
+      raise Error('the compressed data ends too early')
+    }
+
+    var before = self._decoder.total_in()
+
+    self._ready = self._decoder.feed(piece)
+    self._at = 0
+    self._rest = self._decoder.finished()
+        ? piece[self._decoder.total_in() - before,]
+        : bytes(0)
+
+    return true
+  }
+
+  # Prepares the decoder for another part. Returns `false` if there's none.
+  _start_part() {
+    if self._rest.length() < self._mark.length() {
+      self._rest.extend(self._file.gets(_PIECE))
+    }
+
+    # Anything else after a part is ignored, as `gzip` and `bzip2` do.
+    if self._rest.length() < self._mark.length() or
+        self._rest[0, self._mark.length()] != self._mark {
+      return false
+    }
+
+    self._decoder.reset(bytes(0))
+
+    return true
+  }
+
+  /**
+   * Returns the next bytes: exactly `length` of them, or fewer at the end of
+   * the stream. Without a length, it returns everything that's left.
+   *
+   * @param ?number length
+   * @returns bytes
+   * @throws Error if the data is corrupt or ends too early
+   */
+  gets(length: ?number) {
+    var found = bytes(0)
+
+    while length == nil or found.length() < length {
+      var available = self._ready.length() - self._at
+
+      if available == 0 {
+        if !self._advance() {
+          break
+        }
+
+        continue
+      }
+
+      var count = length == nil
+          ? available
+          : available.min(length - found.length())
+
+      found.extend(self._ready[self._at, self._at + count])
+      self._at += count
+    }
+
+    self._position += found.length()
+
+    return found
+  }
+
+  /**
+   * Moves to a position in the decompressed data. Moving back starts from the
+   * beginning of the file again.
+   *
+   * @param number position
+   */
+  seek(position: number) {
+    if position < self._position {
+      self.restart()
+    }
+
+    while self._position < position {
+      # Piece by piece, so that the skipped part doesn't have to fit into memory.
+      if self.gets((position - self._position).min(_PIECE)).is_empty() {
+        break
+      }
+    }
+  }
+
+  /**
+   * Moves to the end of the decompressed data, and returns its length.
+   *
+   * @returns number
+   */
+  seek_to_end() {
+    while !self.gets(_PIECE).is_empty() {}
+
+    return self._position
+  }
+
+  /**
+   * Starts from the beginning of the file again.
+   */
+  restart() {
+    self._file.seek(0, 0)
+    self._decoder.reset(bytes(0))
+    self._ready = bytes(0)
+    self._rest = bytes(0)
+    self._at = 0
+    self._position = 0
+  }
+
+  /**
+   * The position in the decompressed data.
+   *
+   * @returns number
+   */
+  tell() {
+    return self._position
+  }
+
+  /**
+   * Whether everything has been returned.
+   *
+   * @returns bool
+   */
+  is_over() {
+    return self._at == self._ready.length() and
+        self._decoder.finished() and
+        !self._start_part()
+  }
+}
