@@ -3,6 +3,38 @@
  *
  * Creates, reads and extracts ZIP archives.
  *
+ * `compress()` and `extract()` handle whole directories. `ZipArchive` creates
+ * an archive one entry at a time, or reads one:
+ *
+ * ```zuri
+ * import compress.zip
+ *
+ * var archive = zip.ZipArchive('notes.zip')
+ * archive.create_file('today.txt', 'Buy milk', { mtime: time(), mode: 0c644 })
+ * archive.save()
+ *
+ * for entry in zip.ZipArchive('notes.zip').entries().files {
+ *   echo '${entry.path}: ${entry.read().to_string()}'
+ * }
+ * ```
+ *
+ * ```console
+ * today.txt: Buy milk
+ * ```
+ *
+ * ## Large archives
+ *
+ * Archives and files of more than 4 GB and archives with more than 65,535
+ * files need the ZIP64 format. It's used for those automatically, and
+ * detected when an archive is read.
+ *
+ * Files are written and extracted in pieces, so they don't have to fit into
+ * memory. `ZipArchive.read()` is the exception: it returns the contents of all
+ * files at once. Use `ZipArchive.entries()` for large archives.
+ *
+ * `ZipWriter` hands an archive to a function while it's made, for example to
+ * send it over a network without saving it first.
+ *
  * @copyright 2022, Richard Ore and The Zuri Contributors
  */
 
@@ -11,20 +43,14 @@ import compress.deflate
 import compress.bzip2
 import compress.checksum
 import os
-import io
 import date
+import .paths
 
 /**
  * The maximum size of a single file in a zip archive when zip64
  * is not used
  * @type number
  */
-# The classic (non-zip64) format's size fields are unsigned 32-bit, so
-# the real ceiling is 0xFFFFFFFF (4 GiB - 1), not 2^31: that was a
-# signed-vs-unsigned mixup that rejected perfectly valid 2-4 GiB files
-# and forced zip64 on them unnecessarily. Strict "<" against this value
-# in _is_within_bound() naturally reserves 0xFFFFFFFF itself, which
-# some tools treat as a "look in the zip64 extra field" sentinel.
 var ZIP_FILE_MAX = 4_294_967_295 # = 2 ** 32 - 1
 
 /**
@@ -46,69 +72,116 @@ var ZIP_MAX = ZIP_FILE_MAX
  */
 var ZIP_EXT = '.zip'
 
-# length of End of central directory records
-var _ZIP_META_SIZE = 22
-
-# compression methods...
 /**
  * Compression method that indicates no compression
  * @type number
  */
-var ZIP_STORED = 0 # stored/no compression version
+var ZIP_STORED = 0
 
 /**
  * Compression method that indicates zlib Deflate compression
  * @type number
  */
-var ZIP_DEFLATE = 8 # deflate compression version
+var ZIP_DEFLATE = 8
 
 /**
  * Compression method that indicates Bzip2 compression
  * @type number
  */
-var ZIP_BZIP2 = 12 # bzip2 compression version
+var ZIP_BZIP2 = 12
 
-# Versions...
+# The version of the format that a program needs to know.
 var _Z_DEFAULT_VERSION = 20
 var _Z_64_VERSION = 45
 
-## Constants.
 var _path_replace_regex = '/\\\\/'
 
 var _is_unix = os.platform != 'windows'
-var _os = (_is_unix ? 3 : 10) << 8
+var _os = _is_unix ? 3 : 10
 
-# Signatures.
-var _file_head_sig = 'PK\x03\x04'
-var _central_head_sign = 'PK\x01\x02'
-var _central_end_sign = 'PK\x05\x06'
-var _disk_record_sign = '\x00\x00\x00\x00'
+# The numbers at the start of each part of an archive.
+var _LOCAL = 0x04034b50
+var _DESCRIPTOR = 0x08074b50
+var _CENTRAL = 0x02014b50
+var _END = 0x06054b50
+var _END_64 = 0x06064b50
+var _LOCATOR_64 = 0x07064b50
 
-var _central_end_sign64 = 'PK\x06\x06'
-var _disk_record_sign64 = '\x00\x00\x00\x00\x00\x00\x00\x00'
-var _locator_end_sign64 = 'PK\x06\x07'
+# The length of the last part without its comment, and the longest comment.
+var _END_LENGTH = 22
+var _COMMENT_LIMIT = 65535
 
-# Unpack formats.
-var _file_size_unpack = 'V1:crc/V1:size_compressed/V1:size_uncompressed'
-var _central_file_head_unpack = 'v1:creator/v1:version/v1:general_purpose/v1:compress_method/v1:file_time/' +
-    'v1:file_date/${_file_size_unpack}/v1:filename_length/v1:extra_field_length/' +
-    'v1:comment_length/v1:disk_offset/v1:internal_attribute/V1:external_attribute'
+# Flags of an entry: encrypted, sizes after the content, name in UTF-8.
+var _IS_ENCRYPTED = 0x0001
+var _SIZES_FOLLOW = 0x0008
+var _IS_UTF8 = 0x0800
 
-var _local_file_head_unpack = 'v1:version/v1:general_purpose/v1:compress_method/v1:file_time/' +
-    'v1:file_date/${_file_size_unpack}/v1:filename_length/v1:extra_field_length'
-# Note: local file headers have NO comment_length field: that only exists in
-# central directory headers. Including it here would read 2 garbage bytes.
+# Extra fields of an entry: large numbers, and the exact time.
+var _EXTRA_64 = 0x0001
+var _EXTRA_TIME = 0x5455
 
-# CRC-32 stays a 4-byte field even in zip64: only the two size fields
-# grow to 8 bytes. Using 'P' (8-byte) for crc here was reading 4 bytes
-# of the real crc plus the first 4 bytes of size_compressed as if they
-# were one 64-bit crc value, corrupting all three fields for any zip64
-# archive that hits this path (a streamed entry with a trailing data
-# descriptor: see the general_purpose bit 0x0008 handling in read()).
-var _file_size_unpack64 = 'V1:crc/P1:size_compressed/P1:size_uncompressed'
+# The part of a Unix mode that tells what kind of file it is.
+var _KIND = 0xF000
+var _REGULAR = 0x8000
+var _LINK = 0xA000
+var _DIRECTORY = 0x4000
 
-# Error messages...
-var _64_required = 'Zip64 compression required'
+# How much of a file is read and compressed at once, and how much compressed
+# data is decompressed at once, which can become a lot larger.
+var _PIECE = 1048576
+var _PACKED_PIECE = 65536
+
+# Files from this size on get the fields of ZIP64, because content that can't
+# be compressed becomes a little larger.
+var _LARGE = 0xf0000000
+
+# The latest time that fits into the field for the exact time.
+var _LATEST = 0x7fffffff
+
+/**
+ * Error thrown when a ZIP archive is damaged, or isn't a ZIP archive.
+ */
+class ZipCorruptedError < Error {}
+
+# Reads a part of the archive.
+def _part(handle, start, length) {
+  if start >= 0 and length >= 0 {
+    handle.seek(start, 0)
+
+    var found = handle.gets(length)
+
+    if found.length() == length {
+      return found
+    }
+  }
+
+  raise ZipCorruptedError('the zip file is damaged or incomplete')
+}
+
+# A date and time as in MS-DOS, in local time. It starts with 1980.
+def _dos_from(time) {
+  var found = date.from_time(time)
+
+  if found.year < 1980 {
+    return [0, 33]
+  }
+
+  return [
+    found.hour << 11 | found.minute << 5 | found.seconds // 2,
+    (found.year - 1980).min(127) << 9 | found.month << 5 | found.day,
+  ]
+}
+
+def _date_from(dos_date, dos_time) {
+  return date(
+    (dos_date >> 9) + 1980,
+    (dos_date >> 5 & 15).max(1),
+    (dos_date & 31).max(1),
+    dos_time >> 11,
+    dos_time >> 5 & 63,
+    (dos_time & 31) * 2,
+  )
+}
 
 /**
  * ZipItem represents a single file or directory in a zip
@@ -129,6 +202,18 @@ class ZipItem {
   var directory
 
   /**
+   * The name in the archive, with its directory
+   * @type string
+   */
+  var path
+
+  /**
+   * Whether this is a symbolic link, whose content is its target
+   * @type bool
+   */
+  var is_link = false
+
+  /**
    * The compression method for this file
    * @type string
    */
@@ -147,8 +232,7 @@ class ZipItem {
   var last_modified
 
   /**
-   * The size of the file as compressed in the archive. You
-   * should note that this value is not often dependable
+   * The size of the file as compressed in the archive
    * @type number
    */
   var compressed_size
@@ -178,10 +262,21 @@ class ZipItem {
   var error
 
   /**
-   * The decompressed value of the zip item
+   * The decompressed value of the zip item. It's `nil` for the items
+   * of `ZipArchive.entries()`, which read their content from the
+   * archive with `read()` and `each()`.
    * @type bytes
    */
   var data
+
+  # The archive, and where the entry starts in it.
+  var _archive
+  var _offset
+
+  @new(_archive, _offset) {
+    self._archive = _archive
+    self._offset = _offset
+  }
 
   /**
    * Creates a `ZipItem` from a dictionary, which should have these
@@ -210,7 +305,8 @@ class ZipItem {
     var f = ZipItem()
 
     f.name = dict.name
-    f.directory = dict.get('dir', '')
+    f.directory = dict.get('dir', '') or ''
+    f.path = f.directory ? '${f.directory}/${f.name}' : f.name
     f.compression_method = dict.compress_method
     f.crc = dict.crc
     f.last_modified = dict.filemtime
@@ -225,83 +321,229 @@ class ZipItem {
   }
 
   /**
+   * Returns the content of the file.
+   *
+   * @returns bytes
+   * @throws ZipCorruptedError if the content is damaged
+   * @throws Error if it's encrypted or compressed with a method that
+   *    isn't supported
+   */
+  read() {
+    if self.data != nil {
+      return self.data
+    }
+
+    var content = bytes(0)
+
+    self.each(@(piece) {
+      content.extend(piece)
+    })
+
+    return content
+  }
+
+  /**
+   * Calls a function with each piece of the content, so that a large
+   * file doesn't have to fit into memory.
+   *
+   * @param function(1) callback: receives bytes
+   * @throws ZipCorruptedError if the content is damaged, which is only
+   *    known after the last piece in most cases
+   * @throws Error if it's encrypted or compressed with a method that
+   *    isn't supported
+   */
+  each(callback: function) {
+    if self.data != nil {
+      callback(self.data)
+
+      return
+    }
+
+    if self.error {
+      raise Error(self.error)
+    }
+
+    var handle = file(self._archive, 'rb')
+
+    handle.open()
+
+    catch {
+      self._decode(handle, callback)
+    } as problem
+
+    handle.close()
+
+    if problem != nil {
+      raise problem
+    }
+  }
+
+  _decode(handle, callback) {
+    var head = unpack(
+      'V1:mark/v5:n/V3:m/v1:name/v1:extra',
+      _part(handle, self._offset, 30),
+    )
+
+    if head.mark != _LOCAL {
+      raise ZipCorruptedError('the zip file is damaged or incomplete')
+    }
+
+    # The lengths can differ from the ones in the list at the end.
+    var at = self._offset + 30 + head.name + head.extra
+    var end = at + self.compressed_size
+    var decoder
+    var crc = 0
+    var size = 0
+
+    if self.compression_method == ZIP_DEFLATE {
+      decoder = deflate.DeflateDecoder(bytes(0))
+    } else if self.compression_method == ZIP_BZIP2 {
+      decoder = bzip2.Bzip2Decoder(bytes(0))
+    }
+
+    while at < end {
+      var piece = _part(
+        handle,
+        at,
+        (end - at).min(decoder == nil ? _PIECE : _PACKED_PIECE),
+      )
+
+      at += piece.length()
+
+      if decoder != nil {
+        piece = decoder.feed(piece)
+      }
+
+      size += piece.length()
+
+      if size > self.uncompressed_size {
+        break
+      }
+
+      if !piece.is_empty() {
+        crc = checksum.crc32(piece, crc)
+        callback(piece)
+      }
+    }
+
+    if size != self.uncompressed_size {
+      raise ZipCorruptedError(
+        'The size does not match the value given in the header: the entry may be corrupted or tampered with.',
+      )
+    }
+
+    if crc != self.crc {
+      raise ZipCorruptedError(
+        'CRC32 checksum does not match the value given in the header: the entry may be corrupted or tampered with.',
+      )
+    }
+  }
+
+  /**
    * Exports the ZipItem to file. If base_dir is given, the file
    * will be exported into the base_dir and all ZipItem
    * directories will be created inside of base_dir to reflect
    * the ZipItem's original structure.
    *
    * This function returns `true` if the operation succeeds or
-   * `false` otherwise.
+   * `false` otherwise. It fails for an item with an `error`, for
+   * one whose content is damaged, which sets its `error`, and for
+   * one whose name or link leads out of base_dir.
    *
    * @param ?string base_dir: Default value is `os.cwd()`.
    * @returns bool
    */
   export(base_dir: ?string) {
-    if base_dir != nil and !is_string(base_dir) {
-      raise TypeError('string expected in argument 1 (base_dir)')
-    }
-
-    # An entry read() couldn't decode cleanly (encryption, an
-    # unsupported compression method, or a CRC32 mismatch) has no data
-    # to write: fail loudly rather than silently reporting success
-    # for a file that was never actually extracted.
+    # There is nothing to write for an entry that can't be read.
     if self.error {
       return false
     }
 
     if !base_dir {
-      base_dir = ''
+      base_dir = os.cwd()
     }
 
-    var final_dir = os.join_paths(base_dir, self.directory)
-    var path = final_dir ? os.join_paths(final_dir, self.name) : self.name
+    var output = os.join_paths(base_dir, self.directory, self.name)
 
-    # Zip Slip guard: an archive entry name containing ".." segments
-    # (e.g. "../../../etc/cron.d/evil") would otherwise resolve outside
-    # base_dir entirely once joined and opened for writing, letting a
-    # malicious archive overwrite arbitrary files on the extracting
-    # machine. Refuse anything that doesn't stay under base_dir once
-    # actually resolved.
-    if !os.path_contains(base_dir != '' ? base_dir : os.cwd(), path) {
+    # A name with enough `..` in it, such as `../../etc/cron.d/evil`, would
+    # be written outside of base_dir. So would a file in a directory that is
+    # a link which leads there.
+    if !os.path_contains(base_dir, output) or
+        !_make_directory(os.dir_name(output), base_dir) or
+        !paths.make_room(output) {
       return false
     }
 
-    if !os.dir_exists(final_dir) {
-      os.create_dir(final_dir, nil, true)
+    if self.is_link {
+      var target = paths.link_target(
+        self.read().to_string(),
+        output,
+        os.real_path(base_dir),
+      )
+
+      if target != nil {
+        file(target).symlink(output)
+      }
+
+      return target != nil
     }
 
-    if self.data {
-      if !file(path, 'wb').write(self.data) {
-        return false
+    var handle = file(output, 'wb')
+
+    handle.open()
+
+    catch {
+      self.each(@(piece) {
+        handle.puts(piece)
+      })
+    } as problem
+
+    handle.close()
+
+    if problem != nil {
+      handle.delete()
+
+      if !instance_of(problem, ZipCorruptedError) {
+        raise problem
       }
 
-      var fh = file(path)
+      self.error = problem.message
 
-      var last_mod = self.last_modified.to_time()
-      if last_mod > 0 {
-        # var _time = time()
-        # if last_mod > _time {
-        #   last_mod = _time
-        # }
+      return false
+    }
 
-        fh.set_times(last_mod, last_mod)
-      }
+    var last_mod = self.last_modified.to_time()
 
-      if self.permission > 0 {
-        # self.permission holds the full Unix mode word as stored in the ZIP
-        # external_attribute high 16 bits (e.g. 0o100755 for a regular
-        # executable). chmod() only accepts the lower 12 permission/sticky/setid
-        # bits: passing the file-type bits (S_IFMT, 0o170000) alongside them
-        # produces the wrong mode or an outright error on some platforms.
-        # Mask with 0o7777 to strip the file-type nibble before the call.
-        fh.chmod(
-          self.permission & 0xFFF,
-        ) # 0xFFF = 0o7777: strips file-type bits, keeps rwx + setid + sticky
-      }
+    if last_mod > 0 {
+      handle.set_times(last_mod, last_mod)
+    }
+
+    # Only the permissions, without the kind of file, setuid and setgid.
+    if self.permission > 0 {
+      handle.chmod(self.permission & 0c777)
     }
 
     return true
   }
+}
+
+# Creates a directory for the output. Returns `false` if it's outside of
+# `base_dir`, which can be because of a link.
+def _make_directory(directory, base_dir) {
+  if !os.dir_exists(base_dir) {
+    os.create_dir(base_dir, nil, true)
+  }
+
+  if !os.path_contains(base_dir, directory) or
+      !os.path_contains(os.real_path(base_dir), paths.real_path_of(directory)) {
+    return false
+  }
+
+  if !os.dir_exists(directory) {
+    os.create_dir(directory, nil, true)
+  }
+
+  return true
 }
 
 /**
@@ -346,6 +588,12 @@ class ZipFile {
   var files = []
 
   /**
+   * The names of the directories that have an entry of their own
+   * @type List<string>
+   */
+  var directories = []
+
+  /**
    * Exports the all files in the ZipFile to files on the
    * machine. If base_dir is given, the files will be exported
    * into the base_dir and all directories will be created inside
@@ -359,20 +607,420 @@ class ZipFile {
    * @returns bool
    */
   export(base_dir: ?string) {
-    if base_dir != nil and !is_string(base_dir) {
-      raise TypeError('string expected in argument 1 (base_dir)')
+    if !base_dir {
+      base_dir = os.cwd()
     }
 
-    if !base_dir {
-      base_dir = ''
-    }
-    for zip_item in self.files {
-      if !zip_item.export(base_dir) {
+    for directory in self.directories {
+      if !_make_directory(os.join_paths(base_dir, directory), base_dir) {
         return false
       }
     }
 
-    return true
+    return self.files.every(@(item) => item.export(base_dir))
+  }
+}
+
+/**
+ * Writes a ZIP archive in pieces, for example while it's sent to a browser.
+ *
+ * ```zuri
+ * import compress.zip
+ *
+ * var archive = bytes(0)
+ * var writer = zip.ZipWriter(@(data) {
+ *   archive.extend(data)
+ * })
+ *
+ * writer.start_file('hello.txt')
+ * writer.write('hello '.to_bytes())
+ * writer.write('world'.to_bytes())
+ * writer.end_file()
+ * writer.close()
+ * ```
+ */
+class ZipWriter {
+
+  /**
+   * How many bytes of the archive were written so far
+   * @type number
+   */
+  var size = 0
+
+  var _write
+  var _method
+  var _level
+  var _is_64
+
+  # Replaces bytes that were written before, if that's possible.
+  var _replace
+
+  var _entries = []
+  var _entry
+  var _encoder
+
+  /**
+   * @param function(1) write: receives the next bytes of the archive
+   * @param ?number method: the compression method, one of `ZIP_STORED`,
+   *    `ZIP_DEFLATE` and `ZIP_BZIP2`. Default value is `ZIP_DEFLATE`.
+   * @param ?number level: the compression level. `ZIP_DEFLATE` has the
+   *    levels from 0 to 9, and 6 is its default. `ZIP_BZIP2` has the ones
+   *    from 1 to 9, and 9 is its default.
+   * @param ?bool use_zip_64: whether to use ZIP64 even if it isn't
+   *    necessary. Default value is `false`.
+   * @constructor
+   */
+  @new(
+    write: function,
+    method: ?number,
+    level: ?number,
+    use_zip_64: ?bool,
+    _replace,
+  ) {
+    if method == nil {
+      method = ZIP_DEFLATE
+    } else if ![ZIP_STORED, ZIP_DEFLATE, ZIP_BZIP2].contains(method) {
+      raise Error('Compression method (${method}) not supported.')
+    }
+
+    self._write = write
+    self._method = method
+    self._level = level
+    self._is_64 = use_zip_64 == true
+    self._replace = _replace
+    self._entries = []
+  }
+
+  _send(data) {
+    if !data.is_empty() {
+      var write = self._write
+
+      self.size += data.length()
+      write(data)
+    }
+  }
+
+  # The beginning of an entry in front of its content and in the list at the
+  # end, which have the same numbers in the same order.
+  _numbers(entry) {
+    # The fields of ZIP64 replace both sizes in this case.
+    var is_large = entry.is_large
+
+    return pack(
+      'v5V3v2',
+      is_large ? _Z_64_VERSION : _Z_DEFAULT_VERSION,
+      entry.flags,
+      entry.method,
+      entry.time[0],
+      entry.time[1],
+      entry.crc,
+      is_large ? ZIP_FILE_MAX : entry.packed,
+      is_large ? ZIP_FILE_MAX : entry.size,
+      entry.name.length(),
+      entry.exact_time.length() + (is_large ? entry.large_length : 0),
+    )
+  }
+
+  _local_header(entry) {
+    var header = pack('V', _LOCAL)
+
+    header.extend(self._numbers(entry))
+    header.extend(entry.name)
+
+    if entry.is_large {
+      header.extend(pack('v2P2', _EXTRA_64, 16, entry.size, entry.packed))
+    }
+
+    header.extend(entry.exact_time)
+
+    return header
+  }
+
+  _start(name, stat, kind, permission) {
+    if self._entry != nil {
+      raise Error('"${self._entry.name.to_string()}" has not been ended')
+    }
+
+    if self._entries == nil {
+      raise Error('the zip file is closed')
+    }
+
+    stat = stat or {}
+    name = name.replace(_path_replace_regex, '/')
+
+    var mtime = stat.get('mtime', nil)
+    var mode = stat.get('mode', nil) or permission
+    var flags = 0
+    var exact_time = bytes(0)
+
+    if mtime == nil {
+      mtime = time()
+    }
+
+    mtime = mtime.floor()
+
+    if mtime >= 0 and mtime <= _LATEST {
+      exact_time = pack('v2C1V1', _EXTRA_TIME, 5, 1, mtime)
+    }
+
+    # Programs that extract the archive need to know what kind of file it is,
+    # or they ignore the permissions.
+    if mode & _KIND == 0 {
+      mode |= kind
+    }
+
+    var data = name.to_bytes()
+
+    if data.length() != name.length() {
+      flags |= _IS_UTF8
+    }
+
+    var entry = {
+      name: data,
+      flags,
+      method: ZIP_STORED,
+      time: _dos_from(mtime),
+      exact_time,
+      attributes: mode * 65536,
+      offset: self.size,
+      is_large: false,
+      large_length: 20,
+      crc: 0,
+      packed: 0,
+      size: 0,
+    }
+
+    return entry
+  }
+
+  /**
+   * Adds a directory.
+   *
+   * @param string name
+   * @param ?dict stat: can have an `mtime` and a `mode`, as for
+   *    `start_file()`
+   */
+  create_dir(name: string, stat: ?dict) {
+    if !name.ends_with('/') {
+      name += '/'
+    }
+
+    var entry = self._start(name, stat, _DIRECTORY, 0c755)
+
+    # The same in the attributes of MS-DOS.
+    entry.attributes += 0x10
+    self._send(self._local_header(entry))
+    self._entries.append(entry)
+  }
+
+  /**
+   * Starts a file. Its content follows with `write()`.
+   *
+   * `stat` is optional, and so is everything in it:
+   *
+   * - `mtime`: the time of the last change, in seconds since the Unix
+   *   epoch. The default is now.
+   * - `mode`: the permissions. The default is `0c644`.
+   * - `size`: the size of the content, if it's known. It decides about
+   *   the use of ZIP64, which a few old programs can't read. Without
+   *   a size, ZIP64 is used because the file could become large.
+   *
+   * The dictionary returned by `file.stats()` has all of them.
+   *
+   * @param string name
+   * @param ?dict stat
+   */
+  start_file(name: string, stat: ?dict) {
+    var entry = self._start(name, stat, _REGULAR, 0c644)
+    var size = stat ? stat.get('size', nil) : nil
+
+    entry['method'] = self._method
+    entry['is_large'] = self._is_64 or size == nil or size >= _LARGE
+
+    if self._replace == nil {
+      entry.flags |= _SIZES_FOLLOW
+    }
+
+    self._send(self._local_header(entry))
+    entry['start'] = self.size
+    self._entry = entry
+
+    if self._method == ZIP_DEFLATE {
+      self._encoder = deflate.DeflateEncoder(
+        self._level == nil ? 6 : self._level,
+      )
+    } else if self._method == ZIP_BZIP2 {
+      self._encoder = bzip2.Bzip2Encoder(self._level)
+    } else {
+      self._encoder = nil
+    }
+  }
+
+  /**
+   * Writes a part of the file's content.
+   *
+   * @param bytes data
+   */
+  write(data: bytes) {
+    var entry = self._entry
+
+    if entry == nil {
+      raise Error('no file has been started')
+    }
+
+    if data.is_empty() {
+      return
+    }
+
+    entry.crc = checksum.crc32(data, entry.crc)
+    entry.size += data.length()
+
+    if self._encoder == nil {
+      self._send(data)
+    } else {
+      self._encoder.write(data)
+      self._send(self._encoder.take())
+    }
+  }
+
+  /**
+   * Ends the file.
+   */
+  end_file() {
+    var entry = self._entry
+
+    if entry == nil {
+      raise Error('no file has been started')
+    }
+
+    if self._encoder != nil {
+      self._send(self._encoder.finish())
+      self._encoder = nil
+    }
+
+    entry.packed = self.size - entry.start
+
+    if !entry.is_large and entry.size.max(entry.packed) >= ZIP_FILE_MAX {
+      raise Error(
+        '"${entry.name.to_string()}" is larger than the size it was started with',
+      )
+    }
+
+    if self._replace == nil {
+      self._send(
+        pack(
+          entry.is_large ? 'V2P2' : 'V4',
+          _DESCRIPTOR,
+          entry.crc,
+          entry.packed,
+          entry.size,
+        ),
+      )
+    } else {
+      var replace = self._replace
+
+      replace(entry.offset, self._local_header(entry))
+    }
+
+    self._entries.append(entry)
+    self._entry = nil
+  }
+
+  /**
+   * Writes the list of files, which is the end of the archive.
+   *
+   * @param ?string comment: a comment about the archive
+   */
+  close(comment: ?string) {
+    if self._entry != nil {
+      raise Error('"${self._entry.name.to_string()}" has not been ended')
+    }
+
+    if self._entries == nil {
+      raise Error('the zip file is closed')
+    }
+
+    var start = self.size
+
+    for entry in self._entries {
+      entry.is_large = self._is_64 or
+          entry.size.max(entry.packed).max(entry.offset) >= ZIP_FILE_MAX
+      entry.large_length = 28
+
+      var header = pack('Vv', _CENTRAL, _os << 8 | _Z_64_VERSION)
+
+      header.extend(self._numbers(entry))
+      header.extend(
+        pack(
+          'v3V2',
+          0, # length of the comment
+          0, # disk
+          0, # internal attributes
+          entry.attributes,
+          entry.is_large ? ZIP_FILE_MAX : entry.offset,
+        ),
+      )
+      header.extend(entry.name)
+
+      if entry.is_large {
+        header.extend(
+          pack('v2P3', _EXTRA_64, 24, entry.size, entry.packed, entry.offset),
+        )
+      }
+
+      header.extend(entry.exact_time)
+      self._send(header)
+    }
+
+    self._finish(start, comment ? comment.to_bytes() : bytes(0))
+    self._entries = nil
+  }
+
+  _finish(start, comment) {
+    var count = self._entries.length()
+    var end = self.size
+    var length = end - start
+    var is_large = self._is_64 or
+        count >= ZIP_FILE_COUNT_LIMIT or
+        end >= ZIP_FILE_MAX
+
+    if comment.length() > _COMMENT_LIMIT {
+      raise Error('the comment is longer than ${_COMMENT_LIMIT} bytes')
+    }
+
+    if is_large {
+      self._send(
+        pack(
+          'VPv2V2P4',
+          _END_64,
+          44, # length of the rest
+          _os << 8 | _Z_64_VERSION,
+          _Z_64_VERSION,
+          0, # this disk
+          0, # the disk where the list starts
+          count,
+          count,
+          length,
+          start,
+        ),
+      )
+      self._send(pack('V2PV', _LOCATOR_64, 0, end, 1))
+    }
+
+    self._send(
+      pack(
+        'Vv4V2v',
+        _END,
+        0,
+        0,
+        is_large ? ZIP_FILE_COUNT_LIMIT : count,
+        is_large ? ZIP_FILE_COUNT_LIMIT : count,
+        is_large ? ZIP_FILE_MAX : length,
+        is_large ? ZIP_FILE_MAX : start,
+        comment.length(),
+      ),
+    )
+    self._send(comment)
   }
 }
 
@@ -382,19 +1030,20 @@ class ZipFile {
  */
 class ZipArchive {
 
+  /**
+   * A comment about the archive. Set it before `save()` to add one, and
+   * read it after `read()` or `entries()`.
+   * @type ?string
+   */
   var comment
 
   # The working zip file
   var _file
 
-  # The working file handle
+  # The file and the writer while the archive is created
   var _handle
+  var _writer
 
-  # central directory
-  var _ctrl_dir = bytes(0)
-
-  var _ctrl_dir_length = 0
-  var _old_offset = 0
   var _is_64 = false
   var _compression_method = ZIP_DEFLATE
 
@@ -402,70 +1051,44 @@ class ZipArchive {
    * @param string path
    * @param ?number compression_method: Default value is
    *    `ZIP_DEFLATE`
-   * @param ?bool use_zip_64: Default value is `false`.
+   * @param ?bool use_zip_64: whether to create a ZIP64 archive even if
+   *    that isn't necessary. Default value is `false`.
    * @constructor
    */
   @new(path: string, compression_method: ?number, use_zip_64: ?bool) {
-    if !is_string(path) {
-      raise TypeError('string expected in argument 1 (path)')
-    }
-    if compression_method != nil and !is_number(compression_method) {
-      raise TypeError('number expected in argument 2 (compression_method)')
-    }
-    if use_zip_64 != nil and !is_bool(use_zip_64) {
-      raise TypeError('boolean expected in argument 3 (use_zip_64)')
-    }
     self._file = path
-    self._is_64 = use_zip_64 == nil ? false : use_zip_64
+    self._is_64 = use_zip_64 == true
 
     if compression_method != nil {
       self._compression_method = compression_method
     }
   }
 
-  _get_new_offset() {
-    if self._handle {
-      self._handle.seek(0, io.SEEK_END)
-      return self._handle.tell()
-    }
-    return 0
-  }
-
   _write_open() {
-    if self._handle == nil {
-      self._handle = file(self._file, 'wb')
-      if !self._handle.open() {
-        raise Error('could not create new zip file')
-      }
-    }
-  }
-
-  _is_within_bound(data) {
-    # zip64 is always within bound.
-    if self._is_64 {
-      return true
+    if self._writer != nil {
+      return
     }
 
-    var min_size = self._ctrl_dir.length() +
-        (self._handle ? self._handle.stats().size : 0) +
-        _ZIP_META_SIZE
+    var handle = file(self._file, 'wb')
 
-    var data_size = data ? data.length() : 0
-
-    if min_size + data_size < ZIP_MAX and
-        data_size < ZIP_FILE_MAX and
-        self._ctrl_dir_length < ZIP_FILE_COUNT_LIMIT {
-      return true
+    if !handle.open() {
+      raise Error('could not create new zip file')
     }
 
-    return false
-  }
-
-  _dos_from_date(date) {
-    var dos_date = (date.year - 1980) << 9 | date.month << 5 | date.day,
-        dos_time = date.hour << 11 | date.minute << 5 | (date.seconds // 2)
-
-    return [dos_time, dos_date]
+    self._handle = handle
+    self._writer = ZipWriter(
+      @(data) {
+        handle.puts(data)
+      },
+      self._compression_method,
+      nil,
+      self._is_64,
+      @(offset, data) {
+        handle.seek(offset, 0)
+        handle.puts(data)
+        handle.seek(0, 2)
+      },
+    )
   }
 
   /**
@@ -475,112 +1098,8 @@ class ZipArchive {
    * @returns bool
    */
   create_dir(name: string) {
-
-    # Ensure file is within Zip format limit bound.
-    if !self._is_within_bound() {
-      return false
-    }
-
     self._write_open()
-
-    name = name.replace(_path_replace_regex, '/')
-
-    var mod_date = self._dos_from_date(date.localtime())
-
-    # Set UTF-8 flag (bit 11) if name contains non-ASCII characters.
-    var gpflag = 0
-    for ch in name {
-      if ch.to_number() > 127 {
-        gpflag = 0x0800
-        break
-      }
-    }
-
-    var fr = _file_head_sig.to_bytes()
-
-    fr.extend(
-      pack(
-        'v5',
-        self._is_64
-            ? _Z_64_VERSION
-            : _Z_DEFAULT_VERSION, # version needed to extract
-        gpflag, # general purpose bit flag
-        ZIP_STORED, # compression method: directories are always stored, never compressed
-        mod_date[0], # last mod time
-        mod_date[1], # last mod date
-      ),
-    )
-
-    fr.extend(
-      pack(
-        'V3v2',
-        0, # crc32
-        0, # compressed filesize
-        0, # uncompressed filesize
-        name.length(), # length of filename
-        0, # extra field length
-      ),
-    )
-
-    fr.extend(name.to_bytes())
-    # end of 'local file header' segment
-
-    # no 'file data' segment for path
-
-    # 'data descriptor' segment (optional but necessary if archive is not served as file)
-    # The signature PK\x07\x08 is required by the spec for strict parsers.
-    fr.extend('PK\x07\x08'.to_bytes())
-    fr.extend(
-      pack(
-        self._is_64 ? 'P3' : 'V3',
-        0, # crc32
-        0, # compressed filesize
-        0, # uncompressed filesize
-      ),
-    )
-
-    # add this entry to array
-    self._handle.puts(fr)
-    fr.dispose()
-
-    var new_offset = self._get_new_offset()
-
-    # ext. file attributes mirrors MS-DOS directory attr byte, detailed
-    # at http:#support.microsoft.com/support/kb/articles/Q125/0/19.asp
-
-    var extract_version = self._is_64 ? _Z_64_VERSION : _Z_DEFAULT_VERSION
-    var creator = _os | extract_version
-
-    # now add to central record
-    self._ctrl_dir.extend(_central_head_sign.to_bytes())
-    self._ctrl_dir.extend(
-      pack(
-        'v6V3v5V2',
-        creator, # version made by
-        extract_version, # version needed to extract
-        gpflag, # general purpose bit flag (matches local header)
-        0, # compression method (stored)
-        mod_date[0], # last mod time
-        mod_date[1], # last mod date
-        0, # crc32
-        0, # compressed filesize
-        0, # uncompressed filesize
-        name.length(), # length of filename
-        0, # extra field length
-        0, # file comment length
-        0, # disk number start
-        0, # internal file attributes
-        0c0040755 << 16 >>> 0, # external file attributes - 'archive' bit set
-        self._old_offset, # relative offset of local header
-      ),
-    )
-
-    self._old_offset = new_offset
-
-    self._ctrl_dir.extend(name.to_bytes())
-
-    # optional extra field, file comment goes here
-    self._ctrl_dir_length++
+    self._writer.create_dir(name)
 
     return true
   }
@@ -590,180 +1109,32 @@ class ZipArchive {
    * data.
    *
    * `stat` sets the modification time and permissions of the entry.
-   * It must have an `mtime`, in seconds since the Unix epoch, and a
+   * It can have an `mtime`, in seconds since the Unix epoch, and a
    * `mode`. The dictionary returned by `file.stats()` has both.
    *
    * @param string path
    * @param bytes|string data
-   * @param dict stat
+   * @param ?dict stat: the default is the current time and `0c644`
    * @returns bool
    */
-  create_file(path: string, data: bytes|string, stat: dict) {
-    # Only a string argument gets converted here, and only that
-    # conversion's result gets disposed further down: a bytes
-    # argument belongs to the caller, and this method must never
-    # dispose an object it didn't allocate itself.
-    var owns_data = is_string(data)
-    if owns_data {
-      data = data.to_bytes()
-    }
+  create_file(path: string, data: bytes|string, stat: ?dict) {
+    var content = is_string(data) ? data.to_bytes() : data
 
-    # Ensure file is within Zip format limit bound.
-    if !self._is_within_bound(data) {
-      return false
-    }
+    stat = stat ? stat.clone() : {}
+    stat['size'] = content.length()
 
     self._write_open()
+    self._writer.start_file(path, stat)
 
-    path = path.replace(_path_replace_regex, '/')
-
-    # # fix modified time bug
-    # var _time = time()
-    # if stat.mtime > _time {
-    #   stat.mtime = _time
-    # }
-
-    var mod_date = self._dos_from_date(date.from_time(stat.mtime))
-
-    var fr = _file_head_sig.to_bytes()
-
-    # Set the EFS (encoding follows specification) flag: bit 11 (0x0800):
-    # whenever the filename contains characters outside plain ASCII. This tells
-    # extractors the name is UTF-8 encoded, preventing mojibake on non-ASCII paths.
-    var gpflag = 0
-    for ch in path {
-      if ch.to_number() > 127 {
-        gpflag = 0x0800 # UTF-8 filename flag
-        break
-      }
+    iter var i = 0; i < content.length(); i += _PIECE {
+      self._writer.write(
+        content.length() <= _PIECE
+            ? content
+            : content[i, (i + _PIECE).min(content.length())],
+      )
     }
 
-    fr.extend(
-      pack(
-        'v5',
-        self._is_64
-            ? _Z_64_VERSION
-            : _Z_DEFAULT_VERSION, # version needed to extract
-        gpflag, # general purpose bit flag
-        self._compression_method, # compression method
-        mod_date[0], # last mod time
-        mod_date[1], # last mod date
-      ),
-    )
-
-    var unc_len = data.length()
-    var crc = checksum.crc32(data)
-
-    var uzdata = data
-    var was_compressed = false
-    if self._compression_method == ZIP_DEFLATE {
-      uzdata = deflate.compress(data)
-      was_compressed = true
-    } else if self._compression_method == ZIP_BZIP2 {
-      uzdata = bzip2.compress(data)
-      was_compressed = true
-    }
-
-    var c_len = uzdata.length()
-
-    fr.extend(
-      pack(
-        'V3v2',
-        crc, # crc32
-        c_len, # compressed filesize
-        unc_len, # uncompressed filesize
-        path.length(), # length of filename
-        0, # extra field length
-      ),
-    )
-
-    fr.extend(path.to_bytes())
-    # end of 'local file header' segment
-
-    # 'file data' segment
-    fr.extend(uzdata)
-    # uzdata is a genuinely new buffer only when compression actually
-    # ran; for ZIP_STORED it's the very same object as data, so
-    # disposing both would be a double-dispose of one buffer.
-    if was_compressed {
-      uzdata.dispose()
-    }
-    # Only dispose data if this method allocated it itself (a string
-    # argument converted to bytes above): a bytes argument belongs
-    # to the caller and must never be disposed out from under them.
-    if owns_data {
-      data.dispose()
-    }
-
-    # 'data descriptor' segment (optional but necessary if archive is not served as file)
-    # The signature PK\x07\x08 is required by the spec for strict parsers.
-    fr.extend('PK\x07\x08'.to_bytes())
-    fr.extend(
-      pack(
-        self._is_64 ? 'P3' : 'V3',
-        crc, # crc32
-        c_len, # compressed filesize
-        unc_len, # uncompressed filesize
-      ),
-    )
-
-    # add this entry to array
-    self._handle.puts(fr)
-    fr.dispose()
-
-    var new_offset = self._get_new_offset()
-
-    var extract_version = self._is_64 ? _Z_64_VERSION : _Z_DEFAULT_VERSION
-
-    # The ZIP spec stores the full Unix mode (including file-type bits) in the
-    # high 16 bits of external_attributes. stat.mode from Zuri's file.stats()
-    # may return only the permission bits (e.g. 0o755) without the S_IFREG
-    # file-type sentinel (0o100000). Without those bits, Unix extractors (macOS
-    # unzip, Info-ZIP, etc.) cannot identify the entry as a regular file and
-    # therefore skip restoring permissions altogether: the root cause of the
-    # bug where extracted files always revert to default permissions.
-    #
-    # Fix: if the file-type nibble (bits 12-15, masked by S_IFMT = 0o170000)
-    # is absent, inject S_IFREG (0o100000) before shifting into position.
-    var _mode = stat.mode
-    if (_mode & 0xF000) == 0 { # S_IFMT mask: no file-type bits present
-      _mode |= 0x8000 # S_IFREG: mark as regular file
-    }
-    var permission = (_mode << 16) >>> 0
-
-    var creator = _os | extract_version
-
-    # now add to central directory record
-    self._ctrl_dir.extend(_central_head_sign.to_bytes())
-    self._ctrl_dir.extend(
-      pack(
-        'v6V3v5V2',
-        creator, # version made by
-        extract_version, # version needed to extract
-        gpflag, # general purpose bit flag (matches local header)
-        self._compression_method, # compression method
-        mod_date[0], # last mod time
-        mod_date[1], # last mod date
-        crc, # crc32
-        c_len, # compressed filesize
-        unc_len, # uncompressed filesize
-        path.length(), # length of filename
-        0, # extra field length
-        0, # file comment length
-        0, # disk number start
-        0, # internal file attributes
-        permission, # external file attributes (32 - DOS Archive flag)
-        self._old_offset, # relative offset of local header
-      ),
-    )
-
-    self._ctrl_dir.extend(path.to_bytes())
-
-    # best to set this after adding the central directory.
-    self._old_offset = new_offset
-
-    # optional extra field, file comment goes here
-    self._ctrl_dir_length++
+    self._writer.end_file()
 
     return true
   }
@@ -778,106 +1149,58 @@ class ZipArchive {
    * @returns bool
    */
   add_file(path: string, destination: ?string) {
-    var f = file(path, 'rb')
-    if !f.exists() {
+    var source = file(path, 'rb')
+    if !source.exists() {
       raise Error('file ${path} not found')
     }
 
-    if !destination {
-      destination = f.name()
-    } else {
-      destination = destination.replace(_path_replace_regex, '/')
-    }
+    self._write_open()
+    source.open()
 
-    var content = f.read()
-    var r = self.create_file(destination, content, f.stats())
-    # content is ours (read from a file we opened here), so we dispose
-    # it ourselves: create_file() never disposes a bytes argument it
-    # was handed, only a string one it converted internally.
-    content.dispose()
+    catch {
+      self._writer.start_file(destination or source.name(), source.stats())
 
-    return r
-  }
+      var piece
 
-  _add_files(path, dir, file_blacklist, ext_blacklist) {
-    var gpath = os.join_paths(path, dir)
-
-    if os.dir_exists(gpath) {
-      var sources = os.read_dir(gpath, true)
-      for source in sources {
-
-        if source != '.' and source != '..' {
-          var npath = os.join_paths(gpath, source)
-
-          if os.is_dir(npath) {
-            continue
-          }
-
-          var destination = npath
-
-          var cur_dir = os.cwd()
-          if destination.starts_with(cur_dir) {
-            destination = destination[cur_dir.length(),]
-
-            # Just in case...
-            if destination.starts_with(os.path_separator) {
-              destination = destination[1,]
-            }
-          }
-
-          # check file blacklist: skip this entry, do not abort the whole walk
-          if file_blacklist.contains(destination) {
-            continue
-          }
-
-          # check ext blacklist: skip this entry, do not abort the whole walk
-          var skip = false
-          for ext in ext_blacklist {
-            if source.ends_with('.${ext}') {
-              skip = true
-              break
-            }
-          }
-
-          if skip {
-            continue
-          }
-
-          destination = destination.replace('~[.]+\\/~', '')
-
-          var f = file(npath, 'rb')
-          var content = f.read()
-          var r = self.create_file(destination, content, f.stats())
-          content.dispose()
-
-          if !r {
-            return false
-          }
-        }
+      while !(piece = source.gets(_PIECE)).is_empty() {
+        self._writer.write(piece)
       }
+
+      self._writer.end_file()
+    } as problem
+
+    source.close()
+
+    if problem != nil {
+      raise problem
     }
 
     return true
   }
 
   /**
-   * Adds `directory` and everything in it to the archive, under the
-   * path `dir` in the archive.
+   * Adds everything in `directory` to the archive. The names in the
+   * archive are the paths from `base`.
    *
-   * - If `file_blacklist` isn't empty, every file whose path matches an
-   *   entry in it is skipped.
+   * Links to files are added as files, and links to directories are left
+   * out, as is the archive itself.
+   *
+   * - If `file_blacklist` isn't empty, every file whose path from `base`
+   *   matches an entry in it is skipped.
    * - If `ext_blacklist` isn't empty, every file whose extension
    *   matches an entry in it is skipped.
    *
    * @param string directory
    * @param ?list file_blacklist: defaults to `[]`.
    * @param ?list ext_blacklist: defaults to `[]`.
+   * @param ?string base: defaults to `os.cwd()`.
    * @returns bool
    */
   add_directory(
     directory: string,
     file_blacklist: ?list,
     ext_blacklist: ?list,
+    base: ?string,
   ) {
     directory = directory.replace(_path_replace_regex, '/')
 
@@ -885,321 +1208,329 @@ class ZipArchive {
       raise Error('directory ${directory} not found')
     }
 
-    if !file_blacklist {
-      file_blacklist = []
-    }
-    if !ext_blacklist {
-      ext_blacklist = []
-    }
+    self._write_open()
 
-    return self._add_files(directory, '', file_blacklist, ext_blacklist)
-  }
+    var files = file_blacklist or []
+    var extensions = ext_blacklist or []
+    var own_path = os.real_path(self._file)
 
-  /**
-   * Reads the zip file in the specified path and returns a list
-   * of ZipFile describing it's contents.
-   *
-   * @param string path
-   * @returns ZipFile
-   */
-  read() {
+    base = os.abs_path(base or os.cwd()) + os.path_separator
 
-    # Get stats.
-    var fh = file(self._file, 'rb')
-    var zip_stats = fh.stats()
+    for source in os.read_dir(directory, true) {
+      var path = os.join_paths(directory, source)
+      var is_dir = os.is_dir(path)
 
-    if zip_stats.size > ZIP_FILE_MAX {
-      raise Error(_64_required)
-    }
-
-    var zip_file = ZipFile()
-
-    # File information
-    zip_file.name = self._file
-    zip_file.last_modified = date.from_time(zip_stats.mtime)
-    zip_file.time_created = date.from_time(zip_stats.ctime)
-    zip_file.size = zip_stats.size
-    zip_file.handle = fh
-
-    # Read file
-    var filedata = fh.read()
-
-    # Break into sections
-    var filesecta = filedata.split(
-      (self._is_64 ? _central_end_sign64 : _central_end_sign).to_bytes(),
-    )
-
-    if filesecta.length() < 2 {
-      return zip_file
-    }
-
-    # ZIP Comment
-    var unpackeda = unpack('x16/v1:length', filesecta[1])
-    self.comment = filesecta[1][18, 18 + unpackeda['length']]
-    # self.comment = self.comment.replace('~\\r(\\n)?~', '\n')  # CR + LF and CR -> LF
-
-    # Cut entries from the central directory
-    filesecta = filedata.split(
-      (self._is_64 ? _central_end_sign64 : _central_end_sign).to_bytes(),
-    )
-    filesecta = filesecta[0].split(_file_head_sig.to_bytes())
-    filesecta = filesecta[1,] # Removes empty entry/signature
-
-    var central_heads = filesecta[-1].split(_central_head_sign.to_bytes())
-    central_heads = central_heads[1,]
-
-    iter var i = 0; i < filesecta.length(); i++ {
-      var filedata = filesecta[i]
-
-      # central_heads may have fewer entries than filesecta if any file payload
-      # happens to contain the PK\x01\x02 byte sequence. Skip safely.
-      if i >= central_heads.length() {
-        break
-      }
-
-      var central_head = central_heads[i]
-
-      # CRC:crc, FD:file date, FT: file time, CM: compression method, GPF: general purpose flag, VN: version needed, CS: compressed size, UCS: uncompressed size, FNL: filename length
-      var entrya = {}
-      entrya['error'] = nil
-
-      unpackeda = unpack(_central_file_head_unpack, central_head)
-
-      # Since some zip archive creators can have misleading records in
-      # the central directory, it is important that we decode the local
-      # file header as well so we can fix any discrepancies.
-      var local_unpackeda = unpack(_local_file_head_unpack, filedata)
-
-      # Check for encryption
-      var isencrypted = (unpackeda['general_purpose'] & 0x0001) > 0
-          ? true
-          : false
-
-      # Check for value block after compressed data.
-      # The data descriptor is either 12 bytes (no signature, crc+sizes
-      # only) or 16 bytes (an optional PK\x07\x08 signature followed by
-      # the same values): 20 bytes instead of 12 in zip64, since the
-      # two size fields grow from 4 to 8 bytes each. Either way, the
-      # value block itself is always the LAST `value_size` bytes of
-      # filedata regardless of whether the signature precedes it, so
-      # there's no need to locate the signature just to unpack the values.
-      if unpackeda['general_purpose'] & 0x0008 > 0 {
-        var value_size = self._is_64 ? 20 : 12
-        var dd_offset = filedata.length() - value_size
-        var unpackeda2 = unpack(
-          self._is_64 ? _file_size_unpack64 : _file_size_unpack,
-          filedata[dd_offset,],
-        )
-
-        unpackeda['crc'] = unpackeda2['crc']
-        unpackeda['size_compressed'] = unpackeda2['size_compressed'] # was wrongly set to size_uncompressed
-        unpackeda['size_uncompressed'] = unpackeda2['size_uncompressed']
-      }
-
-      # A very common bug is to have different extra_field_length in the central
-      # header and the local header. If we find ourselves here, the local header
-      # must be our final source of truth.
-      if local_unpackeda['extra_field_length'] !=
-          unpackeda['extra_field_length'] {
-        unpackeda['extra_field_length'] = local_unpackeda['extra_field_length']
-      }
-
-      entrya['name'] = filedata[26, 26 + unpackeda['filename_length']]
-          .to_string()
-
-      # skip directories
-      if entrya['name'][-1] == '/' {
+      # A directory has a name because of the files in it. Only an empty one
+      # needs an entry.
+      if source == '.' or
+          source == '..' or
+          (is_dir and
+              (os.is_symlink(path) or os.read_dir(path).length() > 2)) or
+          os.real_path(path) == own_path or
+          extensions.some(@(extension) => source.ends_with('.${extension}')) {
         continue
       }
 
-      entrya['dir'] = os.dir_name(entrya['name']) or nil
-      entrya['dir'] = entrya['dir'] == '.' ? '' : entrya['dir']
-      entrya['name'] = os.base_name(entrya['name'])
+      var name = os.abs_path(path)
 
-      filedata = filedata[26 +
-          unpackeda['filename_length'] +
-          unpackeda['extra_field_length'],]
+      name = name.starts_with(base) ? name[base.length(),] : path
 
-      # Bound filedata to exactly the compressed payload. It was sliced
-      # out by searching for the NEXT entry's PK\x03\x04 signature (or,
-      # for the last entry in the archive, by nothing at all: the raw
-      # bytes ran straight into the central directory that follows),
-      # neither of which reliably lands on the true end of this entry's
-      # data. size_compressed is already known at this point (from the
-      # central header, corrected above from the data descriptor when
-      # present), so trust it instead: this is what stopped the last
-      # entry in an archive coming out with the whole central directory
-      # appended to its content.
-      filedata = filedata[0, unpackeda['size_compressed']]
-
-      var decoded = false
-
-      if isencrypted {
-        entrya['error'] = 'Encryption is not supported.'
-      } else {
-        var method = unpackeda['compress_method']
-
-        using method {
-          when 0 {
-            # Stored: not compressed, continue as is
-            decoded = filedata.clone()
-          }
-          when 8 { # Deflated
-            catch {
-              decoded = deflate.decompress(filedata)
-            } as e {
-              entrya['error'] = e.message
-            }
-          }
-          when 12 { # BZIP2
-            catch {
-              decoded = bzip2.decompress(filedata)
-            } as e {
-              entrya['error'] = e.message
-            }
-          }
-          default {
-            entrya['error'] = 'Compression method (${method}) not supported.'
-          }
-        }
-
-        if !entrya['error'] {
-          if decoded == false {
-            entrya['error'] = 'Decompression failed.'
-          } else if checksum.crc32(decoded) != unpackeda['crc'] {
-            # A CRC32 mismatch means the extracted bytes don't match what
-            # the archive claims they should be: corruption or tampering.
-            # Flagged per-entry (see ZipItem.error) rather than aborting
-            # the whole read(), so the rest of a large archive can still
-            # come through; a caller wanting stricter behavior can check
-            # .error across zip_file.files and refuse to use any of it.
-            #
-            # The declared uncompressed size isn't checked here: unlike
-            # CRC32 it's genuinely unreliable across different zip writers
-            #: but CRC32 is a real, standard integrity control and
-            # skipping it entirely (as this used to) means a corrupted or
-            # deliberately tampered entry would extract silently.
-            entrya['error'] = 'CRC32 checksum does not match the value given in the header: the entry may be corrupted or tampered with.'
-          }
-        }
+      if files.contains(name) {
+        continue
       }
 
-      var file_date = unpackeda['file_date']
-      var file_time = unpackeda['file_time']
-
-      entrya['filemtime'] = date(
-        ((file_date & 0xfe00) >> 9) + 1980, # year
-        (file_date & 0x01e0) >> 5, # month
-        (file_date &
-            0x001f), # day: DOS stores 1-31 directly, no adjustment needed
-        (file_time & 0xf800) >> 11, # hour: 0-23 direct, no adjustment needed
-        (file_time & 0x07e0) >> 5, # minute
-        (file_time & 0x001f) << 1, # second
+      # An archive has no absolute names, and none that lead upwards.
+      name = '/'.join(
+        name
+            .replace(_path_replace_regex, '/')
+            .split('/')
+            .filter(@(part) => !['', '.', '..'].contains(part)),
       )
 
-      entrya['data'] = entrya['error'] ? nil : decoded
-      filedata.dispose()
-
-      entrya.extend(unpackeda)
-      entrya.set('encrypted', isencrypted)
-
-      var tmp_permission = unpackeda['external_attribute'] >>> 16
-      var creator = pack('v', unpackeda['creator'])[1]
-
-      if (_is_unix and creator == 3) or (!_is_unix and creator == 10) {
-        # its a valid unix or windows permission for a regular file on the same operating
-        # regular files are all we are willing to risk setting permissions for
-        entrya['permission'] = tmp_permission
+      if is_dir {
+        self.create_dir(name)
       } else {
-        entrya['permission'] = 0
+        self.add_file(path, name)
       }
+    }
 
-      zip_file.files.append(ZipItem.from_dict(entrya))
+    return true
+  }
+
+  /**
+   * Reads the zip file and returns a ZipFile describing its contents,
+   * with the `data` of every file. An item that can't be read has an
+   * `error` instead.
+   *
+   * Everything is in memory at once. Use `entries()` for large archives.
+   *
+   * @returns ZipFile
+   * @throws ZipCorruptedError if it isn't a zip file
+   */
+  read() {
+    var zip_file = self.entries()
+
+    for item in zip_file.files {
+      if !item.error {
+        catch {
+          item.data = item.read()
+        } as problem {
+          item.error = problem.message
+        }
+      }
     }
 
     return zip_file
   }
 
   /**
+   * Returns a ZipFile with the items in the zip file, but without their
+   * `data`. Get the content of an item with `read()` or `each()`, or write
+   * it to a file with `export()`.
+   *
+   * @returns ZipFile
+   * @throws ZipCorruptedError if it isn't a zip file
+   */
+  entries() {
+    var handle = file(self._file, 'rb')
+
+    if !handle.exists() {
+      raise Error('file ${self._file} not found')
+    }
+
+    var stat = handle.stats()
+    var zip_file = ZipFile()
+
+    zip_file.name = self._file
+    zip_file.last_modified = date.from_time(stat.mtime)
+    zip_file.time_created = date.from_time(stat.ctime)
+    zip_file.size = stat.size
+    zip_file.handle = handle
+    zip_file.files = []
+    zip_file.directories = []
+
+    handle.open()
+
+    catch {
+      var end = _find_end(handle, stat.size)
+      var list = _part(handle, end.start, end.length)
+      var at = 0
+      var count = 0
+
+      self.comment = end.comment
+
+      while at < list.length() {
+        at = self._read_entry(zip_file, list, at, end.shift)
+        count++
+      }
+
+      # Some programs write more entries than the field can count.
+      if count % 65536 != end.count % 65536 {
+        raise ZipCorruptedError('the zip file is damaged or incomplete')
+      }
+    } as problem
+
+    handle.close()
+
+    if problem != nil {
+      raise problem
+    }
+
+    return zip_file
+  }
+
+  _read_entry(zip_file, list, at, shift) {
+    if at + 46 > list.length() {
+      raise ZipCorruptedError('the zip file is damaged or incomplete')
+    }
+
+    var about = unpack(
+      'V1:mark/v1:creator/v1:version/v1:flags/v1:method/v1:time/v1:date/' +
+          'V1:crc/V1:packed/V1:size/v1:name/v1:extra/v1:comment/v1:disk/' +
+          'v1:internal/V1:attributes/V1:offset',
+      list,
+      at,
+    )
+    var start = at + 46 + about.name
+    var end = start + about.extra
+
+    if about.mark != _CENTRAL or end + about.comment > list.length() {
+      raise ZipCorruptedError('the zip file is damaged or incomplete')
+    }
+
+    var path = list[at + 46, start].to_string()
+    var last_modified = _date_from(about.date, about.time)
+
+    while start + 4 <= end {
+      var field = unpack('v1:id/v1:length', list, start)
+      var position = start + 4
+
+      start = position + field.length
+
+      if start > end {
+        break
+      }
+
+      if field.id == _EXTRA_64 {
+        # It only has the numbers that don't fit into their own field.
+        for name in ['size', 'packed', 'offset'] {
+          if about[name] == ZIP_FILE_MAX and position + 8 <= start {
+            about[name] = unpack('P1:value', list, position).value
+            position += 8
+          }
+        }
+      } else if field.id == _EXTRA_TIME and
+          field.length >= 5 and
+          list[position] & 1 != 0 {
+        var mtime = unpack('V1:value', list, position + 1).value
+
+        if mtime <= _LATEST {
+          last_modified = date.from_time(mtime)
+        }
+      }
+    }
+
+    if path.ends_with('/') {
+      zip_file.directories.append(path.rtrim('/'))
+
+      return end + about.comment
+    }
+
+    # Permissions only mean something on the kind of system they're from. macOS
+    # has a number of its own.
+    var system = about.creator >> 8
+    var has_mode = _is_unix ? system == 3 or system == 19 : system == 10
+    var mode = has_mode ? about.attributes // 65536 : 0
+    var directory = os.dir_name(path)
+    var item = ZipItem(self._file, about.offset + shift)
+
+    item.name = os.base_name(path)
+    item.directory = directory == '.' ? '' : directory
+    item.path = path
+    item.is_link = mode & _KIND == _LINK
+    item.compression_method = about.method
+    item.crc = about.crc
+    item.last_modified = last_modified
+    item.compressed_size = about.packed
+    item.uncompressed_size = about.size
+    item.is_encrypted = about.flags & _IS_ENCRYPTED != 0
+    item.permission = mode
+    item.error = ''
+
+    if item.is_encrypted {
+      item.error = 'Encryption is not supported.'
+    } else if ![ZIP_STORED, ZIP_DEFLATE, ZIP_BZIP2].contains(about.method) {
+      item.error = 'Compression method (${about.method}) not supported.'
+    }
+
+    zip_file.files.append(item)
+
+    return end + about.comment
+  }
+
+  /**
    * Saves the current Zip archive to file.
    *
-   * @param string filename
    * @returns bool
    */
   save() {
-    if self._handle and self._handle.is_open() {
-
-      # Record where the central directory begins BEFORE writing it.
-      # The end-of-central-directory record requires the offset to the
-      # START of the central directory. Calling tell() after puts() would
-      # capture the end offset instead, producing an invalid archive
-      # (unzip reports "missing N bytes in zipfile" and permissions are lost).
-      var ctrl_dir_offset = self._handle.tell()
-
-      self._handle.puts(self._ctrl_dir)
-
-      var extract_version = self._is_64 ? _Z_64_VERSION : _Z_DEFAULT_VERSION
-      var creator = _os | extract_version
-
-      if self._is_64 {
-        # zip64 end of Central directory record
-        var ending = _central_end_sign64.to_bytes()
-        ending.extend(_disk_record_sign.to_bytes())
-
-        ending.extend(
-          pack(
-            'Pvv',
-            44, # size of zip64 end of central directory record
-            creator, # version made by
-            extract_version, # version needed to extract
-          ),
-        )
-
-        ending.extend(_disk_record_sign64.to_bytes())
-
-        ending.extend(
-          pack(
-            'P4',
-            self._ctrl_dir_length, # total number of entries 'on this disk'
-            self._ctrl_dir_length, # total number of entries overall
-            self._ctrl_dir.length(), # size of central dir
-            0, # starting disk number
-          ),
-        )
-
-        # zip64 end of central directory locator.
-        ending.extend(_locator_end_sign64.to_bytes())
-        ending.extend(pack('VPV', 0, self._ctrl_dir.length(), 1))
-      }
-
-      # end of Central directory record
-      var ending = _central_end_sign.to_bytes()
-      ending.extend(_disk_record_sign.to_bytes())
-
-      ending.extend(
-        pack(
-          # self._is_64 ? 'PPPPv' : 'vvVVv',
-          'vvVVv',
-          self._ctrl_dir_length, # total number of entries 'on this disk'
-          self._ctrl_dir_length, # total number of entries overall
-          self._ctrl_dir.length(), # size of central dir
-          ctrl_dir_offset, # offset to start of central dir
-          0, # .zip file comment length
-        ),
-      )
-
-      self._handle.puts(ending)
-      self._handle.flush()
-      self._handle.close()
-
-      ending.dispose()
-      self._ctrl_dir.dispose()
-
-      return true
+    if self._writer == nil {
+      raise Error('zip file not open')
     }
 
-    raise Error('zip file not open')
+    self._writer.close(self.comment)
+    self._handle.flush()
+    self._handle.close()
+    self._handle = nil
+    self._writer = nil
+
+    return true
   }
+}
+
+# Finds the list of files, which an archive has at its end.
+def _find_end(handle, size) {
+  var tail_start = (size - _END_LENGTH - _COMMENT_LIMIT).max(0)
+  var tail = _part(handle, tail_start, size - tail_start)
+  var place = -1
+
+  iter var at = tail.length() - _END_LENGTH; at >= 0; at-- {
+    if tail[at] == 0x50 and
+        tail[at + 1] == 0x4b and
+        tail[at + 2] == 5 and
+        tail[at + 3] == 6 {
+      var over = tail.length() -
+          (at + _END_LENGTH + tail[at + 20] + tail[at + 21] * 256)
+
+      # The comment must end with the file. If none does, something was added
+      # after the archive, and the last possible place is used.
+      if over == 0 {
+        place = at
+        break
+      } else if over > 0 and place == -1 {
+        place = at
+      }
+    }
+  }
+
+  if place == -1 {
+    raise ZipCorruptedError('this is not a zip file, or it is incomplete')
+  }
+
+  var end = unpack('V1:mark/v4:n/V1:length/V1:start/v1:comment', tail, place)
+  var found = {
+    count: end.n4,
+    length: end.length,
+    start: end.start,
+    shift: 0,
+    comment: tail[place + _END_LENGTH, place + _END_LENGTH + end.comment]
+        .to_string(),
+  }
+  var list_end = tail_start + place
+
+  if (end.n4 == ZIP_FILE_COUNT_LIMIT or
+          end.length == ZIP_FILE_MAX or
+          end.start == ZIP_FILE_MAX) and
+      list_end >= 20 {
+    var locator = unpack(
+      'V1:mark/V1:disk/P1:place',
+      _part(handle, list_end - 20, 20),
+    )
+
+    if locator.mark == _LOCATOR_64 {
+      # Data in front of the archive moves it away from the given place.
+      for at in [locator.place, list_end - 76] {
+        var large = at < 0 or at + 56 > size
+            ? { mark: 0 }
+            : unpack(
+                'V1:mark/P1:size/v2:version/V2:disk/P2:count/P1:length/P1:start',
+                _part(handle, at, 56),
+              )
+
+        if large.mark == _END_64 {
+          found.count = large.count2
+          found.length = large.length
+          found.start = large.start
+          list_end = at
+          break
+        }
+      }
+    }
+  }
+
+  # The list ends where the end starts. If that's not at the given place, there
+  # is something in front of the archive, such as a program that extracts it.
+  var start = list_end - found.length
+
+  if start != found.start and
+      (found.length < 4 or
+          found.start + 4 > size or
+          unpack('V1:mark', _part(handle, found.start, 4)).mark != _CENTRAL) {
+    found.shift = start - found.start
+    found.start = start
+  }
+
+  return found
 }
 
 /**
@@ -1210,43 +1541,31 @@ class ZipArchive {
  * This function returns `true` if the extraction was successful
  * and `false` otherwise.
  *
- * > **NOTE:** Set `is_zip64` to true if the size of the zip file
- * > exceeds `ZIP_MAX`.
- *
  * @param string file
  * @param ?string destination: Default value is `os.cwd()`.
- * @param ?bool is_zip64: Default value is `false`.
+ * @param ?bool is_zip64: has no effect, because ZIP64 is detected.
  * @returns bool
+ * @throws ZipCorruptedError if it isn't a zip file
  */
 def extract(file: string, destination: ?string, is_zip64: ?bool) {
-  if is_zip64 == nil {
-    is_zip64 = false
-  }
-
-  var zip = ZipArchive(file, nil, is_zip64)
-  var zip_file = zip.read()
-  return zip_file.export(destination)
+  return ZipArchive(file).entries().export(destination)
 }
 
 /**
  * Compresses the given path (file or directory) into the
  * destination zip archive.
- * @raises Error if file could not be written of zip max size
- *    exceeded.
  *
- * > When an Error is thrown because max size was exceeded, some
- * > files could have already been compressed. In this case, the
- * > zip archive will should still be usable but not all desired
- * > files will be contained in it.
+ * The names in the archive of a directory are the paths from that
+ * directory. Links to files are added as files, and links to directories
+ * are left out.
  *
- * > **NOTE:** Set `use_zip64` to true when compressing files
- * > exceeding `ZIP_FILE_MAX` or `ZIP_FILE_COUNT_LIMIT`
- *
- * @param string file
- * @param ?string destination: Default value is `os.cwd()`.
+ * @param string path
+ * @param ?string destination: Default value is the name of `path` with
+ *    `.zip` in `os.cwd()`.
  * @param ?number compression_method: Default value is
  *    `ZIP_DEFLATE`
- * @param ?bool is_zip64: Default value is `false`.
+ * @param ?bool use_zip64: whether to create a ZIP64 archive even if that
+ *    isn't necessary. Default value is `false`.
  * @returns bool
  */
 def compress(
@@ -1255,41 +1574,17 @@ def compress(
   compression_method: ?number,
   use_zip64: ?bool,
 ) {
-
   if !destination {
     destination = os.join_paths(os.cwd(), os.base_name(path)) + ZIP_EXT
-  }
-  destination = os.abs_path(destination)
-
-  if use_zip64 == nil {
-    use_zip64 = false
   }
 
   var zip = ZipArchive(destination, compression_method, use_zip64)
 
-  var completed = false
-
-  # If path points to a directory, archive a directory else archive as a file.
   if os.dir_exists(path) {
-    var current_directory = os.cwd()
-
-    # Resolve to absolute path BEFORE changing directory, so add_directory
-    # receives a path that is still valid after the cwd changes.
-    var abs_path = os.abs_path(path)
-
-    # Enter into the path so that we can treat the path as root.
-    os.change_dir(abs_path)
-
-    completed = zip.add_directory(abs_path)
-
-    os.change_dir(current_directory)
+    zip.add_directory(path, nil, nil, path)
   } else {
-    completed = zip.add_file(path)
+    zip.add_file(path)
   }
 
-  if !completed or !zip.save() {
-    raise Error(_64_required)
-  }
-
-  return true
+  return zip.save()
 }

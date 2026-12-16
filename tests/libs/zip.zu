@@ -42,6 +42,12 @@ def a_stat() {
   return { mtime: time().int(), mode: 0c644 }
 }
 
+# Where the content of the first entry starts. It follows 30 bytes, the name
+# and the extra fields, whose lengths are in those bytes.
+def content_start(raw) {
+  return 30 + raw[26] + raw[27] * 256 + raw[28] + raw[29] * 256
+}
+
 echo '═══════════════════════════════════════════════════════'
 echo '  compress.zip module: test suite'
 echo '═══════════════════════════════════════════════════════'
@@ -132,12 +138,9 @@ zc.create_file(
 zc.save()
 
 var raw = file(crc_path, 'rb').read()
-# Flip a byte inside the file's stored content region specifically: the
-# local file header is a fixed 30 bytes, followed by the filename
-# ('data.txt', 8 bytes), so content starts at byte 38: well clear of
-# any header/signature bytes, and clear of the central directory /
-# EOCD that follow the (short) content too.
-var flip_offset = 40
+# Flip a byte inside the file's stored content specifically, which is
+# clear of the headers and of the list of files at the end.
+var flip_offset = content_start(raw) + 2
 raw[flip_offset] = raw[flip_offset] ^ 0xFF
 file(crc_path, 'wb').write(raw)
 
@@ -162,9 +165,7 @@ zx.create_file('good.txt', 'this one is fine', a_stat())
 zx.save()
 
 var mixed_raw = file(mixed_path, 'rb').read()
-# Same reasoning as the CRC test above: byte 40 sits inside the content
-# region (30-byte header + 8-byte "good.txt" filename = offset 38).
-var mixed_flip = 40
+var mixed_flip = content_start(mixed_raw) + 2
 mixed_raw[mixed_flip] = mixed_raw[mixed_flip] ^ 0xFF
 file(mixed_path, 'wb').write(mixed_raw)
 
@@ -275,6 +276,336 @@ ok('free compress()/extract() helpers round-trip a directory tree')
 assert zip.ZIP_STORED == 0 and zip.ZIP_DEFLATE == 8 and zip.ZIP_BZIP2 == 12,
     'compression method constants must match their real ZIP-spec values'
 ok('compression method constants match the ZIP specification')
+
+# ---------------------------------------------------------------------------
+# Entries without their content
+# ---------------------------------------------------------------------------
+var large_content = bytes(3000000)
+
+for i in 0..(large_content.length()) {
+  large_content[i] = (i * 31 + i // 1000) % 251
+}
+
+for method in [zip.ZIP_STORED, zip.ZIP_DEFLATE, zip.ZIP_BZIP2] {
+  for use_zip_64 in [false, true] {
+    var path = os.join_paths(_root, 'entries.zip')
+    var archive = zip.ZipArchive(path, method, use_zip_64)
+
+    archive.comment = 'größe'
+    archive.create_dir('empty')
+    archive.create_file('ünï/large.bin', large_content, {
+      mtime: 1700000001,
+      mode: 0c750,
+    })
+    archive.create_file('nothing.txt', '')
+    archive.save()
+
+    var label = 'method ${method}, ZIP64 ${use_zip_64}'
+    var reader = zip.ZipArchive(path)
+    var found = reader.entries()
+    var item = found.files[0]
+
+    assert reader.comment == 'größe', '${label}: the comment must be kept'
+    assert found.directories == ['empty'],
+        '${label}: directories must be listed'
+    assert found.files.map(@(each) => each.path) ==
+        ['ünï/large.bin', 'nothing.txt'],
+        '${label}: files must be listed with their paths'
+    assert item.name == 'large.bin' and
+        item.directory == 'ünï' and
+        item.data == nil and
+        item.uncompressed_size == large_content.length() and
+        item.last_modified.to_time() == 1700000001,
+        '${label}: an entry must describe its file'
+    assert item.read() == large_content,
+        '${label}: read() must return the content'
+
+    var pieces = 0
+    var length = 0
+
+    item.each(@(piece) {
+      pieces++
+      length += piece.length()
+    })
+    assert length == large_content.length() and
+        (pieces > 1 or method != zip.ZIP_STORED),
+        '${label}: each() must return the content in pieces'
+
+    var out = os.join_paths(_root, 'entries_out')
+
+    fresh_dir(out)
+    assert zip.extract(path, out), '${label}: extract() must succeed'
+
+    var extracted = file(os.join_paths(out, 'ünï/large.bin'), 'rb')
+
+    assert extracted.read() == large_content and
+        extracted.stats().mtime == 1700000001,
+        '${label}: a file must be extracted with its time'
+    assert os.platform == 'windows' or extracted.stats().mode & 0c777 == 0c750,
+        '${label}: a file must be extracted with its permissions'
+    assert file(os.join_paths(out, 'nothing.txt')).exists() and
+        os.is_dir(os.join_paths(out, 'empty')),
+        '${label}: empty files and directories must be extracted'
+  }
+}
+ok('entries() describes the files, and reads them in pieces on demand')
+
+# An archive in an archive has the same marks in its content.
+var inner_path = os.join_paths(_root, 'inner.zip')
+var outer_path = os.join_paths(_root, 'outer.zip')
+var inner = zip.ZipArchive(inner_path, zip.ZIP_STORED)
+
+inner.create_file('one.txt', 'first', a_stat())
+inner.create_file('two.txt', 'second', a_stat())
+inner.save()
+
+var outer = zip.ZipArchive(outer_path, zip.ZIP_STORED)
+
+outer.add_file(inner_path, 'nested/inner.zip')
+outer.create_file('after.txt', 'after', a_stat())
+outer.save()
+
+var outer_files = zip.ZipArchive(outer_path).read().files
+
+assert outer_files.map(@(item) => item.path) ==
+        ['nested/inner.zip', 'after.txt'] and
+    outer_files[0].data == file(inner_path, 'rb').read(),
+    'an archive must be able to contain another one'
+ok('an archive can contain another archive')
+
+# Programs that extract themselves have an archive after their own code.
+var moved_path = os.join_paths(_root, 'moved.zip')
+
+for use_zip_64 in [false, true] {
+  var plain = zip.ZipArchive(inner_path, nil, use_zip_64)
+
+  plain.create_file('one.txt', 'first', a_stat())
+  plain.save()
+
+  var moved = ('#!/bin/sh\n' * 100).to_bytes()
+
+  moved.extend(file(inner_path, 'rb').read())
+  file(moved_path, 'wb').write(moved)
+  assert zip.ZipArchive(moved_path).read().files[0].data.to_string() == 'first',
+      'an archive must be found after other data'
+}
+ok('an archive is found after other data in the same file')
+
+# ---------------------------------------------------------------------------
+# Damaged archives
+# ---------------------------------------------------------------------------
+def corrupted(fn) {
+  catch {
+    fn()
+  } as e {
+    return instance_of(e, zip.ZipCorruptedError)
+  }
+
+  return false
+}
+
+var damaged_path = os.join_paths(_root, 'damaged.zip')
+var whole = file(multi_path, 'rb').read()
+
+for damaged in [
+  bytes(0),
+  'no archive at all'.to_bytes(),
+  whole[0, whole.length() // 2],
+  whole[0, whole.length() - 10],
+] {
+  file(damaged_path, 'wb').write(damaged)
+  assert corrupted(@() => zip.ZipArchive(damaged_path).read()) and
+      corrupted(@() => zip.ZipArchive(damaged_path).entries()) and
+      corrupted(@() => zip.extract(damaged_path, _root)),
+      'a file that is not a whole archive must be refused'
+}
+ok('a file that is not a zip file, or only a part of one, is refused')
+
+var crc_out = os.join_paths(_root, 'crc_out')
+
+fresh_dir(crc_out)
+assert !zip.extract(crc_path, crc_out),
+    'extract() must return false for a damaged file'
+assert !file(os.join_paths(crc_out, 'data.txt')).exists(),
+    'a damaged file must not stay in the output directory'
+assert corrupted(@() => zip.ZipArchive(crc_path).entries().files[0].read()),
+    'read() must raise for a damaged file'
+ok('extract() and read() do not return damaged content')
+
+# ---------------------------------------------------------------------------
+# ZipWriter
+# ---------------------------------------------------------------------------
+def streamed(fn) {
+  var data = bytes(0)
+  var writer = zip.ZipWriter(@(piece) {
+    data.extend(piece)
+  })
+
+  fn(writer)
+  writer.close()
+  assert writer.size == data.length(), 'size must count every byte'
+
+  var path = os.join_paths(_root, 'streamed.zip')
+
+  file(path, 'wb').write(data)
+
+  return path
+}
+
+var streamed_path = streamed(@(writer) {
+  writer.create_dir('folder/')
+  writer.start_file('unknown size.txt')
+  writer.write('hello '.to_bytes())
+  writer.write('world'.to_bytes())
+  writer.end_file()
+  writer.start_file('known.bin', { size: large_content.length() })
+  writer.write(large_content)
+  writer.end_file()
+})
+var streamed_file = zip.ZipArchive(streamed_path).read()
+
+assert streamed_file.directories == ['folder'] and
+    streamed_file.files[0].data.to_string() == 'hello world' and
+    streamed_file.files[1].data == large_content,
+    'everything written to a ZipWriter must be in the archive'
+ok('ZipWriter creates an archive without going back in it')
+
+var idle = zip.ZipWriter(@(piece) {})
+
+assert raises(@() => idle.write('x'.to_bytes())),
+    'write() must raise without a file'
+assert raises(@() => idle.end_file()), 'end_file() must raise without a file'
+idle.start_file('a')
+assert raises(@() => idle.start_file('b')) and raises(@() => idle.close()),
+    'a file must be ended before the next one and before the end'
+idle.end_file()
+idle.close()
+assert raises(@() => idle.start_file('b')) and raises(@() => idle.close()),
+    'a closed writer must stay closed'
+assert raises(@() => zip.ZipWriter(@(piece) {}, 14)),
+    'an unknown compression method must be refused'
+ok('ZipWriter refuses calls in the wrong order')
+
+# More files than a classic archive can count.
+var many_path = streamed(@(writer) {
+  for i in 0..66000 {
+    writer.create_dir('${i}')
+  }
+})
+var many = zip.ZipArchive(many_path).entries().directories
+
+assert many.length() == 66000 and many[65999] == '65999',
+    'an archive must be able to have more than 65,535 entries'
+ok('archives with more than 65,535 entries use ZIP64')
+
+# ---------------------------------------------------------------------------
+# Names and links that lead out of the output directory
+# ---------------------------------------------------------------------------
+for escaping in ['../escaped.txt', 'a/../../escaped.txt', '/escaped.txt'] {
+  var path = streamed(@(writer) {
+    writer.start_file(escaping)
+    writer.end_file()
+  })
+  var out = os.join_paths(_root, 'escape_out')
+
+  fresh_dir(out)
+  zip.extract(path, out)
+  assert !file(os.join_paths(_root, 'escaped.txt')).exists() and
+      !file('/escaped.txt').exists(),
+      '"${escaping}" must not be written outside of the output directory'
+}
+ok('names that lead out of the output directory are refused')
+
+if os.platform != 'windows' {
+  def with_link(target, name) {
+    return streamed(@(writer) {
+      writer.start_file('inside/file.txt')
+      writer.write('content'.to_bytes())
+      writer.end_file()
+      writer.start_file('links/one', { mode: 0c120777 })
+      writer.write(target.to_bytes())
+      writer.end_file()
+      writer.start_file(name)
+      writer.write('changed'.to_bytes())
+      writer.end_file()
+    })
+  }
+
+  var out = os.join_paths(_root, 'link_out')
+
+  fresh_dir(out)
+  assert zip.extract(with_link('../inside', 'links/one/new.txt'), out) and
+      os.readlink('${out}/links/one') == '../inside' and
+      file('${out}/inside/new.txt').read() == 'changed',
+      'a link inside of the output directory must be created'
+
+  fresh_dir(out)
+  assert zip.extract(with_link('../inside/file.txt', 'links/one'), out) and
+      !os.is_symlink('${out}/links/one') and
+      file('${out}/inside/file.txt').read() == 'content',
+      'a file must replace a link instead of changing its target'
+
+  var outside = os.join_paths(_root, 'outside')
+
+  fresh_dir(outside)
+
+  for target in ['../../outside', os.abs_path(outside), 'x/../../../outside'] {
+    fresh_dir(out)
+    assert !zip.extract(with_link(target, 'links/one/new.txt'), out) and
+        !file('${outside}/new.txt').exists(),
+        'a link to "${target}" must be refused'
+  }
+
+  # A link that was there before must not be followed out either.
+  fresh_dir(out)
+  file(os.abs_path(outside)).symlink('${out}/links')
+  assert !zip.extract(with_link('x', 'y'), out) and
+      !os.is_symlink('${outside}/one'),
+      'an existing link that leads out must not be followed'
+  ok('links are created unless they lead out of the output directory')
+}
+
+# ---------------------------------------------------------------------------
+# Directories
+# ---------------------------------------------------------------------------
+var tree = os.join_paths(_root, 'tree')
+
+fresh_dir(os.join_paths(tree, 'sub/empty'))
+file(os.join_paths(tree, 'foo.'), 'w').write('a dot at the end')
+file(os.join_paths(tree, 'sub/skip.log'), 'w').write('log')
+file(os.join_paths(tree, 'sub/keep.txt'), 'w').write('keep')
+
+var tree_path = os.join_paths(tree, 'tree.zip')
+var working_directory = os.cwd()
+
+zip.compress(tree, tree_path)
+assert os.cwd() == working_directory,
+    'compress() must not change the working directory'
+
+var packed = zip.ZipArchive(tree_path).entries()
+
+assert packed.files.map(@(item) => item.path) ==
+        ['foo.', 'sub/keep.txt', 'sub/skip.log'] and
+    packed.directories == ['sub/empty'],
+    'compress() must add everything except the archive itself'
+
+var chosen = zip.ZipArchive(tree_path)
+
+chosen.add_directory(tree, ['${tree}/foo.'], ['log', 'zip'])
+chosen.save()
+assert zip.ZipArchive(tree_path).entries().files.map(@(item) => item.path) ==
+    ['${tree}/sub/keep.txt'],
+    'add_directory() must use paths from the working directory and skip files'
+ok('directories are added with their empty ones and without the archive')
+
+var empty_path = os.join_paths(_root, 'empty.zip')
+
+zip.compress(os.join_paths(tree, 'sub/empty'), empty_path)
+assert zip.ZipArchive(empty_path).read().files.is_empty(),
+    'the archive of an empty directory must be readable'
+assert raises(@() => zip.ZipArchive(empty_path).save()),
+    'save() must raise if nothing was added, instead of emptying the archive'
+ok('an empty directory becomes an empty archive')
 
 os.remove_dir(_root, true)
 

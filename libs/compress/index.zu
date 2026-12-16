@@ -13,7 +13,7 @@
  * | Gzip      | `compress.gzip`      | yes    | yes    | yes       | The RFC 1952 wrapper around Deflate. `GzFile` lets you use a `.gz` file like an ordinary file. |
  * | Zstandard | `compress.zstd`      | yes    | yes    | yes       | Implemented in pure Rust (`zrip`). |
  * | LZ4       | `compress.lz4`       | yes    | yes    | yes       | The frame format, implemented with `lz4_flex`. |
- * | Bzip2     | `compress.bzip2`     | yes    | yes    | yes       | Implemented in pure Rust (`libbz2-rs-sys`). `BzFile` lets you use a `.bz2` file like an ordinary file. It only decodes the first stream of a bzip2 multistream, as the submodule's documentation explains. |
+ * | Bzip2     | `compress.bzip2`     | yes    | yes    | yes       | Implemented in pure Rust (`libbz2-rs-sys`). `BzFile` lets you use a `.bz2` file like an ordinary file. `decompress()` and `Bzip2Decoder` only decode the first stream of a bzip2 multistream, as the submodule's documentation explains, and `BzFile` reads all of them. |
  * | Brotli    | `compress.brotli`    | yes    | yes    | decoding only | Implemented in pure Rust. The streaming encoder collects all its input and compresses it at once in `finish()`, instead of as it arrives. See the documentation of `BrotliEncoder`. |
  *
  * Every streaming submodule works the same way. There's a pair of
@@ -41,9 +41,13 @@
  * `zip.ZipArchive`, for building an archive one entry at a time or
  * inspecting one in detail, and a pair of functions, `compress()` and
  * `extract()`, for the common case of archiving a whole file or
- * directory, or extracting a whole archive. `zip.extract()` refuses to
- * write outside the destination directory, even if the archive contains
- * entry names with `../` in them, which is the "Zip Slip" attack. A ZIP
+ * directory, or extracting a whole archive. `tar.TarWriter`,
+ * `tar.TarReader` and `zip.ZipWriter` are for archives that are sent or
+ * received while they're made, without a file.
+ *
+ * Extracting refuses to write outside the destination directory, even if
+ * the archive contains entry names with `../` in them, which is the "Zip
+ * Slip" attack, or symbolic links that lead out of the directory. A ZIP
  * entry that can't be decoded, because it's unsupported or encrypted,
  * or because its CRC-32 doesn't match what the archive says, is
  * reported in that entry's `ZipItem.error`, instead of being silently
