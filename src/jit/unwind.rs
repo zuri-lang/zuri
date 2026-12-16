@@ -18,12 +18,32 @@ pub use windows::Entry;
 
 #[cfg(not(windows))]
 mod system_v {
+  use std::sync::{Mutex, OnceLock, PoisonError};
+
   use cranelift_codegen::isa::TargetIsa;
   use cranelift_codegen::isa::unwind::{UnwindInfo, systemv};
   use gimli::write::{Address, CommonInformationEntry, EhFrame, EndianVec, FrameTable};
 
   unsafe extern "C" {
     fn __register_frame(entry: *const u8);
+  }
+
+  /// Taken to add entries, and for good when the process exits. Compile
+  /// workers go on until the very end, while libgcc releases its table of
+  /// entries on the way out, and adding one to it at that moment crashes.
+  static TABLE: Mutex<()> = Mutex::new(());
+
+  /// Functions given to `atexit` run before any library cleans up. A worker
+  /// that wants to add an entry after this waits until the process is gone.
+  extern "C" fn close_table() {
+    std::mem::forget(TABLE.lock());
+  }
+
+  /// Whether the table gets closed in time. `atexit` refuses once the
+  /// process is past the point where it would call the function.
+  fn closes_on_exit() -> bool {
+    static CLOSES: OnceLock<bool> = OnceLock::new();
+    *CLOSES.get_or_init(|| unsafe { libc::atexit(close_table) } == 0)
   }
 
   /// A function's unwind entry, ready to register once its code has an
@@ -65,6 +85,11 @@ mod system_v {
       let mut bytes = frame.0.into_vec();
       bytes.extend_from_slice(&[0; 4]);
       let bytes: &'static [u8] = Vec::leak(bytes);
+
+      if !closes_on_exit() {
+        return;
+      }
+      let _table = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
 
       // libgcc takes a whole section. libunwind takes one FDE at a time,
       // and finds the CIE in front of it through the FDE's back pointer.

@@ -1,0 +1,50 @@
+# A program can reach its end while the JIT still has functions to compile in
+# the background. It has to exit normally then, whatever the compile workers
+# are doing. Each run below gets 600 functions hot just before it ends.
+
+import os
+
+var functions = 600
+var runs = 24
+var source = ''
+
+for i in 0..functions {
+  source += 'def f${i}(a) {\n  return a + ${i}\n}\n\n'
+}
+
+source += 'var all = [\n'
+
+for i in 0..functions {
+  source += '  f${i},\n'
+}
+
+source += ']\n\nfor round in 0..1000 {\n  for f in all {\n    f(round)\n  }\n}\n'
+
+var folder = os.create_temp_dir('zuri-jit-exit-')
+var path = os.join_paths(folder, 'hot.zu')
+
+file(path, 'w').write(source)
+
+var codes = []
+
+for i in 0..(runs / 4) {
+  var started = []
+
+  for j in 0..4 {
+    started.append(
+      os.spawn(
+        os.exe_path,
+        ['run', path],
+        { stdout: 'inherit', stderr: 'inherit' },
+      ),
+    )
+  }
+
+  for process in started {
+    codes.append(process.wait())
+  }
+}
+
+os.remove_dir(folder, true)
+
+echo '${codes.filter(@(code) => code == 0).length()} of ${runs} runs exited normally'
