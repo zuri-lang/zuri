@@ -355,6 +355,11 @@ opt-level = 3
 [profile.dev.package.pbkdf2]
 opt-level = 3
 
+# The bzip2 compressor behind `compress.bzip2` and `compress.zip`. Its sort
+# takes minutes on repetitive data at debug opt-level.
+[profile.dev.package.libbz2-rs-sys]
+opt-level = 3
+
 [features]
 opcode-profile = []
 ast-log = []
