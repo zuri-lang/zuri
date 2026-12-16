@@ -1,13 +1,12 @@
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::ops::{Neg, Shl, Shr};
+use std::ops::Neg;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use nu_ansi_term::{Color, Style};
 use num_bigint::BigInt;
-use num_traits::ToPrimitive;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::builtins;
@@ -21,7 +20,8 @@ use crate::vm::object::{
   UpvalueState, ZuriContext, write_barrier,
 };
 use crate::vm::value::{
-  Value, big_div, big_floordiv, big_pow, big_rem, num_rem, num_to_wrapped_i64,
+  Value, big_div, big_floordiv, big_pow, big_rem, big_shl, big_shr, big_ushr, num_rem,
+  num_to_wrapped_i64,
 };
 
 /// Interpreted recursion never touches the native stack, only heap-bounded
@@ -5811,21 +5811,21 @@ impl VM {
           Instr::BitAnd { dst, a, b } => {
             seen!(func, ip, base, a, b);
             tri!(
-              self.bitwise_numeric(base, dst, a, b, "&", "@and", |x, y| x & y, |x, y| &x & &y),
+              self.bitwise_numeric(base, dst, a, b, "&", "@and", |x, y| x & y, |x, y| Ok(&x & &y)),
               'step
             );
           },
           Instr::BitOr { dst, a, b } => {
             seen!(func, ip, base, a, b);
             tri!(
-              self.bitwise_numeric(base, dst, a, b, "|", "@or", |x, y| x | y, |x, y| &x | &y),
+              self.bitwise_numeric(base, dst, a, b, "|", "@or", |x, y| x | y, |x, y| Ok(&x | &y)),
               'step
             );
           },
           Instr::BitXor { dst, a, b } => {
             seen!(func, ip, base, a, b);
             tri!(
-              self.bitwise_numeric(base, dst, a, b, "^", "@xor", |x, y| x ^ y, |x, y| &x ^ &y),
+              self.bitwise_numeric(base, dst, a, b, "^", "@xor", |x, y| x ^ y, |x, y| Ok(&x ^ &y)),
               'step
             );
           },
@@ -5835,7 +5835,7 @@ impl VM {
               self.bitwise_numeric(
                 base, dst, a, b, "<<", "@lshift",
                 |x, y| x.checked_shl(y as u32).unwrap_or(0),
-                |x, y| x.shl(y.to_i64().unwrap_or(0)),
+                big_shl,
               ),
               'step
             );
@@ -5846,7 +5846,7 @@ impl VM {
               self.bitwise_numeric(
                 base, dst, a, b, ">>", "@rshift",
                 |x, y| x.checked_shr(y as u32).unwrap_or(0),
-                |x, y| x.shr(y.to_i64().unwrap_or(0)),
+                big_shr,
               ),
               'step
             );
@@ -5857,7 +5857,7 @@ impl VM {
               self.bitwise_numeric(
                 base, dst, a, b, ">>>", "@urshift",
                 |x, y| (x as u32).checked_shr(y as u32).unwrap_or(0) as i64,
-                |x, y| x.shr(y.to_i64().unwrap_or(0)),
+                big_ushr,
               ),
               'step
             );
@@ -7223,7 +7223,7 @@ impl VM {
   ) -> RunResult<()>
   where
     F: Fn(i64, i64) -> i64,
-    G: Fn(BigInt, BigInt) -> BigInt,
+    G: Fn(BigInt, BigInt) -> Result<BigInt, String>,
   {
     let va = self.get_reg(base, a);
     let vb = self.get_reg(base, b);
@@ -7237,9 +7237,11 @@ impl VM {
         ) as f64),
       ));
     } else if va.is_bigint() && vb.is_bigint() {
-      let v = self
-        .heap
-        .alloc_bigint(big_op(va.as_bigint().clone(), vb.as_bigint().clone()));
+      let big = match big_op(va.as_bigint().clone(), vb.as_bigint().clone()) {
+        Ok(big) => big,
+        Err(msg) => return Err(self.raise("RangeError", msg)),
+      };
+      let v = self.heap.alloc_bigint(big);
       return Ok(self.set_reg(base, dst, v));
     }
 

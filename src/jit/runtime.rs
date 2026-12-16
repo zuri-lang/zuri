@@ -547,7 +547,7 @@ binary_slow!(
   "&",
   "@and",
   |x: i64, y: i64| x & y,
-  |x, y| &x & &y
+  |x, y| Ok(&x & &y)
 );
 binary_slow!(
   zuri_jit_bitor_slow,
@@ -555,7 +555,7 @@ binary_slow!(
   "|",
   "@or",
   |x: i64, y: i64| x | y,
-  |x, y| &x | &y
+  |x, y| Ok(&x | &y)
 );
 binary_slow!(
   zuri_jit_bitxor_slow,
@@ -563,7 +563,7 @@ binary_slow!(
   "^",
   "@xor",
   |x: i64, y: i64| x ^ y,
-  |x, y| &x ^ &y
+  |x, y| Ok(&x ^ &y)
 );
 binary_slow!(
   zuri_jit_bitshl,
@@ -571,11 +571,7 @@ binary_slow!(
   "<<",
   "@lshift",
   |x: i64, y: i64| x.checked_shl(y as u32).unwrap_or(0),
-  |x: num_bigint::BigInt, y: num_bigint::BigInt| {
-    use num_traits::ToPrimitive;
-    use std::ops::Shl;
-    x.shl(y.to_i64().unwrap_or(0))
-  }
+  crate::vm::value::big_shl
 );
 binary_slow!(
   zuri_jit_bitshr,
@@ -583,11 +579,7 @@ binary_slow!(
   ">>",
   "@rshift",
   |x: i64, y: i64| x.checked_shr(y as u32).unwrap_or(0),
-  |x: num_bigint::BigInt, y: num_bigint::BigInt| {
-    use num_traits::ToPrimitive;
-    use std::ops::Shr;
-    x.shr(y.to_i64().unwrap_or(0))
-  }
+  crate::vm::value::big_shr
 );
 binary_slow!(
   zuri_jit_bitushr,
@@ -595,11 +587,7 @@ binary_slow!(
   ">>>",
   "@urshift",
   |x: i64, y: i64| (x as u32).checked_shr(y as u32).unwrap_or(0) as i64,
-  |x: num_bigint::BigInt, y: num_bigint::BigInt| {
-    use num_traits::ToPrimitive;
-    use std::ops::Shr;
-    x.shr(y.to_i64().unwrap_or(0))
-  }
+  crate::vm::value::big_ushr
 );
 
 macro_rules! compare_slow {

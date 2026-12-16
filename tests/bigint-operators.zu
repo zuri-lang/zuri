@@ -43,3 +43,14 @@ echo (-42).to_bigint()
 echo (0).to_bigint()
 echo failure(@{ return (3.5).to_bigint() })
 echo (2).to_bigint() ** (100).to_bigint()
+
+# shifts need a count of zero or more
+echo 1n << 70n
+echo (-5n) >> 1n
+echo 5n >>> 1n
+echo 5n >> (2n ** 70n)
+echo (-5n) >> (2n ** 70n)
+echo failure(@{ return 1n << -1n })
+echo failure(@{ return 8n >> -1n })
+echo failure(@{ return 8n >>> -1n })
+echo failure(@{ return 1n << (2n ** 70n) })

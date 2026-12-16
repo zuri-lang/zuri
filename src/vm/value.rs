@@ -980,6 +980,40 @@ pub fn big_pow(a: BigInt, b: BigInt) -> Result<BigInt, String> {
   }
 }
 
+/// Shifts left. The count has to fit in a `u32`, for the reason given at
+/// `big_pow`.
+pub fn big_shl(a: BigInt, b: BigInt) -> Result<BigInt, String> {
+  match b.to_u32() {
+    Some(count) => Ok(a << count),
+    None if b.is_negative() => Err(negative_count("<<")),
+    None => Err("bigint '<<' count is too large".to_string()),
+  }
+}
+
+/// Shifts right, rounding down.
+pub fn big_shr(a: BigInt, b: BigInt) -> Result<BigInt, String> {
+  shift_right(a, b, ">>")
+}
+
+/// `>>>`. A bigint has no highest bit to fill with zeros, so it's the same
+/// as `>>`.
+pub fn big_ushr(a: BigInt, b: BigInt) -> Result<BigInt, String> {
+  shift_right(a, b, ">>>")
+}
+
+fn shift_right(a: BigInt, b: BigInt, op: &str) -> Result<BigInt, String> {
+  match b.to_u64() {
+    Some(count) => Ok(a >> count),
+    None if b.is_negative() => Err(negative_count(op)),
+    // More than any number has bits.
+    None => Ok(BigInt::from(if a.is_negative() { -1 } else { 0 })),
+  }
+}
+
+fn negative_count(op: &str) -> String {
+  format!("bigint '{op}' does not accept a negative count")
+}
+
 pub fn num_rem(a: f64, b: f64) -> f64 {
   /// `2^63`, exactly representable, so the comparison is exact.
   const I64_LIMIT: f64 = 9223372036854775808.0;
