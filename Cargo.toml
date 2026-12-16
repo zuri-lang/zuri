@@ -24,7 +24,9 @@ smallvec = "1.15.2"
 # no_thp stops mimalloc asking the kernel for transparent huge pages. They
 # round every sparsely used region up to 2 MB, and this leaves the process's
 # THP setting alone, so programs Zuri spawns keep the system's own policy.
-mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
+mimalloc = { version = "0.1.52", default-features = false, features = [
+    "no_thp",
+] }
 minus = { version = "5.7.2", features = ["static_output"] }
 
 # --- JIT -------------------------------------------------------------------
@@ -248,7 +250,10 @@ httparse = "1.10.1"
 # no direct getppid syscall), and Threading for OpenProcess/
 # TerminateProcess behind os.kill()/Process.kill().
 [target.'cfg(not(windows))'.dependencies]
-gimli = { version = "0.33", default-features = false, features = ["std", "write"] }
+gimli = { version = "0.33", default-features = false, features = [
+    "std",
+    "write",
+] }
 libffi-sys = { version = "4.2.2", features = ["complex"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -304,8 +309,8 @@ chrono = "0.4.45"
 toml = "1.1.2"
 
 [package.metadata.zuri]
-version = "0.1.0"
-vm_version = "0.1.0"
+version = "0.1.2"
+vm_version = "0.1.2"
 history_size = 1000
 
 [profile.release]
