@@ -2,6 +2,7 @@
 # lands, and what the command line settles before anything is written.
 
 import os
+import os.tempfile { create_temp_dir }
 import test { * }
 
 import ..plan {
@@ -271,6 +272,23 @@ describe('wants_git', @{
 describe('inside_git_repo', @{
   it('knows this project is one', @{
     expect(inside_git_repo(os.dir_name(__file__))).to_be_true()
+  })
+
+  it('knows a worktree and a submodule, where .git is a file', @{
+    var directory = create_temp_dir('zuri-init-')
+    var inner = os.join_paths(directory, 'app')
+    var found = [inside_git_repo(directory)]
+    var mark = file(os.join_paths(directory, '.git'), 'w')
+
+    mark.write('gitdir: /somewhere/.git/worktrees/app\n')
+    mark.close()
+    os.create_dir(inner)
+
+    found.append(inside_git_repo(directory))
+    found.append(inside_git_repo(inner))
+    os.remove_dir(directory, true)
+
+    expect(found).to_equal([false, true, true])
   })
 
   it('knows the root of the filesystem is not', @{
