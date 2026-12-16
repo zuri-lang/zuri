@@ -570,8 +570,11 @@ if os.platform != 'windows' {
 # ---------------------------------------------------------------------------
 var tree = os.join_paths(_root, 'tree')
 
+# Windows drops a dot at the end of a file's name.
+var dotted = os.platform == 'windows' ? 'foo' : 'foo.'
+
 fresh_dir(os.join_paths(tree, 'sub/empty'))
-file(os.join_paths(tree, 'foo.'), 'w').write('a dot at the end')
+file(os.join_paths(tree, dotted), 'w').write('a dot at the end')
 file(os.join_paths(tree, 'sub/skip.log'), 'w').write('log')
 file(os.join_paths(tree, 'sub/keep.txt'), 'w').write('keep')
 
@@ -585,16 +588,16 @@ assert os.cwd() == working_directory,
 var packed = zip.ZipArchive(tree_path).entries()
 
 assert packed.files.map(@(item) => item.path) ==
-        ['foo.', 'sub/keep.txt', 'sub/skip.log'] and
+        [dotted, 'sub/keep.txt', 'sub/skip.log'] and
     packed.directories == ['sub/empty'],
     'compress() must add everything except the archive itself'
 
 var chosen = zip.ZipArchive(tree_path)
 
-chosen.add_directory(tree, ['${tree}/foo.'], ['log', 'zip'])
+chosen.add_directory(tree, [os.join_paths(tree, dotted)], ['log', 'zip'])
 chosen.save()
 assert zip.ZipArchive(tree_path).entries().files.map(@(item) => item.path) ==
-    ['${tree}/sub/keep.txt'],
+    ['${_root}/tree/sub/keep.txt'],
     'add_directory() must use paths from the working directory and skip files'
 ok('directories are added with their empty ones and without the archive')
 
