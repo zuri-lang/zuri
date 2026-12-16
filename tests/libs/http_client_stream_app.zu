@@ -1,0 +1,320 @@
+/**
+ * The servers for `tests/libs/http_client_stream.zu`, module-bound so an
+ * isolate can run them.
+ */
+
+import compress.gzip
+import http
+import http.h2.frames
+import http.h2.hpack
+import http.stream
+import net
+import net.tls
+import os
+import .http_listen_app { CERT, KEY }
+
+var SIZE = 4000000
+
+/**
+ * The content of `/large`.
+ *
+ * @returns bytes
+ */
+def content() {
+  var found = bytes(SIZE)
+
+  for i in 0..SIZE {
+    found[i] = (i * 31 + i // 977) % 251
+  }
+
+  return found
+}
+
+/**
+ * Sets up the server.
+ *
+ * @param HttpServer server
+ */
+def routes(server) {
+  var large = content()
+
+  server.compression = false
+
+  # Says in a file how much it has sent.
+  server.transfer('GET', '/large', @(request, response) {
+    var progress = request.query.get('progress', [nil])[0]
+
+    response.stream(@(writer) {
+      iter var i = 0; i < SIZE; i += 100000 {
+        writer.write(large[i, i + 100000])
+
+        if progress != nil {
+          file(progress, 'w').write('${i + 100000}')
+        }
+      }
+    })
+  })
+
+  # Sends the rest after a file is there, or never.
+  server.transfer('GET', '/halves', @(request, response) {
+    response.stream(@(writer) {
+      writer.write('first ')
+      writer.flush()
+
+      for _ in 0..500 {
+        if file(request.query.gate[0]).exists() {
+          writer.write('second')
+          return
+        }
+
+        os.sleep(0.02)
+      }
+    })
+  })
+
+  # Larger than what a server accepts by default.
+  server.get('/huge', @(request, response) {
+    response.write(bytes(11000000))
+  })
+
+  server.get('/text', @(request, response) {
+    response.text('some text')
+  })
+
+  server.get('/moved', @(request, response) {
+    response.redirect('/text')
+  })
+
+  server.get('/nothing', @(request, response) {
+    response.status = 204
+  })
+
+  server.get('/packed', @(request, response) {
+    response.headers.set('Content-Encoding', 'gzip')
+    response.write(gzip.compress('packed text'))
+  })
+
+  server.transfer('GET', '/cut', @(request, response) {
+    response.stream(@(writer) {
+      writer.write('the start')
+      writer.flush()
+      raise Error('a bug halfway')
+    })
+  })
+
+  # Which connection it is, by the address of the client.
+  server.get('/port', @(request, response) {
+    response.text(request.remote_address.to_string())
+  })
+
+  server.get('/quit', @(request, response) {
+    response.text('bye')
+    server.close()
+  })
+}
+
+/**
+ * Runs the server until a request to `/quit`.
+ *
+ * @param Channel channel: told the bound address
+ * @param dict options
+ */
+def serve(channel, options) {
+  options.host = '127.0.0.1'
+  options.port = 0
+  options.workers = 1
+  options.on_ready = @(address, stop) {
+    channel.send(address.to_string())
+  }
+
+  http.serve(routes, options)
+}
+
+/**
+ * Runs a proxy in front of a server until a request to `/stop`.
+ *
+ * @param Channel channel: told the bound address
+ * @param string upstream
+ */
+def forward(channel, upstream) {
+  var server = http.HttpServer(0, '127.0.0.1')
+  var proxy = http.ReverseProxy(upstream, {
+    client: http.HttpClient(upstream, { verify: false }),
+  })
+
+  server.compression = false
+
+  server.get('/stop', @(request, response) {
+    response.text('bye')
+    server.close()
+  })
+
+  server.get('/*path', @(request, response) => proxy.handle(request, response))
+
+  server.bind()
+  channel.send(server.address().to_string())
+  server.listen()
+}
+
+# The other end of one HTTP/2 connection, which answers the requests in its own way.
+class _Peer {
+
+  var connection
+  var encoder = nil
+
+  @new(connection) {
+    self.connection = connection
+    self.encoder = hpack.Encoder(4096)
+    connection.read_exactly(frames.PREFACE.length())
+    self.send(frames.SETTINGS, 0, 0, frames.encode_settings({}))
+  }
+
+  send(type, flags, id, payload) {
+    frames.write_frame(self.connection, type, flags, id, payload)
+    self.connection.flush()
+  }
+
+  head(id, fields, is_last) {
+    self.send(
+      frames.HEADERS,
+      frames.FLAG_END_HEADERS | (is_last ? frames.FLAG_END_STREAM : 0),
+      id,
+      self.encoder.encode(fields),
+    )
+  }
+
+  data(id, text, is_last) {
+    self.send(
+      frames.DATA,
+      is_last ? frames.FLAG_END_STREAM : 0,
+      id,
+      text.to_bytes(),
+    )
+  }
+
+  # Waits for the next request. Returns its stream.
+  request() {
+    while true {
+      var frame = frames.read_frame(self.connection, 16384)
+
+      if frame.type == frames.HEADERS {
+        return frame.stream_id
+      }
+    }
+  }
+}
+
+var _ANSWERS = {
+  # Two answers that only announce the real one.
+  interim: @(peer, id) {
+    peer.head(id, [
+      [':status', '100'],
+    ], false)
+    peer.head(id, [
+      [':status', '103'],
+      ['link', '</a.css>'],
+    ], false)
+    peer.head(id, [
+      [':status', '200'],
+      ['x-real', 'yes'],
+    ], false)
+    peer.data(id, 'the answer', true)
+  },
+
+  trailers: @(peer, id) {
+    peer.head(id, [
+      [':status', '200'],
+    ], false)
+    peer.data(id, 'the answer', false)
+    peer.head(id, [
+      ['x-sum', '42'],
+    ], true)
+  },
+
+  # Goes away, but not before this answer is complete.
+  leaving: @(peer, id) {
+    peer.head(id, [
+      [':status', '200'],
+    ], false)
+    peer.data(id, 'the ', false)
+    peer.send(
+      frames.GOAWAY,
+      0,
+      0,
+      frames.encode_goaway(id, frames.NO_ERROR, nil),
+    )
+    peer.data(id, 'answer', true)
+  },
+
+  # Goes away without an answer.
+  gone: @(peer, id) {
+    peer.send(
+      frames.GOAWAY,
+      0,
+      0,
+      frames.encode_goaway(0, frames.NO_ERROR, nil),
+    )
+  },
+
+  cancelled: @(peer, id) {
+    peer.head(id, [
+      [':status', '200'],
+    ], false)
+    peer.data(id, 'the ', false)
+    peer.send(
+      frames.RST_STREAM,
+      0,
+      id,
+      frames.encode_error(frames.INTERNAL_ERROR),
+    )
+  },
+
+  short: @(peer, id) {
+    peer.head(id, [
+      [':status', '200'],
+      ['content-length', '100'],
+    ], false)
+    peer.data(id, 'the answer', true)
+  },
+}
+
+/**
+ * Accepts connections and answers each request in the way of the next name.
+ *
+ * @param Channel channel: told the bound address, and then gives the names. `nil`
+ *    ends it.
+ * @param Channel names
+ */
+def answer(channel, names) {
+  var listener = net.TcpStream()
+  var config = tls.TlsConfig()
+
+  config.set_cert_chain(CERT, KEY)
+  config.set_alpn(['h2'])
+  listener.bind('127.0.0.1:0')
+  channel.send(listener.local_address().to_string())
+
+  while true {
+    var name = names.recv()
+
+    if name == nil {
+      break
+    }
+
+    var connection = stream.accept(listener.accept(), { tls_config: config })
+
+    catch {
+      var peer = _Peer(connection)
+      var body = _ANSWERS[name]
+
+      # A second request gets the same answer.
+      while true {
+        body(peer, peer.request())
+      }
+    } as _closed
+
+    connection.close()
+  }
+
+  listener.close()
+}

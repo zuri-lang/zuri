@@ -78,6 +78,18 @@ var _FORBIDDEN = [
   'upgrade',
 ]
 
+# Whether the header fields of a response are only the start of an answer,
+# such as `100 Continue`.
+def _is_interim(fields) {
+  for field in fields {
+    if field[0] == ':status' {
+      return field[1].starts_with('1')
+    }
+  }
+
+  return false
+}
+
 /**
  * One HTTP/2 stream: a request and its response, multiplexed with
  * others over a single connection.
@@ -150,7 +162,8 @@ class Http2Stream {
   # window, when a readiness loop is driving the connection.
   var feed
 
-  # Whether it's a transfer, whose body its handler reads as it arrives.
+  # Whether its body is read as it arrives: the request of a transfer, or
+  # a response that a client streams.
   var transfer = false
 
   # Whether its body has gone past the limit, and is of no more interest.
@@ -226,6 +239,11 @@ class Http2Connection {
   var _last_stream_id = 0
   var _next_stream_id = 1
   var _going_away = false
+
+  # The last stream that a peer going away still answers, or nil if it
+  # answers none.
+  var _last_answered
+
   var _settings_acked = false
   var _pending_headers = nil
   var _ready = []
@@ -551,7 +569,7 @@ class Http2Connection {
   }
 
   /**
-   * Waits for part of a transfer's body.
+   * Waits for part of a body that's read as it arrives.
    *
    * @internal Called by `Http2BodyReader`.
    * @param Http2Stream stream
@@ -560,10 +578,18 @@ class Http2Connection {
   take_body(stream) {
     while stream.data.length() == 0 {
       if stream.ended {
+        if !self.is_server {
+          self._streams.remove(stream.id)
+        }
+
         return bytes(0)
       }
 
-      self._wait_for_frame(stream)
+      if self.is_server {
+        self._wait_for_frame(stream)
+      } else {
+        self._wait_for_response(stream)
+      }
     }
 
     var piece = stream.data
@@ -851,6 +877,10 @@ class Http2Connection {
         self._streams.remove(frame.stream_id)
       }
       when frames.GOAWAY {
+        if !self._going_away and frame.payload.length() >= 4 {
+          self._last_answered = frames.read_u32(frame.payload, 0) & 2147483647
+        }
+
         self._going_away = true
       }
       when frames.PUSH_PROMISE {
@@ -967,6 +997,11 @@ class Http2Connection {
 
     if stream.headers_done {
       stream.trailers = decoded
+    } else if !self.is_server and
+        !frame.has_flag(frames.FLAG_END_STREAM) and
+        _is_interim(decoded) {
+      # The answer itself is still to come.
+      return nil
     } else {
       stream.fields = decoded
       stream.headers_done = true
@@ -1049,13 +1084,14 @@ class Http2Connection {
     stream.consumed += frame.payload.length()
 
     if stream.data.length() > self.max_body_size {
+      stream.is_too_large = true
+      stream.data = bytes(0)
+
       if !self.is_server {
         self._reset(stream.id, frames.CANCEL)
         return nil
       }
 
-      stream.is_too_large = true
-      stream.data = bytes(0)
       stream.ended = frame.has_flag(frames.FLAG_END_STREAM)
 
       return stream
@@ -1220,6 +1256,8 @@ class Http2Connection {
   }
 
   _go_away(error_code, message) {
+    self._last_answered = nil
+
     if self._going_away {
       return
     }
@@ -1786,10 +1824,13 @@ class Http2Connection {
    *
    * @param HttpRequest request
    * @param ?{bytes|StreamedBody} payload: the request body
+   * @param ?bool is_streamed: whether the body of the response is read
+   *    from its `body_reader` as it arrives
    * @returns Http2Stream
    */
-  send_request(request, payload) {
+  send_request(request, payload, is_streamed: ?bool) {
     var stream = Http2Stream(self._next_stream_id, self._peer_initial_window)
+    stream.transfer = is_streamed == true
     self._streams[stream.id] = stream
     self._next_stream_id += 2
 
@@ -1814,15 +1855,15 @@ class Http2Connection {
       fields.append([lower, value])
     })
 
-    var is_streamed = instance_of(payload, StreamedBody)
-    var has_body = is_streamed or (payload != nil and payload.length() > 0)
+    var in_pieces = instance_of(payload, StreamedBody)
+    var has_body = in_pieces or (payload != nil and payload.length() > 0)
     var block = self._encoder.encode(fields)
 
     self._write_headers(stream.id, block, !has_body)
     block.dispose()
 
     catch {
-      if is_streamed {
+      if in_pieces {
         payload.send(@(piece) {
           if stream.ended {
             raise ConnectionError('the server answered before the end')
@@ -1855,41 +1896,56 @@ class Http2Connection {
 
   /**
    * Reads frames until `stream` is finished and returns the response
-   * it carried. Client side.
+   * it carried. If the response is streamed, it's returned once its
+   * headers are there. Client side.
    *
    * @param Http2Stream stream
    * @param HttpRequest request
    * @returns HttpResponse
    * @throws ProtocolError if the response is malformed, or the server
    *    cancels it
+   * @throws TooLargeError if the body is larger than `max_body_size`
    * @throws ConnectionError if the connection ends first
    */
   await_response(stream, request) {
-    while !stream.ended {
-      if !self._streams.contains(stream.id) {
-        raise ProtocolError('the server cancelled the response')
-      }
-
-      if self._going_away and !stream.ended {
-        raise ConnectionError(
-          'the connection went away before the response finished',
-        )
-      }
-
-      var frame = frames.read_frame(self._conn, _MAX_FRAME_SIZE)
-      var completed = self._process(frame, nil)
-      frame.payload.dispose()
-
-      if completed != nil and completed.id != stream.id {
-        # A server that opens a stream of its own has pushed, which
-        # this endpoint disabled; ignoring it is the safe reading.
-        self._streams.remove(completed.id)
-      }
+    while !stream.ended and !(stream.transfer and stream.headers_done) {
+      self._wait_for_response(stream)
     }
 
-    self._streams.remove(stream.id)
+    if !stream.transfer {
+      self._streams.remove(stream.id)
+    }
 
     return self._to_response(stream, request)
+  }
+
+  # Reads the next frame while more of the response on `stream` is to come.
+  _wait_for_response(stream) {
+    if stream.is_too_large {
+      raise TooLargeError('body exceeds the ${self.max_body_size} byte limit')
+    }
+
+    if !self._streams.contains(stream.id) {
+      raise ProtocolError('the server cancelled the response')
+    }
+
+    # A server that goes away finishes what it has begun to answer.
+    if self._going_away and
+        (self._last_answered == nil or stream.id > self._last_answered) {
+      raise ConnectionError(
+        'the connection went away before the response finished',
+      )
+    }
+
+    var frame = frames.read_frame(self._conn, _MAX_FRAME_SIZE)
+    var completed = self._process(frame, nil)
+    frame.payload.dispose()
+
+    if completed != nil and completed.id != stream.id {
+      # A server that opens a stream of its own has pushed, which
+      # this endpoint disabled; ignoring it is the safe reading.
+      self._streams.remove(completed.id)
+    }
   }
 
   _to_response(stream, request) {
@@ -1933,9 +1989,23 @@ class Http2Connection {
       raise ProtocolError('a response is missing a valid :status')
     }
 
-    var response = HttpResponse(stream.data, code.to_number(), fields)
+    var response = HttpResponse(
+      stream.transfer ? bytes(0) : stream.data,
+      code.to_number(),
+      fields,
+    )
+
     response.version = '2'
     response.request_method = request.method
+
+    if stream.transfer {
+      response.body_reader = Http2BodyReader(
+        self,
+        stream,
+        response,
+        request.method == 'HEAD' or status.is_bodiless(response.status),
+      )
+    }
 
     for value in fields.get_all('set-cookie') {
       var cookie = cookies.parse_set_cookie(value)
@@ -1944,8 +2014,11 @@ class Http2Connection {
       }
     }
 
-    for field in stream.trailers {
-      fields.add(field[0], field[1])
+    # The trailers of a streamed response are on its `body_reader`.
+    if !stream.transfer {
+      for field in stream.trailers {
+        fields.add(field[0], field[1])
+      }
     }
 
     return response
@@ -1980,14 +2053,14 @@ class Http2Connection {
 }
 
 /**
- * Reads the body of a transfer as its DATA frames arrive. Same shape as
- * `BodyReader`, so a handler never has to know which version it is
- * answering.
+ * Reads the body of a transfer, or of a streamed response, as its DATA
+ * frames arrive. Same shape as `BodyReader`, so what reads it never has to
+ * know which version it's dealing with.
  */
 class Http2BodyReader {
 
   /**
-   * `'length'` when the request said how long its body is, `'empty'` when
+   * `'length'` when the message said how long its body is, `'empty'` when
    * it has none, and `'chunked'` for one that ends when it ends.
    * @type string
    */
@@ -2015,21 +2088,30 @@ class Http2BodyReader {
   /**
    * @param Http2Connection session
    * @param Http2Stream stream
-   * @param HttpRequest request
+   * @param {HttpRequest|HttpResponse} message
+   * @param ?bool is_empty: whether it has no body, whatever its headers
+   *    say, as a response to HEAD
    */
-  @new(session, stream, request) {
+  @new(session, stream, message, is_empty: ?bool) {
     self._session = session
     self._stream = stream
-    self._expected = request.expects_continue()
+    self._expected = instance_of(message, HttpRequest) and
+        message.expects_continue()
     self._piece = bytes(0)
     self.trailers = Headers()
     self.length = -1
 
-    if request.headers.contains('content-length') {
-      self.length = parse_content_length(request.header('content-length'))
+    if is_empty {
+      self.length = 0
+    } else if message.headers.contains('content-length') {
+      self.length = parse_content_length(
+        message.headers.get('content-length', '0'),
+      )
     }
 
-    if self.length >= 0 {
+    if is_empty {
+      self.mode = 'empty'
+    } else if self.length >= 0 {
       self.mode = 'length'
     } else {
       self.mode = stream.ended and stream.data.length() == 0
@@ -2054,7 +2136,7 @@ class Http2BodyReader {
    *
    * @param ?number length: the most to return. Defaults to 64 KiB.
    * @returns bytes: empty once the body is exhausted
-   * @throws ProtocolError if the body isn't as long as the request said
+   * @throws ProtocolError if the body isn't as long as the message said
    * @throws ConnectionError if the peer gives up
    */
   read(length) {
@@ -2153,8 +2235,9 @@ class Http2BodyReader {
 
   /**
    * Reads and discards what's left of the body. There's no need to call
-   * this. A body nobody reads to its end is stopped once the request has
-   * been answered, and the connection goes on.
+   * this. The body of a request that nobody reads to its end is stopped
+   * once the request has been answered, and the connection goes on.
+   * `HttpClient.finish()` calls it for a response.
    *
    * @param ?number limit: the most bytes to drain. Defaults to 1 MiB.
    * @returns bool: whether the end was reached

@@ -561,6 +561,8 @@ class HttpClient {
         )
       }
 
+      self.finish(response)
+
       current = parsed.resolve(next.trim()).to_string()
       payload = self._redirect_body(request, response, payload, options)
     }
@@ -646,11 +648,18 @@ class HttpClient {
 
     request.scheme = parsed.scheme
     request.authority = _authority_of(parsed)
+    session.max_body_size = options.get('max_body_size', self.max_body_size)
 
-    var stream = session.send_request(request, payload)
+    var is_streamed = options.get('stream', false)
+    var stream = session.send_request(request, payload, is_streamed)
     var response = session.await_response(stream, request)
 
     response.certificate = carrier[2].peer_certificate()
+
+    if is_streamed {
+      response.set_carrier([carrier, self._pool_key(parsed, options)])
+      return response
+    }
 
     # A response with no body has nothing to decode, whatever its coding
     # header says: the header describes the body a GET would have had.
@@ -1046,10 +1055,11 @@ class HttpClient {
     var carrier = held[0]
     var reader = response.body_reader
 
-    var reusable = carrier[0] == 'h1' and
-        reader != nil and
-        !response.headers.contains_token('connection', 'close') and
-        reader.drain(self.max_body_size)
+    var reusable = reader != nil and
+        (carrier[0] == 'h2' or
+            !response.headers.contains_token('connection', 'close')) and
+        reader.drain(self.max_body_size) and
+        (carrier[0] == 'h1' or carrier[1].is_usable())
 
     if !reusable {
       self._discard(carrier)

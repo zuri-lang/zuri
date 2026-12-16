@@ -1,0 +1,316 @@
+/**
+ * test_http_client_stream.zu
+ *
+ * Responses whose body is read from `body_reader` as it arrives, over
+ * HTTP/1.1 and HTTP/2, and what a connection is good for afterwards.
+ */
+
+import compress.gzip
+import hash
+import http
+import isolate
+import os
+import .http_client_stream_app
+import .http_listen_app
+
+var _passed = 0
+
+isolate.configure(8)
+
+def ok(label) {
+  _passed++
+  echo '  [PASS] ' + label
+}
+
+def error_of(fn) {
+  catch {
+    fn()
+  } as error {
+    return error
+  }
+
+  return nil
+}
+
+# Reads a body to its end. Returns it, and how many pieces it came in.
+def read_all(response) {
+  var found = bytes(0)
+  var pieces = 0
+
+  while true {
+    var piece = response.body_reader.read(65536)
+
+    if piece.is_empty() {
+      return { content: found, pieces }
+    }
+
+    assert piece.length() <= 65536, 'a piece must not be larger than asked for'
+    found.extend(piece)
+    pieces++
+  }
+}
+
+def text_of(response) {
+  return read_all(response).content.to_string()
+}
+
+echo '═══════════════════════════════════════════════════════'
+echo '  http module: responses in pieces'
+echo '═══════════════════════════════════════════════════════'
+
+var folder = os.create_temp_dir('zuri-http-stream-')
+var digest = hash.sha256(http_client_stream_app.content())
+
+for version in ['1.1', '2'] {
+  var is_secure = version == '2'
+  var channel = isolate.channel(1)
+  var server = isolate.spawn(
+    http_client_stream_app.serve,
+    channel,
+    is_secure
+        ? { cert_chain: http_listen_app.CERT, private_key: http_listen_app.KEY }
+        : {},
+  )
+  var address = channel.recv(60)
+  var home = '${is_secure ? "https" : "http"}://${address}'
+  var client = http.HttpClient(home, { verify: false })
+  var label = 'HTTP/${version}'
+  var ask = @(path) => client.get(path, { stream: true })
+
+  # -------------------------------------------------------------------------
+  # Bodies
+  # -------------------------------------------------------------------------
+  var large = ask('/large')
+  var found = read_all(large)
+
+  assert large.version == version, '${label} must be what is tested'
+  assert large.status == 200 and large.body.length() == 0,
+      '${label}: the body must not be read before'
+  assert found.pieces > 50, '${label}: a large body must come in pieces'
+  assert hash.sha256(found.content) == digest,
+      '${label}: the pieces must be the whole body'
+  assert large.body_reader.read().is_empty(),
+      '${label}: the end of a body must stay its end'
+  client.finish(large)
+
+  var gate = os.join_paths(folder, 'gate-${version}')
+  var halves = client.get('/halves', {
+    stream: true,
+    query: { gate },
+  })
+
+  assert halves.body_reader.read().to_string() == 'first ',
+      '${label}: the start must be there before the server has sent the rest'
+  file(gate, 'w').write('x')
+  assert text_of(halves) == 'second', '${label}: and then the rest'
+  client.finish(halves)
+  ok('${label}: a body is read while it arrives')
+
+  var text = ask('/text')
+
+  assert text.body_reader.length == 9 and text_of(text) == 'some text',
+      '${label}: a body with a length must work'
+  client.finish(text)
+
+  for response in [
+    ask('/nothing'),
+    client.head('/text', { stream: true }),
+  ] {
+    assert response.body_reader.read().is_empty(),
+        '${label}: a response without a body must have an empty one'
+    client.finish(response)
+  }
+
+  var packed = ask('/packed')
+
+  assert packed.headers.get('content-encoding', nil) == 'gzip' and
+      gzip.decompress(read_all(packed).content).to_string() == 'packed text',
+      '${label}: a compressed body must come as it was sent'
+  client.finish(packed)
+
+  var moved = ask('/moved')
+
+  assert moved.redirects == 1 and text_of(moved) == 'some text',
+      '${label}: a redirect must be followed'
+  client.finish(moved)
+  ok('${label}: all kinds of bodies can be read')
+
+  # -------------------------------------------------------------------------
+  # Connections
+  # -------------------------------------------------------------------------
+  var port = client.get('/port').as_text()
+
+  for path in ['/text', '/moved', '/large'] {
+    client.finish(ask(path))
+    assert client.get('/port').as_text() == port,
+        '${label}: the connection must be used again after ${path}'
+  }
+
+  var limited = http.HttpClient(home, { verify: false, max_body_size: 1000 })
+  var own = limited.get('/port').as_text()
+
+  limited.finish(limited.get('/large', { stream: true }))
+  assert limited.get('/port').as_text() != own,
+      '${label}: a connection with a lot left to read must be closed'
+  ok('${label}: finish() makes the connection usable again')
+
+  assert client.get('/huge').body.length() == 11000000,
+      '${label}: a body below the limit of the client must be read'
+  assert instance_of(
+    error_of(@() => limited.get('/large')),
+    http.TooLargeError,
+  ),
+      '${label}: a body over the limit must raise'
+  assert limited.get('/text').as_text() == 'some text',
+      '${label}: the client must work afterwards'
+  limited.close()
+  ok('${label}: max_body_size limits a body that is not streamed')
+
+  # -------------------------------------------------------------------------
+  # A reader that's slower than the server
+  # -------------------------------------------------------------------------
+  if is_secure {
+    var progress = os.join_paths(folder, 'progress')
+    var slow = client.get('/large', {
+      stream: true,
+      query: { progress },
+    })
+
+    slow.body_reader.read()
+    os.sleep(1)
+
+    var sent = file(progress).read().to_number()
+
+    assert sent < http_client_stream_app.SIZE // 2,
+        '${label}: the server must wait for the reader, but sent ${sent}'
+    assert hash.sha256(read_all(slow).content) != nil,
+        '${label}: and then send the rest'
+    client.finish(slow)
+    ok('${label}: the server waits for a slow reader')
+  }
+
+  var cut = ask('/cut')
+
+  assert cut.status == 200, '${label}: the start of a response must arrive'
+  assert error_of(@() => read_all(cut)) != nil,
+      '${label}: a body that stops in the middle must raise'
+  client.finish(cut)
+  assert client.get('/text').as_text() == 'some text',
+      '${label}: the client must work afterwards'
+  ok('${label}: a body that stops in the middle raises')
+
+  # -------------------------------------------------------------------------
+  # A proxy in front of it
+  # -------------------------------------------------------------------------
+  var proxy = isolate.spawn(http_client_stream_app.forward, channel, home)
+  var front = http.HttpClient('http://${channel.recv(60)}')
+
+  assert front.get('/text').as_text() == 'some text',
+      '${label}: a proxy must pass on a body'
+  assert hash.sha256(front.get('/large').body) == digest,
+      '${label}: a proxy must pass on a large body'
+  front.get('/stop')
+  front.close()
+  proxy.join(60)
+  ok('${label}: a proxy passes on the body')
+
+  client.get('/quit')
+  client.close()
+  server.join(60)
+}
+
+# ---------------------------------------------------------------------------
+# What only HTTP/2 has
+# ---------------------------------------------------------------------------
+var channel = isolate.channel(1)
+var names = isolate.channel(1)
+var peer = isolate.spawn(http_client_stream_app.answer, channel, names)
+var home = 'https://${channel.recv(60)}'
+
+# Asks a new connection, whose other end answers in the way of `name`.
+def answered(name, is_streamed) {
+  names.send(name)
+
+  var client = http.HttpClient(home, { verify: false })
+  var response = client.post('/', nil, { stream: is_streamed })
+
+  return { client, response }
+}
+
+def leave(answer) {
+  answer.client.finish(answer.response)
+  answer.client.close()
+}
+
+for is_streamed in [false, true] {
+  var body_of = @(answer) => is_streamed
+      ? text_of(answer.response)
+      : answer.response.as_text()
+  var label = is_streamed ? 'streamed' : 'whole'
+  var interim = answered('interim', is_streamed)
+
+  assert interim.response.status == 200 and
+      interim.response.headers.get('x-real', nil) == 'yes',
+      '${label}: an interim answer must be skipped'
+  assert body_of(interim) == 'the answer', '${label}: and the body be read'
+  leave(interim)
+
+  var trailers = answered('trailers', is_streamed)
+
+  assert body_of(trailers) == 'the answer'
+  assert (is_streamed
+          ? trailers.response.body_reader.trailers
+          : trailers.response.headers)
+          .get('x-sum', nil) ==
+      '42',
+      '${label}: the trailers must be there after the body'
+  leave(trailers)
+
+  var leaving = answered('leaving', is_streamed)
+
+  assert body_of(leaving) == 'the answer',
+      '${label}: a server that goes away must finish its answer'
+  leave(leaving)
+
+  assert instance_of(
+    error_of(@() => answered('gone', is_streamed)),
+    http.ConnectionError,
+  ),
+      '${label}: a server that goes away without an answer must raise'
+
+  var cancelled = nil
+
+  assert instance_of(
+    error_of(@() {
+      cancelled = answered('cancelled', is_streamed)
+      body_of(cancelled)
+    }),
+    http.ProtocolError,
+  ),
+      '${label}: an answer that the server cancels must raise'
+
+  if cancelled != nil {
+    leave(cancelled)
+  }
+}
+ok('interim answers, trailers and a server that goes away')
+
+var short = answered('short', true)
+
+assert instance_of(
+  error_of(@() => text_of(short.response)),
+  http.ProtocolError,
+),
+    'a body that is shorter than announced must raise'
+leave(short)
+ok('a body with the wrong length raises')
+
+names.send(nil)
+peer.join(60)
+
+os.remove_dir(folder, true)
+
+echo ''
+echo '═══════════════════════════════════════════════════════'
+echo '  All ${_passed} assertions passed.'
+echo '═══════════════════════════════════════════════════════'
