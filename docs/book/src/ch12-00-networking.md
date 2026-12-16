@@ -301,8 +301,13 @@ A `TlsStream` has the same methods for reading and writing as a `TcpStream`,
 so code written for one works with the other.
 
 On the client side, `tls.TlsStream.connect(socket, config, hostname)`
-performs the handshake and verifies the server's certificate.
-`config.add_ca_pem()` adds a trusted certificate authority, and
+performs the handshake and verifies the server's certificate. Certificate
+authorities that the operating system trusts are trusted, including ones that
+your company has added. A machine without any, such as a minimal container,
+uses the list that Zuri comes with. `config.add_ca_pem()` adds another
+certificate authority, and `config.set_root_store('bundled')` ignores the ones
+of the operating system.
+
 `config.require_client_cert(true)` turns on mutual TLS. Once the handshake
 has finished, `peer_certificate()` returns the other side's certificate.
 

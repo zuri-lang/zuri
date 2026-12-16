@@ -19,6 +19,7 @@ use crate::builtins::enforce::{
 };
 use crate::enforce_arg_count;
 use crate::modules::net_tcp::{TCP_STREAM, TCP_STREAM_UPGRADED, ZuriTcp, is_not_ready};
+use crate::modules::tls_roots::RootStoreMode;
 use crate::modules::{BuiltinModuleDef, native, read_partial, socket_error};
 use crate::vm::object::ZuriContext;
 use crate::vm::value::Value;
@@ -256,12 +257,6 @@ const TLS_STREAM_CLOSED: &str = "zuri::net::TlsStream::__closed__";
 // re-parsing certificates or rebuilding a verifier each time.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RootStoreMode {
-  Bundled,
-  Native,
-}
-
 struct ZuriTlsConfig {
   root_store_mode: RootStoreMode,
   extra_ca_pems: Vec<String>,
@@ -282,7 +277,7 @@ struct ZuriTlsConfig {
 impl ZuriTlsConfig {
   fn new() -> Self {
     ZuriTlsConfig {
-      root_store_mode: RootStoreMode::Bundled,
+      root_store_mode: RootStoreMode::System,
       extra_ca_pems: Vec::new(),
       cert_chain_pem: None,
       key_pem: None,
@@ -323,20 +318,10 @@ impl ZuriTlsConfig {
   }
 
   fn build_root_store(&self) -> Result<RootCertStore, String> {
-    let mut store = match self.root_store_mode {
-      RootStoreMode::Bundled => RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-      },
-      RootStoreMode::Native => {
-        let result = rustls_native_certs::load_native_certs();
-        let mut store = RootCertStore::empty();
-        let (added, _) = store.add_parsable_certificates(result.certs);
-        if added == 0 {
-          return Err("tls: no usable certificates found in the OS-native trust store".to_string());
-        }
-        store
-      },
-    };
+    let mut store = self
+      .root_store_mode
+      .load()
+      .map_err(|e| format!("tls: {e}"))?;
     for pem in &self.extra_ca_pems {
       let certs = parse_cert_chain_pem(pem)?;
       let (_, invalid) = store.add_parsable_certificates(certs);
@@ -812,15 +797,7 @@ fn tls_config_set_root_store(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TLS_CONFIG));
   enforce_method_arg_type!(ctx, 1, ArgType::String);
 
-  let mode = match ctx.args[1].as_str() {
-    "bundled" => RootStoreMode::Bundled,
-    "native" => RootStoreMode::Native,
-    other => {
-      return Err(format!(
-        "tls: unknown root store mode '{other}', expected 'bundled' or 'native'"
-      ));
-    },
-  };
+  let mode = RootStoreMode::from_name(ctx.args[1].as_str()).map_err(|e| format!("tls: {e}"))?;
   with_config_at(ctx, 0, |config| {
     config.root_store_mode = mode;
     config.invalidate();

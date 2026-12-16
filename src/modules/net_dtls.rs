@@ -21,6 +21,7 @@ use crate::builtins::enforce::{
 };
 use crate::enforce_arg_count;
 use crate::modules::net_tls::{parse_cert_chain_pem, parse_private_key_pem};
+use crate::modules::tls_roots::RootStoreMode;
 use crate::modules::{BuiltinModuleDef, native, optional_number};
 use crate::vm::object::ZuriContext;
 use crate::vm::value::Value;
@@ -152,12 +153,6 @@ const DTLS_SOCKET: &str = "zuri::net::DtlsSocket";
 // DtlsConfig
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RootStoreMode {
-  Bundled,
-  Native,
-}
-
 /// Re-encodes a private key as PKCS#8 DER if it isn't already.
 ///
 /// rtc-dtls's `KeyPair -> CryptoPrivateKey` conversion always calls
@@ -218,7 +213,7 @@ struct ZuriDtlsConfig {
 impl ZuriDtlsConfig {
   fn new() -> Self {
     ZuriDtlsConfig {
-      root_store_mode: RootStoreMode::Bundled,
+      root_store_mode: RootStoreMode::System,
       extra_ca_pems: Vec::new(),
       cert_chain_pem: None,
       key_pem: None,
@@ -228,22 +223,10 @@ impl ZuriDtlsConfig {
   }
 
   fn build_root_store(&self) -> Result<RootCertStore, String> {
-    let mut store = match self.root_store_mode {
-      RootStoreMode::Bundled => RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-      },
-      RootStoreMode::Native => {
-        let result = rustls_native_certs::load_native_certs();
-        let mut store = RootCertStore::empty();
-        let (added, _) = store.add_parsable_certificates(result.certs);
-        if added == 0 {
-          return Err(
-            "dtls: no usable certificates found in the OS-native trust store".to_string(),
-          );
-        }
-        store
-      },
-    };
+    let mut store = self
+      .root_store_mode
+      .load()
+      .map_err(|e| format!("dtls: {e}"))?;
     for pem in &self.extra_ca_pems {
       let certs = parse_cert_chain_pem(pem)?;
       let (_, invalid) = store.add_parsable_certificates(certs);
@@ -743,15 +726,7 @@ fn dtls_config_set_root_store(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(DTLS_CONFIG));
   enforce_method_arg_type!(ctx, 1, ArgType::String);
 
-  let mode = match ctx.args[1].as_str() {
-    "bundled" => RootStoreMode::Bundled,
-    "native" => RootStoreMode::Native,
-    other => {
-      return Err(format!(
-        "dtls: unknown root store mode '{other}', expected 'bundled' or 'native'"
-      ));
-    },
-  };
+  let mode = RootStoreMode::from_name(ctx.args[1].as_str()).map_err(|e| format!("dtls: {e}"))?;
   with_dtls_config(ctx, |config| {
     config.root_store_mode = mode;
     Ok(Value::nil())

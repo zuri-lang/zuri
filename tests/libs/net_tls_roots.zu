@@ -1,0 +1,140 @@
+/**
+ * Where `net.tls` takes the trusted certificate authorities from: the ones
+ * of the machine, the bundled list on a machine without any, or the one
+ * that a program asks for.
+ *
+ * `SSL_CERT_FILE` names the file with the authorities of the machine, on
+ * every platform. They're read once, so each case runs in a process of its
+ * own, which is this file with the name of the case as its argument.
+ *
+ * The certificates are the same test fixture as in `net_tls.zu`.
+ */
+
+import isolate
+import net
+import net.tls
+import os
+import .net_tls_server
+
+var ca_cert = '-----BEGIN CERTIFICATE-----
+MIIBnDCCAUOgAwIBAgIUeWaA1kIpfHmP8pCrmYnl7E501IUwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRWnVyaSBUZXN0IFJvb3QgQ0EwHhcNMjYwODI4MDE1MjE1WhcN
+MzYwODI1MDE1MjE1WjAcMRowGAYDVQQDDBFadXJpIFRlc3QgUm9vdCBDQTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABFAaDC18AhIebjzRZpFvvbvzcuboDHU5lMqS
+ikGzkBAJSpBvmNiilC6S87CtECJcSyUH99BGoXW1V7ZKPyY8fJijYzBhMB0GA1Ud
+DgQWBBQ3dj3HS36c++2sfxUEXvzdETg99zAfBgNVHSMEGDAWgBQ3dj3HS36c++2s
+fxUEXvzdETg99zAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggq
+hkjOPQQDAgNHADBEAiB9+2A7FyeRsuGsGYMK8doy3Il6VM9aaoeg44Z+VhpdogIg
+O/OaIrLQfEgEqK/tBQDGYtaFpM2SiUwNlGYCpDYL2OM=
+-----END CERTIFICATE-----
+'
+
+var server_cert = '-----BEGIN CERTIFICATE-----
+MIIBxjCCAWugAwIBAgIUKY6KD8+UhDTVfnuwbeg/aqGZjEUwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRWnVyaSBUZXN0IFJvb3QgQ0EwHhcNMjYwODI4MDE1MjE1WhcN
+MzYwODI1MDE1MjE1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAQktM0xvAHGLQrfkjDG9GgqlkQ7Jp/M3J5nouQxtkO2DRbN
+8wTgShvkOwPLtTn4QsZzNvNcfYd5yVw3QEbWUygko4GSMIGPMAwGA1UdEwEB/wQC
+MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQT
+MBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQUYWdSTBIeJ8/+kYIfmzI1jQtz
+t3owHwYDVR0jBBgwFoAUN3Y9x0t+nPvtrH8VBF783RE4PfcwCgYIKoZIzj0EAwID
+SQAwRgIhAKyTEhmIrP+F4HYULeh1NlzYB+Fn8xgSY3OHQEemXM0eAiEA+zIv/TKY
+ygqPPVtOmV8uMme4Jp3vxdZJhkGY4OPTTUQ=
+-----END CERTIFICATE-----
+'
+
+var server_key = '-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIKCvr/d71GiDa9QHie6zXXMk+h/PJ6j2mc2dr31IL/xIoAoGCCqGSM49
+AwEHoUQDQgAEJLTNMbwBxi0K35IwxvRoKpZEOyafzNyeZ6LkMbZDtg0WzfME4Eob
+5DsDy7U5+ELGczbzXH2HeclcN0BG1lMoJA==
+-----END EC PRIVATE KEY-----
+'
+
+# Connects to a server whose certificate is from the test authority, and
+# returns what went wrong, or an empty text.
+def connect(mode: ?string) {
+  var config = tls.TlsConfig()
+  var ports = isolate.channel(1)
+
+  isolate.spawn(net_tls_server.echo_server, ports, server_cert, server_key)
+
+  var socket = net.TcpStream()
+
+  if mode != nil {
+    config.set_root_store(mode)
+  }
+
+  socket.connect(ports.recv())
+
+  catch {
+    tls.TlsStream.connect(socket, config, 'localhost').close()
+  } as problem
+
+  return problem == nil ? '' : problem.message
+}
+
+def is_untrusted(message: string) {
+  return message.contains('UnknownIssuer')
+}
+
+# Runs one case, in the process for it.
+def run_case(name: string) {
+  if name == 'with authorities' {
+    assert connect(nil) == '', 'the authorities of the machine are trusted'
+    assert connect('system') == '', 'system means the same as the default'
+    assert connect('native') == '', 'native uses them too'
+    assert is_untrusted(connect('bundled')),
+        'the bundled list does not have the test authority'
+  } else {
+    assert is_untrusted(connect(nil)),
+        'the bundled list is used on a machine without authorities'
+    assert connect('native').contains('no usable certificates'),
+        'native needs the authorities of the machine'
+  }
+}
+
+if os.args.length() > 2 {
+  run_case(os.args[2])
+  os.exit(0)
+}
+
+var folder = os.join_paths(
+  os.dir_name(__file__),
+  '..',
+  '..',
+  'target',
+  'tmp',
+  'net_tls_roots_${os.pid()}',
+)
+var path = os.join_paths(folder, 'authorities.pem')
+
+os.create_dir(folder, 0c755, true)
+
+for name, content in {
+  'with authorities': ca_cert,
+  'without authorities': '# None\n',
+} {
+  file(path, 'w').write(content)
+
+  var child = os.spawn(
+    os.exe_path,
+    ['run', __file__, name],
+    {
+      env: { SSL_CERT_FILE: path },
+    },
+  )
+  var code = child.wait(60000)
+
+  assert code == 0, '${name}: ${child.read_stderr().to_string()}'
+  echo '  [PASS] ' + name
+}
+
+os.remove_dir(folder, true)
+
+catch {
+  tls.TlsConfig().set_root_store('company')
+} as problem
+
+assert problem != nil and problem.message.contains("'system'"),
+    'an unknown mode is refused'
+echo '  [PASS] an unknown mode is refused'

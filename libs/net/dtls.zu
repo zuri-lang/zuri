@@ -95,9 +95,8 @@ class DtlsConfig {
    * Chooses where trusted root certificate authorities come
    * from. Same meaning as `tls.TlsConfig.set_root_store()`.
    *
-   * @param string mode: `'bundled'` or `'native'`
-   * @throws Error if `mode` is neither, or (for `'native'`) if
-   *    the OS trust store can't be read
+   * @param string mode: `'system'`, `'native'` or `'bundled'`
+   * @throws Error if `mode` is none of these
    */
   set_root_store(mode) {
     _net_dtls.dtls_config_set_root_store(self._ptr, mode)

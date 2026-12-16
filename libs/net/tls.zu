@@ -107,16 +107,21 @@ class TlsConfig {
    * Chooses where trusted root certificate authorities come from
    * when verifying a peer's certificate chain.
    *
-   * `'bundled'` (the default) uses a compiled-in copy of
-   * Mozilla's root list, which is portable and doesn't depend on
-   * anything being installed on the machine. `'native'` uses the
-   * operating system's own trust store instead, which picks up
-   * locally-installed or enterprise-managed CAs that the bundled
-   * list doesn't know about.
+   * | Mode | Trusted authorities |
+   * |------|---------------------|
+   * | `'system'`, the default | The ones that the operating system trusts, including ones added by you or your company. The bundled list on a machine that has none, such as a minimal container. Both on Windows, which only stores the authorities that were needed before. |
+   * | `'native'` | Only the ones that the operating system trusts |
+   * | `'bundled'` | Only the copy of Mozilla's list that Zuri comes with, so the result is the same on every machine |
    *
-   * @param string mode: `'bundled'` or `'native'`
-   * @throws Error if `mode` is neither, or (for `'native'`) if
-   *    the OS trust store can't be read
+   * On every platform, the variables `SSL_CERT_FILE` and `SSL_CERT_DIR`
+   * can name a file or folders to use instead of the operating system's
+   * authorities. The authorities are read once, so a program that's
+   * already running has to be restarted after you add one.
+   *
+   * @param string mode: `'system'`, `'native'` or `'bundled'`
+   * @throws Error if `mode` is none of these. With `'native'`,
+   *    connecting raises an error if the operating system has no
+   *    authorities.
    */
   set_root_store(mode) {
     _net_tls.tls_config_set_root_store(self._ptr, mode)

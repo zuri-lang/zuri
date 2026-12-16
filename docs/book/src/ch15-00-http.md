@@ -695,9 +695,11 @@ way of knowing when you've finished reading.
 
 ### TLS and Certificates
 
-By default, certificates are verified against the platform's trusted
-certificates. To connect to a service with an internal or self-signed
-certificate, add its certificate authority:
+Certificates are verified against the certificate authorities that the
+operating system trusts. A machine without any, such as a minimal container,
+uses the list that Zuri comes with. To connect to a service with an internal or
+self-signed certificate that the machine doesn't trust, add its certificate
+authority:
 
 ```zuri,ignore
 api.add_ca(file('/etc/ssl/internal-ca.pem').read())

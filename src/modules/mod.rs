@@ -38,6 +38,7 @@ pub(crate) mod os_util;
 mod sqlite;
 pub(crate) mod sqlite_util;
 mod r#struct;
+mod tls_roots;
 mod zuri_compile;
 mod zuri_lex;
 mod zuri_parse;
