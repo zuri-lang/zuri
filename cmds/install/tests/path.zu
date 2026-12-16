@@ -1,0 +1,99 @@
+# Installing a package from a directory on this machine, into a project
+# and for the user.
+
+import os
+import test { * }
+
+import ....serve.tests._harness { World, write }
+
+var world = World('install-path')
+
+after_all(@{
+  world.finish()
+})
+
+var MAIN = "import shared_kit\n\necho shared_kit.NAME\n"
+
+# The package that is installed, in `name` under the scratch root.
+def package(name) {
+  var dir = world.dir(name)
+
+  write(
+    dir,
+    'project.toml',
+    '[project]\nname = "shared-kit"\nversion = "1.2.0"\n',
+  )
+  write(dir, 'index.zu', "var NAME = 'shared kit'\n")
+
+  # The folder for temporary files can be behind a link.
+  return os.real_path(dir)
+}
+
+describe('installing from a directory', @{
+  it('works for the user, from a path in either form', @{
+    for form in ['absolute', 'relative'] {
+      var kit = package('${form}/kit')
+      var elsewhere = world.dir('${form}/elsewhere')
+      var done = world.zuri([
+        'install',
+        '--global',
+        '--path',
+        form == 'absolute' ? kit : '../kit',
+      ], elsewhere)
+
+      expect(done.all).to_contain('shared-kit 1.2.0')
+      expect(done.status).to_equal(0)
+
+      write(elsewhere, 'main.zu', MAIN)
+
+      var ran = world.zuri(['run', 'main.zu'], elsewhere)
+
+      expect(ran.all).to_equal('shared kit\n')
+
+      # Again from the lockfile, with nothing named.
+      expect(world.zuri(['restore', '--global'], elsewhere).status).to_equal(0)
+      expect(
+        world.zuri(['uninstall', 'shared-kit', '--global'], elsewhere).status,
+      ).to_equal(0)
+    }
+  })
+
+  it('works in a project, from a path in either form', @{
+    var kit = package('project/kit')
+
+    for form in ['absolute', 'relative'] {
+      var app = world.dir('project/app')
+
+      write(app, 'project.toml', '[project]\nname = "app"\nversion = "0.1.0"\n')
+      write(app, 'main.zu', MAIN)
+
+      var done = world.zuri([
+        'install',
+        '--path',
+        form == 'absolute' ? kit : '../kit',
+      ], app)
+
+      expect(done.all).to_contain('shared-kit 1.2.0')
+      expect(file(os.join_paths(app, 'project.toml')).read())
+          .to_contain('path = "../kit"')
+      expect(world.zuri(['run', 'main.zu'], app).all).to_equal('shared kit\n')
+    }
+  })
+
+  it('reads an absolute path in project.toml as it is', @{
+    var kit = package('direct/kit')
+    var app = world.dir('direct/app')
+
+    write(
+      app,
+      'project.toml',
+      '[project]\nname = "app"\nversion = "0.1.0"\n\n' +
+          '[dependencies]\nshared-kit = { path = "${kit.replace("\\", "/", false)}" }\n',
+    )
+    write(app, 'main.zu', MAIN)
+
+    expect(world.zuri(['install'], app).all).to_contain('shared-kit 1.2.0')
+    expect(world.zuri(['restore', '--frozen'], app).status).to_equal(0)
+    expect(world.zuri(['run', 'main.zu'], app).all).to_equal('shared kit\n')
+  })
+})

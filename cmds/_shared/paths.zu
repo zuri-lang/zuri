@@ -161,6 +161,19 @@ def is_absolute(path: string) {
 }
 
 /**
+ * The absolute form of a path that a manifest, a lockfile or the
+ * command line names: relative to `base`, or the path itself when it
+ * is absolute, as one on another drive always is.
+ *
+ * @param string base
+ * @param string path
+ * @returns string
+ */
+def resolve(base: string, path: string) {
+  return os.abs_path(is_absolute(path) ? path : os.join_paths(base, path))
+}
+
+/**
  * The nearest directory at or above `start` holding a `project.toml`.
  *
  * @param ?string start: where to start; the working directory when

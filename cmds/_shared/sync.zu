@@ -264,9 +264,12 @@ class Workspace {
 
     if dependency.kind == 'path' {
       var root = base == nil ? self.project.root : base
-      var absolute = os.abs_path(os.join_paths(root, dependency.path))
 
-      return { kind: 'path', location: absolute, ref: nil }
+      return {
+        kind: 'path',
+        location: paths.resolve(root, dependency.path),
+        ref: nil,
+      }
     }
 
     var address = manifest_module.resolve_registry(
@@ -307,9 +310,7 @@ class Workspace {
     if source.kind == 'path' {
       return {
         kind: 'path',
-        location: os.abs_path(
-          os.join_paths(self.project.root, source.location),
-        ),
+        location: paths.resolve(self.project.root, source.location),
         ref: nil,
       }
     }

@@ -29,3 +29,25 @@ describe('is_absolute', @{
     expect(paths.is_absolute('C:work')).to_be_false()
   })
 })
+
+describe('resolve', @{
+  var base = os.abs_path('base')
+
+  it('reads a relative path from the base', @{
+    expect(paths.resolve(base, 'lib')).to_equal(os.join_paths(base, 'lib'))
+    expect(paths.resolve(base, '../lib'))
+        .to_equal(os.join_paths(os.dir_name(base), 'lib'))
+    expect(paths.resolve(base, '.')).to_equal(base)
+  })
+
+  it('keeps an absolute path, whatever the base is', @{
+    var lib = os.abs_path('elsewhere/lib')
+
+    expect(paths.resolve(base, lib)).to_equal(lib)
+
+    if os.platform == 'windows' {
+      expect(paths.resolve('C:\\base', 'd:/work/lib').lower())
+          .to_equal('d:\\work\\lib')
+    }
+  })
+})
