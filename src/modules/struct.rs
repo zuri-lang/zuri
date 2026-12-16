@@ -1046,6 +1046,31 @@ fn pack_into_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   Ok(Value::number(packed.len() as f64))
 }
 
+/// The bytes of the record at `offset`, if the format always reads the
+/// same ones. Returns `None` for a format that depends on the data around
+/// the record: `*` reads up to its end, and `X` and `@` can move to any
+/// place in it. The data can also be too short, which `unpack_values()`
+/// reports with the position.
+fn fixed_record(groups: &[FormatGroup], data: &Value, offset: usize) -> Option<Vec<u8>> {
+  let is_fixed = groups
+    .iter()
+    .all(|g| !matches!(g.repeat, Repeat::Star) && !matches!(g.code, 'X' | '@'));
+  if !is_fixed {
+    return None;
+  }
+
+  let end = offset.checked_add(format_size(groups).ok()?)?;
+  if data.is_bytes() {
+    data.with_bytes(|b| b.get(offset..end).map(<[u8]>::to_vec))
+  } else {
+    data
+      .as_str()
+      .as_bytes()
+      .get(offset..end)
+      .map(<[u8]>::to_vec)
+  }
+}
+
 /// `struct.unpack(format, data: bytes|string, offset: ?number)` ->
 /// `dict`. Also registered as `unpack_from`; identical behavior, kept
 /// as a separate name since `unpack()` already accepts an offset and
@@ -1056,12 +1081,21 @@ fn unpack_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_arg_type_opt!(ctx, 2, ArgType::Number);
 
   let format = ctx.args[0].as_str().to_string();
+  let offset = ctx.args.get(2).map(|v| v.as_number() as usize).unwrap_or(0);
+  let groups = parse_format(&format)?;
+
+  // Reading records one after another would copy all of the data for each
+  // of them otherwise.
+  if let Some(record) = fixed_record(&groups, &ctx.args[1], offset) {
+    let (pairs, _end) = unpack_values(&groups, &record, 0, ctx.heap())?;
+    return Ok(ctx.heap().alloc_dict(pairs));
+  }
+
   let data: Vec<u8> = if ctx.args[1].is_bytes() {
     ctx.args[1].as_bytes()
   } else {
     ctx.args[1].as_str().as_bytes().to_vec()
   };
-  let offset = ctx.args.get(2).map(|v| v.as_number() as usize).unwrap_or(0);
   if offset > data.len() {
     return Err(format!(
       "struct.unpack(): offset {} is beyond the data length {}",
@@ -1070,7 +1104,6 @@ fn unpack_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
     ));
   }
 
-  let groups = parse_format(&format)?;
   let (pairs, _end) = unpack_values(&groups, &data, offset, ctx.heap())?;
   Ok(ctx.heap().alloc_dict(pairs))
 }

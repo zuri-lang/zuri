@@ -1,0 +1,84 @@
+/**
+ * test_struct.zu
+ *
+ * Test suite for the `struct` module: unpacking at an offset, the codes
+ * that move to another place in the data, and the errors for data that is
+ * too short.
+ */
+
+import struct
+
+var _passed = 0
+
+def ok(label) {
+  _passed++
+  echo '  [PASS] ' + label
+}
+
+def message_of(fn) {
+  catch {
+    fn()
+  } as e {
+    return e.message
+  }
+
+  return nil
+}
+
+echo '═══════════════════════════════════════════════════════'
+echo '  struct module: test suite'
+echo '═══════════════════════════════════════════════════════'
+
+# ---------------------------------------------------------------------------
+# Records at an offset
+# ---------------------------------------------------------------------------
+var records = bytes(0)
+
+for i in 0..1000 {
+  records.extend(struct.pack('V1v2a4', i, i % 7, i % 11, 'r${i}'))
+}
+
+for i in 0..1000 {
+  var record = struct.unpack('V1:id/v2:rest/Z4:name', records, i * 12)
+
+  assert record == { id: i, rest1: i % 7, rest2: i % 11, name: 'r${i}' },
+      'record ${i} must be read at its offset'
+}
+ok('unpack() reads the record at an offset')
+
+assert struct.unpack('x2/C1:c', 'abcdef', 1) == { c: 100 },
+    'an offset must work in a string, and with skipped bytes'
+assert struct.unpack('V1:last', records, 11988) == { last: 999 },
+    'the last record must be read'
+assert struct.unpack('a2:end', 'abcd', 2) == { end: 'cd' },
+    'a record can end with the data'
+ok('unpack() reads up to the end of the data')
+
+# ---------------------------------------------------------------------------
+# Codes that depend on the data around the record
+# ---------------------------------------------------------------------------
+assert struct.unpack('a1:a/a*:rest', 'abcdef', 2) == { a: 'c', rest: 'def' },
+    '`*` must read everything after the offset'
+assert struct.unpack('X2/a1:a', 'abcdef', 3) == { a: 'b' },
+    '`X` must be able to go back before the offset'
+assert struct.unpack('a1:a/@5/a1:b', 'abcdef', 2) == { a: 'c', b: 'f' },
+    '`@` must count from the start of the data'
+ok('`*`, `X` and `@` see the data around the record')
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+var short = message_of(@() => struct.unpack('V1:a', bytes(10), 8))
+
+assert short != nil and
+    short.contains('at offset 8') and
+    short.contains('2 byte'),
+    'data that is too short must be reported with its position'
+assert message_of(@() => struct.unpack('V1:a', bytes(10), 11)) != nil,
+    'an offset after the data must be refused'
+ok('data that is too short is reported with the position')
+
+echo ''
+echo '═══════════════════════════════════════════════════════'
+echo '  All ${_passed} assertions passed.'
+echo '═══════════════════════════════════════════════════════'
