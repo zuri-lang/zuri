@@ -25,8 +25,7 @@ def package(name) {
   )
   write(dir, 'index.zu', "var NAME = 'shared kit'\n")
 
-  # The folder for temporary files can be behind a link.
-  return os.real_path(dir)
+  return dir
 }
 
 describe('installing from a directory', @{

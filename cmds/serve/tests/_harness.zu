@@ -68,6 +68,11 @@ class World {
 
     remove(self.root)
     os.create_dir(self.home, 0c755, true)
+
+    # A program started in a folder sees its real path, so paths from here
+    # are spelled the same way.
+    self.root = os.real_path(self.root)
+    self.home = os.join_paths(self.root, 'home')
   }
 
   # A free port on this machine, found by binding to one and letting go.
