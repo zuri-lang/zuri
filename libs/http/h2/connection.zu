@@ -16,7 +16,7 @@
 #!-- part of the http module
 
 import ..cookies
-import ..body { parse_content_length }
+import ..body { StreamedBody, parse_content_length }
 import ..errors {
   ConnectionError,
   HttpError,
@@ -1785,7 +1785,7 @@ class Http2Connection {
    * Opens a stream and sends `request` on it. Client side.
    *
    * @param HttpRequest request
-   * @param ?bytes payload: the request body
+   * @param ?{bytes|StreamedBody} payload: the request body
    * @returns Http2Stream
    */
   send_request(request, payload) {
@@ -1814,14 +1814,38 @@ class Http2Connection {
       fields.append([lower, value])
     })
 
-    var has_body = payload != nil and payload.length() > 0
+    var is_streamed = instance_of(payload, StreamedBody)
+    var has_body = is_streamed or (payload != nil and payload.length() > 0)
     var block = self._encoder.encode(fields)
 
     self._write_headers(stream.id, block, !has_body)
     block.dispose()
 
-    if has_body {
-      self.send_data(stream, payload, true)
+    catch {
+      if is_streamed {
+        payload.send(@(piece) {
+          if stream.ended {
+            raise ConnectionError('the server answered before the end')
+          }
+
+          self.send_data(stream, piece, false)
+        })
+        self.send_data(stream, bytes(0), true)
+      } else if has_body {
+        self.send_data(stream, payload, true)
+      }
+    } as error
+
+    # A server can refuse a body without waiting for all of it. What it
+    # answered matters then, and not that the rest couldn't be sent.
+    if error != nil {
+      if !stream.ended {
+        raise error
+      }
+
+      if self._streams.contains(stream.id) {
+        self._reset(stream.id, frames.CANCEL)
+      }
     }
 
     self._conn.flush()
@@ -1836,11 +1860,16 @@ class Http2Connection {
    * @param Http2Stream stream
    * @param HttpRequest request
    * @returns HttpResponse
-   * @throws ProtocolError if the response is malformed
+   * @throws ProtocolError if the response is malformed, or the server
+   *    cancels it
    * @throws ConnectionError if the connection ends first
    */
   await_response(stream, request) {
     while !stream.ended {
+      if !self._streams.contains(stream.id) {
+        raise ProtocolError('the server cancelled the response')
+      }
+
       if self._going_away and !stream.ended {
         raise ConnectionError(
           'the connection went away before the response finished',

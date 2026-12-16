@@ -1,0 +1,244 @@
+/**
+ * test_http_client_body.zu
+ *
+ * Request bodies that `HttpClient` sends while they're read from a file or
+ * made by a function, over HTTP/1.1 and HTTP/2, and what happens to them
+ * when a request is redirected, repeated or refused.
+ */
+
+import hash
+import http
+import isolate
+import os
+import .http_client_body_app
+import .http_listen_app
+
+var _passed = 0
+
+def ok(label) {
+  _passed++
+  echo '  [PASS] ' + label
+}
+
+def error_of(fn) {
+  catch {
+    fn()
+  } as error {
+    return error
+  }
+
+  return nil
+}
+
+echo '═══════════════════════════════════════════════════════'
+echo '  http module: request bodies in pieces'
+echo '═══════════════════════════════════════════════════════'
+
+var folder = os.create_temp_dir('zuri-http-body-')
+var content = bytes(5000000)
+
+for i in 0..(content.length()) {
+  content[i] = (i * 31 + i // 977) % 251
+}
+
+var path = os.join_paths(folder, 'large.bin')
+var digest = hash.sha256(content)
+
+file(path, 'wb').write(content)
+file(os.join_paths(folder, 'empty.bin'), 'wb').write(bytes(0))
+
+# Writes all of the content in pieces.
+def write_content(writer) {
+  iter var i = 0; i < content.length(); i += 300000 {
+    writer.write(content[i, (i + 300000).min(content.length())])
+  }
+}
+
+# Credentials that only work after a renewal.
+class Renewed {
+  var value = 'first'
+
+  authorize(request) {
+    request.headers.set('Authorization', self.value)
+  }
+
+  retry(response) {
+    self.value = 'second'
+
+    return true
+  }
+}
+
+for version in ['1.1', '2'] {
+  var is_secure = version == '2'
+  var channel = isolate.channel(1)
+  var server = isolate.spawn(
+    http_client_body_app.serve,
+    channel,
+    is_secure
+        ? { cert_chain: http_listen_app.CERT, private_key: http_listen_app.KEY }
+        : {},
+  )
+  var address = channel.recv(30000)
+  var client = http.HttpClient('${is_secure ? "https" : "http"}://${address}', {
+    verify: false,
+  })
+  var label = 'HTTP/${version}'
+
+  # -------------------------------------------------------------------------
+  # Files
+  # -------------------------------------------------------------------------
+  var opened = file(path, 'rb')
+
+  opened.open()
+  opened.gets(10)
+
+  for source in [file(path), opened] {
+    var answer = client.put('/body', source).as_dict()
+
+    assert answer.version == version, '${label} must be what is tested'
+    assert answer.length == content.length() and answer.hash == digest,
+        '${label}: a file must be sent from its start to its end'
+    assert answer.content_length == '${content.length()}',
+        '${label}: the size of a file must be announced'
+  }
+  assert opened.gets(5) == content[10, 15],
+      '${label}: the position in an open file must stay'
+  opened.close()
+
+  assert client
+          .post('/body', nil, {
+            body: file(os.join_paths(folder, 'empty.bin')),
+          })
+          .as_dict()
+          .length ==
+      0,
+      '${label}: an empty file must be sent as an empty body'
+  assert instance_of(
+    error_of(@() => client.put('/body', file(path + '.missing'))),
+    http.HttpError,
+  ),
+      '${label}: a missing file must raise'
+  ok('${label}: a file is sent in pieces')
+
+  # -------------------------------------------------------------------------
+  # Functions
+  # -------------------------------------------------------------------------
+  var unknown = client.put('/body', write_content).as_dict()
+
+  assert unknown.length == content.length() and unknown.hash == digest,
+      '${label}: everything a function writes must be sent'
+  assert unknown.content_length == nil and
+      unknown.transfer_encoding == (is_secure ? nil : 'chunked'),
+      '${label}: a body without a known length must be sent as a stream'
+
+  var known = client.put('/body', write_content, {
+    content_length: content.length(),
+  }).as_dict()
+
+  assert known.hash == digest and
+      known.content_length == '${content.length()}' and
+      known.transfer_encoding == nil,
+      '${label}: a known length must be announced'
+
+  var text = client.post('/body', @(writer) {
+    writer.write('größe ')
+    writer.write('')
+    writer.write('ende'.to_bytes())
+    assert writer.written == 12, 'written must count the bytes'
+  }).as_dict()
+
+  assert text.length == 12 and text.hash == hash.sha256('größe ende'),
+      '${label}: text and empty pieces must be possible'
+  assert client.post('/body', @(writer) {}).as_dict().length == 0,
+      '${label}: a function can write nothing'
+  ok('${label}: a function writes a body in pieces')
+
+  for length in [5, 20] {
+    var error = error_of(@() {
+      client.post('/body', @(writer) {
+        writer.write('0123456789')
+      }, { content_length: length })
+    })
+
+    assert instance_of(error, http.HttpError),
+        '${label}: a body with another length than announced must raise'
+  }
+
+  var own = error_of(@() {
+    client.post('/body', @(writer) {
+      writer.write('start')
+      raise ValueError('from the function')
+    })
+  })
+
+  assert instance_of(own, ValueError),
+      '${label}: an error of the function must reach the caller'
+  assert client.put('/body', 'still works').as_dict().length == 11,
+      '${label}: the client must work after a body that failed'
+  ok('${label}: a body that fails or has the wrong length raises')
+
+  # -------------------------------------------------------------------------
+  # Requests that are sent again
+  # -------------------------------------------------------------------------
+  var calls = 0
+  var counted = @(writer) {
+    calls++
+    writer.write('once')
+  }
+  var moved = client.post('/moved/307', file(path)).as_dict()
+
+  assert moved.hash == digest and moved.method == 'POST',
+      '${label}: a file must be sent again to the new address'
+
+  var stays = client.post('/moved/307', counted)
+
+  assert stays.status == 307 and calls == 1,
+      '${label}: the body of a function must not be sent a second time'
+
+  var other = client.post('/moved/303', counted).as_dict()
+
+  assert other.method == 'GET' and other.length == 0 and calls == 2,
+      '${label}: a redirect that needs no body must be followed'
+
+  assert client
+          .put('/guarded', file(path), { auth: Renewed() })
+          .as_dict()
+          .hash ==
+      digest,
+      '${label}: a file must be sent again with renewed credentials'
+  assert client.put('/guarded', counted, { auth: Renewed() }).status == 401,
+      '${label}: the body of a function must not be repeated for a 401'
+  ok('${label}: a file can be sent again, and a function is called once')
+
+  # -------------------------------------------------------------------------
+  # Servers that don't read everything
+  # -------------------------------------------------------------------------
+  for source in [content, file(path), write_content] {
+    var refused = client.put('/refused', source)
+
+    assert refused.status == 413 and refused.as_text() == 'that is too large',
+        '${label}: an answer before the end of the body must be returned'
+  }
+  assert client.put('/body', 'still works').as_dict().length == 11,
+      '${label}: the client must work after a refused body'
+  ok('${label}: the answer of a server that refuses a body is returned')
+
+  var started = time()
+
+  assert instance_of(error_of(@() => client.get('/cut')), http.ProtocolError),
+      '${label}: an answer that stops in the middle must raise'
+  assert time() - started < 5, '${label}: and it must raise at once'
+  ok('${label}: an answer that stops in the middle raises at once')
+
+  client.get('/quit')
+  client.close()
+  server.join(60)
+}
+
+os.remove_dir(folder, true)
+
+echo ''
+echo '═══════════════════════════════════════════════════════'
+echo '  All ${_passed} assertions passed.'
+echo '═══════════════════════════════════════════════════════'

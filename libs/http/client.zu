@@ -364,7 +364,8 @@ class HttpClient {
    * | Option | Meaning |
    * | ------ | ------- |
    * | `headers` | a dictionary or `Headers` merged over the client's |
-   * | `body` | a string or bytes, sent as-is |
+   * | `body` | a string or bytes, sent as-is, or a file or function, described below |
+   * | `content_length` | how many bytes a function writes as the body |
    * | `json` | any value, JSON-encoded, with the matching content type |
    * | `form` | a dictionary, form-urlencoded |
    * | `multipart` | a `MultipartBuilder` |
@@ -375,12 +376,33 @@ class HttpClient {
    * | `stream` | leave the body unread on `response.body_reader` |
    * | `decode_content` | overrides the client setting |
    *
+   * A large body doesn't have to be in memory. A file is sent from its
+   * start, and a function is called with a `BodyWriter`, whose `write()`
+   * sends the next part:
+   *
+   * ```zuri
+   * api.put('/backup', file('backup.tar', 'rb'))
+   *
+   * api.post('/lines', @(writer) {
+   *   for line in lines {
+   *     writer.write(line + '\n')
+   *   }
+   * })
+   * ```
+   *
+   * A function's body is sent in chunks over HTTP/1.1, unless
+   * `content_length` is given. The function is only called once, so a
+   * request with one isn't repeated: a redirect that asks for the same body
+   * at another address is returned instead of followed.
+   *
    * @param string method
    * @param string target
    * @param ?dict options
    * @returns HttpResponse
    * @throws ConnectionError, TimeoutError, ProtocolError,
    *    TooManyRedirectsError, UnsupportedProtocolError
+   * @throws HttpError if a function writes more or less than
+   *    `content_length`, or a file changes its size meanwhile
    */
   request(method: string, target: string, options: ?dict) {
     if options == nil {
@@ -391,6 +413,11 @@ class HttpClient {
 
     var location = self._resolve_url(target)
     var payload = self._build_body(options)
+
+    # A body that can only be sent once needs a connection that's known to
+    # work, because the request can't be repeated on another one.
+    var is_single = instance_of(payload, body.StreamedBody) and
+        !payload.is_repeatable()
 
     var request = HttpRequest(method.upper(), '/', nil)
     var current = location
@@ -435,7 +462,11 @@ class HttpClient {
       var response = nil
 
       while true {
-        var carrier = self._connection_for(parsed, options)
+        var carrier = self._connection_for(
+          parsed,
+          options,
+          is_single and payload != nil,
+        )
         var transport = carrier[0] == 'h2' ? carrier[2] : carrier[1]
 
         # A plain request handed to a proxy names the whole address, so
@@ -477,6 +508,7 @@ class HttpClient {
 
         var retriable = instance_of(error, ConnectionError) and
             (request.is_idempotent() or unheard) and
+            _is_available(payload) and
             attempt < (self.max_retries > 0 ? self.max_retries : 1)
 
         if !retriable {
@@ -498,10 +530,11 @@ class HttpClient {
 
       # Credentials that can be renewed get one more attempt after a
       # 401, since an expired token is refused the same way as a bad
-      # one. The body is already bytes, so it can be sent again.
+      # one.
       if response.status == status.UNAUTHORIZED and
           signer != nil and
           !renewed and
+          _is_available(payload) and
           signer.retry(response) {
         renewed = true
         self.finish(response)
@@ -514,6 +547,10 @@ class HttpClient {
 
       var next = response.headers.get('location', nil)
       if next == nil or next.trim().is_empty() {
+        return response
+      }
+
+      if status.preserves_method(response.status) and !_is_available(payload) {
         return response
       }
 
@@ -557,13 +594,33 @@ class HttpClient {
 
     var connection = carrier[1]
 
-    h1.write_request(connection, request, { body: payload })
-
-    var response = h1.read_response(connection, request, {
+    var settings = {
       max_body_size: options.get('max_body_size', self.max_body_size),
       decode_content: options.get('decode_content', self.decode_content),
       stream: options.get('stream', false),
-    })
+    }
+    var response
+
+    catch {
+      h1.write_request(connection, request, { body: payload })
+    } as error
+
+    if error == nil {
+      response = h1.read_response(connection, request, settings)
+    } else {
+      # A server can refuse a body without waiting for all of it, and close
+      # the connection. What it answered says more than the failed write.
+      if instance_of(error, ConnectionError) {
+        catch {
+          response = h1.read_response(connection, request, settings)
+          response.headers.set('Connection', 'close')
+        }
+      }
+
+      if response == nil {
+        raise error
+      }
+    }
 
     response.certificate = connection.peer_certificate()
 
@@ -702,8 +759,14 @@ class HttpClient {
       result.set('Content-Type', content_type)
     }
 
-    if payload != nil {
-      result.set('Content-Length', payload.length())
+    if instance_of(payload, body.StreamedBody) and payload.length == nil {
+      result.remove('Content-Length')
+      result.set('Transfer-Encoding', 'chunked')
+    } else if payload != nil {
+      result.set(
+        'Content-Length',
+        is_bytes(payload) ? payload.length() : payload.length,
+      )
     } else if _needs_length(method) {
       result.set_default('Content-Length', 0)
     }
@@ -718,6 +781,9 @@ class HttpClient {
     var stated = options.contains('content_type')
 
     var explicit = options.get('body', nil)
+    if is_file(explicit) or is_function(explicit) {
+      return body.StreamedBody(explicit, options.get('content_length', nil))
+    }
     if explicit != nil {
       return is_bytes(explicit) ? explicit : explicit.to_string().to_bytes()
     }
@@ -842,13 +908,15 @@ class HttpClient {
     return key
   }
 
-  _connection_for(parsed, options) {
+  # An open connection from the pool, or a new one. One from the pool can
+  # turn out to be closed, which `is_new` avoids.
+  _connection_for(parsed, options, is_new) {
     var proxy = self._proxy_for(parsed)
     var key = self._pool_key(parsed, options)
     var idle = self._pool.get(key, nil)
     var timeouts = self._timeouts(options)
 
-    while idle != nil and idle.length() > 0 {
+    while !is_new and idle != nil and idle.length() > 0 {
       var entry = idle.pop()
       var carrier = entry[0]
 
@@ -980,6 +1048,7 @@ class HttpClient {
 
     var reusable = carrier[0] == 'h1' and
         reader != nil and
+        !response.headers.contains_token('connection', 'close') and
         reader.drain(self.max_body_size)
 
     if !reusable {
@@ -1114,6 +1183,11 @@ def _with_body(options, data) {
   }
 
   return settings
+}
+
+# Whether a body can be sent, for the first time or again.
+def _is_available(payload) {
+  return !instance_of(payload, body.StreamedBody) or payload.is_available()
 }
 
 def _needs_length(method) {

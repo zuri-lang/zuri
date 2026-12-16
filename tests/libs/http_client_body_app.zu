@@ -1,0 +1,94 @@
+/**
+ * The server for `tests/libs/http_client_body.zu`, module-bound so an
+ * isolate can run it.
+ */
+
+import hash
+import http
+
+# Says what arrived as the body of a request.
+def _describe(request, response) {
+  var content = bytes(0)
+  var piece = request.body_reader.read()
+
+  while !piece.is_empty() {
+    content.extend(piece)
+    piece = request.body_reader.read()
+  }
+
+  response.json({
+    method: request.method,
+    length: content.length(),
+    hash: hash.sha256(content),
+    content_length: request.headers.get('content-length', nil),
+    transfer_encoding: request.headers.get('transfer-encoding', nil),
+    version: request.version,
+  })
+}
+
+/**
+ * Sets up the server.
+ *
+ * @param HttpServer server
+ */
+def routes(server) {
+  server.transfer('PUT', '/body', _describe)
+  server.transfer('POST', '/body', _describe)
+
+  for code in [303, 307] {
+    server.transfer('POST', '/moved/${code}', @(request, response) {
+      request.body_reader.drain(100000000)
+      response.headers.set('Location', '/body')
+      response.text('over there', request.path.ends_with('303') ? 303 : 307)
+    })
+  }
+
+  server.get('/body', @(request, response) {
+    response.json({ method: request.method, length: request.body.length() })
+  })
+
+  # Answers without reading the body.
+  server.transfer('PUT', '/refused', @(request, response) {
+    response.text('that is too large', 413)
+  })
+
+  # Stops in the middle of its answer.
+  server.transfer('GET', '/cut', @(request, response) {
+    response.stream(@(writer) {
+      writer.write('the start')
+      raise Error('a bug halfway')
+    })
+  })
+
+  # Wants other credentials than the first ones.
+  server.transfer('PUT', '/guarded', @(request, response) {
+    if request.headers.get('authorization', '') != 'second' {
+      request.body_reader.drain(100000000)
+      response.text('no', 401)
+    } else {
+      _describe(request, response)
+    }
+  })
+
+  server.get('/quit', @(request, response) {
+    response.text('bye')
+    server.close()
+  })
+}
+
+/**
+ * Runs the server until a request to `/quit`.
+ *
+ * @param Channel channel: told the bound address
+ * @param dict options
+ */
+def serve(channel, options) {
+  options.host = '127.0.0.1'
+  options.port = 0
+  options.workers = 1
+  options.on_ready = @(address, stop) {
+    channel.send(address.to_string())
+  }
+
+  http.serve(routes, options)
+}

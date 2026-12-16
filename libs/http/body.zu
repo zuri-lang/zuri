@@ -14,7 +14,7 @@
 
 #!-- part of the http module
 
-import .errors { ProtocolError, TooLargeError }
+import .errors { HttpError, ProtocolError, TooLargeError }
 import .headers { Headers }
 
 import compress.gzip
@@ -641,6 +641,161 @@ def encode_last_chunk(trailers) {
   }
 
   return (text + '\r\n').to_bytes()
+}
+
+# How much of a file is read and sent at once.
+var _FILE_PIECE = 262144
+
+/**
+ * A request body that's sent while it's read from a file or made by a
+ * function, so that it never has to be in memory as a whole.
+ */
+class StreamedBody {
+
+  /**
+   * How many bytes the body has, or `nil` if that isn't known before its
+   * end.
+   * @type ?number
+   */
+  var length
+
+  var _source
+  var _was_called = false
+
+  /**
+   * @param {file|function(1)} source: a file, which is read from its
+   *    start, or a function that receives a `BodyWriter`
+   * @param ?number length: the number of bytes the function writes, if
+   *    it's known. A file's size is used for a file.
+   * @throws HttpError if the file doesn't exist
+   */
+  @new(source, length: ?number) {
+    self._source = source
+    self.length = length
+
+    if is_file(source) {
+      if !source.exists() {
+        raise HttpError('the file ${source.path()} does not exist')
+      }
+
+      self.length = source.stats().size
+    }
+  }
+
+  /**
+   * Whether the body can be sent now. A function can read from something
+   * that only returns its data once, so it's never called a second time.
+   *
+   * @returns bool
+   */
+  is_available() {
+    return !self._was_called
+  }
+
+  /**
+   * Whether the same body could be sent several times.
+   *
+   * @returns bool
+   */
+  is_repeatable() {
+    return is_file(self._source)
+  }
+
+  /**
+   * Sends the body.
+   *
+   * @param function(1) transmit: receives each piece, as bytes
+   * @throws HttpError if the body has another length than announced
+   */
+  send(transmit: function) {
+    var writer = BodyWriter(transmit, self.length)
+
+    if is_file(self._source) {
+      self._send_file(writer)
+    } else {
+      var source = self._source
+
+      self._was_called = true
+      source(writer)
+    }
+
+    if self.length != nil and writer.written < self.length {
+      raise HttpError(
+        'the request body has only ${writer.written} of ${self.length} bytes',
+      )
+    }
+  }
+
+  _send_file(writer) {
+    # A handle of its own, because the caller's can be open and anywhere in
+    # the file.
+    var handle = file(self._source.path(), 'rb')
+    handle.open()
+
+    catch {
+      while writer.written < self.length {
+        var piece = handle.gets((self.length - writer.written).min(_FILE_PIECE))
+
+        if piece.is_empty() {
+          break
+        }
+
+        writer.write(piece)
+        piece.dispose()
+      }
+    } as error
+
+    handle.close()
+
+    if error != nil {
+      raise error
+    }
+  }
+}
+
+/**
+ * What a function that makes a request body writes to.
+ */
+class BodyWriter {
+
+  /**
+   * How many bytes were written so far.
+   * @type number
+   */
+  var written = 0
+
+  var _transmit
+  var _length
+
+  @new(transmit, length) {
+    self._transmit = transmit
+    self._length = length
+  }
+
+  /**
+   * Sends the next part of the body.
+   *
+   * @param {bytes|string} data
+   * @throws HttpError if it's more than the length that was announced
+   */
+  write(data: bytes|string) {
+    var piece = is_string(data) ? data.to_bytes() : data
+
+    if piece.is_empty() {
+      return
+    }
+
+    if self._length != nil and self.written + piece.length() > self._length {
+      raise HttpError(
+        'the request body is longer than the ${self._length} bytes it should have',
+      )
+    }
+
+    var transmit = self._transmit
+
+    self.written += piece.length()
+    transmit(piece)
+  }
 }
 
 def _to_hex(n) {

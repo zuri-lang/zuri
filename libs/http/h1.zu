@@ -797,7 +797,8 @@ class LiveBody {
  *
  * @param Connection connection
  * @param HttpRequest request
- * @param ?dict options: `body` (`bytes`), and `origin_form` (default
+ * @param ?dict options: `body` (`bytes` or a `StreamedBody`, which is sent
+ *    in chunks if its length isn't known), and `origin_form` (default
  *    `true`), which controls whether the target is written as a path or
  *    as an absolute URL, as a request to a forward proxy needs
  * @throws ConnectionError, TimeoutError
@@ -814,7 +815,21 @@ def write_request(connection, request, options: ?dict) {
 
   connection.write(head + '\r\n')
 
-  if payload != nil and payload.length() > 0 {
+  if instance_of(payload, body.StreamedBody) {
+    var is_chunked = payload.length == nil
+
+    payload.send(@(piece) {
+      if is_chunked {
+        connection.write_chunk(piece)
+      } else {
+        connection.write(piece)
+      }
+    })
+
+    if is_chunked {
+      connection.write(body.encode_last_chunk(nil))
+    }
+  } else if payload != nil and payload.length() > 0 {
     connection.write(payload)
   }
 

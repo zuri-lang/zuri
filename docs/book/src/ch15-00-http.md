@@ -20,6 +20,7 @@ browsers. All of those features are built into this module.
   - [Request Methods](#request-methods)
   - [Request Bodies](#request-bodies)
   - [Uploading Files](#uploading-files)
+  - [Streaming a Request Body](#streaming-a-request-body)
   - [Reading a Response](#reading-a-response)
   - [Query Parameters and Headers](#query-parameters-and-headers)
   - [Authentication](#authentication)
@@ -358,7 +359,7 @@ dictionary:
 
 | Option | Sends | Content-Type |
 | --- | --- | --- |
-| `body` | A string or bytes, exactly as given | None, unless `content_type` is set |
+| `body` | A string or bytes, exactly as given, or a file or function, as [below](#streaming-a-request-body) | None, unless `content_type` is set |
 | `json` | Any value, encoded as JSON | `application/json` |
 | `form` | A dictionary | `application/x-www-form-urlencoded` |
 | `multipart` | A `MultipartBuilder` | `multipart/form-data`, including the boundary |
@@ -447,13 +448,65 @@ api.post('/photos', nil, { body, content_type: form.content_type() })
 
 > **Note**
 > `build()` assembles the entire body in memory. For an upload that's large
-> enough for this to matter, send the file as a raw body with its own
-> content type instead. `multipart/form-data` is only worth its overhead
-> when there are other fields alongside the file.
+> enough for this to matter, send the file as a
+> [raw body](#streaming-a-request-body) with its own content type instead.
+> `multipart/form-data` is only worth its overhead when there are other
+> fields alongside the file.
 
 The boundary is generated from the platform's secure random number
 generator, not from a timestamp or a counter. If someone else could predict
 the boundary, they could include it in a field value to forge extra parts.
+
+### Streaming a Request Body
+
+You don't have to hold a large request body in memory either. Give the client
+a file, and it sends the file in pieces, from its start to its end:
+
+```zuri,ignore
+api.put('/backups/today', file('backup.tar', 'rb'), {
+  content_type: 'application/x-tar',
+})
+```
+
+If the body is made while it's sent, pass a function. Its argument is a
+writer, as in [`response.stream()`](#streaming-a-response-body) on the server:
+
+```zuri,ignore
+import compress.zip
+
+api.post('/exports', @(writer) {
+  var archive = zip.ZipWriter(@(data) {
+    writer.write(data)
+  })
+
+  for note in notes {
+    archive.start_file('${note.id}.txt')
+    archive.write(note.text.to_bytes())
+    archive.end_file()
+  }
+
+  archive.close()
+})
+```
+
+`write()` takes a string or bytes. The body is sent with chunked transfer
+encoding over HTTP/1.1, because its length isn't known at the start. If you
+know it and the server needs it, set `content_length` in the options. The
+request then fails with an `HttpError` if the function writes more or less than
+that.
+
+The function is only called once, because it may read from something that can't
+be read again. That has two consequences:
+
+- A request with a function isn't retried after a network failure, and it isn't
+  repeated with renewed credentials after a `401`.
+- If the server answers with a `307` or `308`, which ask for the same body at
+  another address, that response is returned instead of followed.
+
+A file doesn't have these limits, since it can be sent again.
+
+If the server refuses a body without reading all of it, for example with a
+`413`, you get its response, not an error about the interrupted upload.
 
 ### Reading a Response
 
