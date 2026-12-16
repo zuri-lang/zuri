@@ -1,0 +1,95 @@
+/**
+ * @module compress.paths
+ *
+ * Where entries of an archive end up, for `tar` and `zip`.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import os
+
+/**
+ * The real path of a directory that may not exist yet.
+ *
+ * @param string path
+ * @returns string
+ */
+def real_path_of(path: string) {
+  var rest = []
+
+  while !os.dir_exists(path) {
+    var above = os.dir_name(path)
+
+    if above == path {
+      break
+    }
+
+    rest.append(os.base_name(path))
+    path = above
+  }
+
+  path = os.real_path(path)
+
+  for name in rest.reverse() {
+    path = os.join_paths(path, name)
+  }
+
+  return path
+}
+
+/**
+ * The target of a symbolic link without names that a later `..` takes back,
+ * so that only the `..` at its beginning lead upwards. Returns `nil` if the
+ * link at `path` would lead out of `root`.
+ *
+ * Checking each link by itself is enough with such targets, because a path
+ * that goes down through other links never goes up again.
+ *
+ * @param string link: the target as it is in the archive
+ * @param string path: where the link is created, in an existing directory
+ * @param string root: a real path
+ * @returns ?string
+ */
+def link_target(link: string, path: string, root: string) {
+  if link.starts_with('/') or link.starts_with('\\') {
+    return nil
+  }
+
+  var parts = []
+
+  for part in link.split('/') {
+    if part == '..' and !parts.is_empty() and parts.last() != '..' {
+      parts.pop()
+    } else if !part.is_empty() and part != '.' {
+      parts.append(part)
+    }
+  }
+
+  var target = parts.is_empty() ? '.' : '/'.join(parts)
+  var place = os.join_paths(os.real_path(os.dir_name(path)), target)
+
+  return os.path_contains(root, place) ? target : nil
+}
+
+/**
+ * Deletes the file or link at a path, so that writing to the path can't
+ * change the target of a link.
+ *
+ * @param string path
+ * @returns bool `false` if there's a directory, which isn't deleted
+ */
+def make_room(path: string) {
+  if !os.is_symlink(path) {
+    if os.is_dir(path) {
+      return false
+    }
+
+    if !file(path).exists() {
+      return true
+    }
+  }
+
+  file(path).delete()
+
+  return true
+}

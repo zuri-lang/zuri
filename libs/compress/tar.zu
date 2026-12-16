@@ -45,6 +45,47 @@
  *
  * See `compress()` below for more details.
  *
+ * ## Archives that arrive in pieces
+ *
+ * `TarReader` reads an archive while it arrives, for example from another
+ * program or over a network, and `TarWriter` hands an archive to a function
+ * as it's written. Neither needs a file, and they only keep a small part of
+ * the archive in memory:
+ *
+ * ```zuri
+ * import compress.tar
+ *
+ * var reader = tar.TarReader({
+ *   on_entry: @(header) {
+ *     echo '${header.filename} has ${header.size} bytes'
+ *   },
+ *   on_data: @(data) {
+ *     echo data.to_string()
+ *   },
+ * })
+ * var writer = tar.TarWriter(@(data) {
+ *   reader.feed(data)
+ * })
+ *
+ * writer.start({ filename: 'hello.txt', size: 11 })
+ * writer.write('hello '.to_bytes())
+ * writer.write('world'.to_bytes())
+ * writer.close()
+ * ```
+ *
+ * ```console
+ * hello.txt has 11 bytes
+ * hello 
+ * world
+ * ```
+ *
+ * ## Formats
+ *
+ * Archives are written in the POSIX ustar format, with the extensions of GNU
+ * tar for names of more than 100 bytes and files of more than 8 GB. Both
+ * kinds of archives can be read, and so can the ones with pax headers, which
+ * the `tar` of macOS and others write.
+ *
  * @copyright 2024, Richard Ore and The Zuri Contributors
  */
 
@@ -54,6 +95,7 @@ import io
 import .zlib
 import .gzip
 import .bzip2
+import .paths
 
 #--------------------------------------------------------------------------------
 # Constants
@@ -98,46 +140,568 @@ class TarIOError < Error {}
  */
 class TarIllegalCompressionError < Error {}
 
-var _header_unpack = 'a100:filename/a8:perm/a8:uid/a8:gid/a12:size/a12:mtime/a8:checksum/a1:typeflag' +
-    '/a100:link/a6:magic/a2:version/a32:uname/a32:gname/a8:devmajor/a8:devminor/a155:prefix'
+# The size of the blocks in an archive, and how much is read or copied at once.
+var _BLOCK = 512
+var _PIECE = 65536
+
+# Entries that describe the next one: a long name or link from GNU tar, and pax
+# headers for one entry or for all that follow.
+var _LONG_NAME = 'L'
+var _LONG_LINK = 'K'
+var _PAX = 'x'
+var _PAX_FOR_ALL = 'g'
+
+# A file whose holes are left out of its content.
+var _SPARSE = 'S'
+
+# The most that these entries may hold, so that a damaged archive can't fill the
+# memory.
+var _LONGEST_DESCRIPTION = 16777216
 
 #--------------------------------------------------------------------------------
 # Helpers
 #--------------------------------------------------------------------------------
 
-# Strips both the space padding and the NUL padding tar headers use
-# for string fields (filename, link, uname, gname, prefix). A raw
-# trailing NUL left in place breaks any later exact-match comparison
-# against the field.
-def _field(v) {
-  return v.trim('\0 ')
+# The text in a field of a header, which ends at the first zero.
+def _text(block, start, length) {
+  var field = block[start, start + length]
+  var end = field.index_of(0)
+
+  return (end == -1 ? field : field[0, end]).to_string()
 }
 
-def _octdec(v) {
-  # Numeric header fields are padded with a mix of NUL bytes and
-  # spaces depending on the field (the checksum field in particular
-  # is "NNNNNN\0 " per POSIX). Strip both before parsing, or a real,
-  # non-corrupt field silently reads back as 0.
-  v = v.to_string().trim('\0 ')
-  if v == '' {
+# The number in a field of a header, which is written in octal digits.
+def _number(block, start, length) {
+  # GNU tar writes numbers that are too large for the field as bytes, and
+  # negative ones too, which only exist for times before 1970.
+  if block[start] == 0xff {
     return 0
   }
-  return v.to_number(8)
+
+  if block[start] & 0x80 != 0 {
+    var total = block[start] & 0x3f
+
+    for i in (start + 1)..(start + length) {
+      total = total * 256 + block[i]
+    }
+
+    return total
+  }
+
+  # Other characters than digits are only padding.
+  var digits = _text(block, start, length).trim()
+
+  return digits.is_empty() ? 0 : digits.to_number(8)
+}
+
+# How a number is written into a field.
+def _field_for(value, length) {
+  var most = 8 ** (length - 1) - 1
+
+  if value <= most {
+    return value.max(0).floor().oct().to_string().lpad(length - 1, '0')
+  }
+
+  var field = bytes(length)
+
+  iter var i = length - 1; i > 0; i-- {
+    field[i] = value % 256
+    value = value // 256
+  }
+
+  field[0] = 0x80
+
+  return field
+}
+
+# The sum of all bytes in a header, with spaces in place of the sum itself.
+def _sum_of(block) {
+  var total = 256
+
+  for i in 0..148 {
+    total += block[i]
+  }
+
+  for i in 156..(_BLOCK) {
+    total += block[i]
+  }
+
+  return total
+}
+
+# Links, devices and directories have no content, whatever their size says.
+def _has_content(type) {
+  return !'${type}'.match('/[1-6]/')
+}
+
+# Reads a header. Returns `nil` for a block of zeros, which marks the end.
+def _read_header(block) {
+  var sum = _sum_of(block)
+
+  if sum == 256 and block[0] == 0 {
+    return nil
+  }
+
+  if _number(block, 148, 8) != sum {
+    raise TarCorruptedError(
+      'header for "${_text(block, 0, 100)}" does not match its checksum',
+    )
+  }
+
+  var type = block[156] == 0 ? '0' : block[156, 157].to_string()
+  var name = _text(block, 0, 100)
+
+  if type == _SPARSE and block[482] != 0 {
+    raise TarIOError('entry "${name}" is a sparse file, which is not supported')
+  }
+
+  # Other formats have something else in the place of the prefix.
+  if block[257, 263].to_string() == 'ustar\0' {
+    var prefix = _text(block, 345, 155)
+
+    if !prefix.is_empty() {
+      name = '${prefix}/${name}'
+    }
+  }
+
+  # Very old archives only mark directories with a slash after the name.
+  if type == '0' and name.ends_with('/') {
+    type = '5'
+  }
+
+  return {
+    checksum: sum,
+    filename: name,
+    perm: _number(block, 100, 8),
+    uid: _number(block, 108, 8),
+    gid: _number(block, 116, 8),
+    size: _has_content(type) ? _number(block, 124, 12) : 0,
+    mtime: _number(block, 136, 12),
+    link: _text(block, 157, 100),
+    uname: _text(block, 265, 32),
+    gname: _text(block, 297, 32),
+    typeflag: type.match('/\\d/') ? type.to_number() : type,
+  }
+}
+
+# Reads the records of a pax header, such as `30 path=a/b`.
+def _read_records(data) {
+  var found = {}
+  var at = 0
+
+  while at < data.length() {
+    var space = data.index_of(32, at)
+    var length = space == -1 ? 0 : data[at, space].to_string().to_number()
+
+    if length <= space - at + 1 or at + length > data.length() {
+      raise TarCorruptedError('a pax header cannot be read')
+    }
+
+    # The line feed at the end isn't a part of the value.
+    var record = data[space + 1, at + length - 1].to_string()
+    var mark = record.index_of('=')
+
+    if mark == -1 {
+      raise TarCorruptedError('a pax header cannot be read')
+    }
+
+    found[record[0, mark]] = record[mark + 1,]
+    at += length
+  }
+
+  return found
+}
+
+# Collects what an archive says about the next entry before its header.
+class _Descriptions {
+  var _next = {}
+  var _common = {}
+
+  @new() {
+    self._next = {}
+    self._common = {}
+  }
+
+  # Whether an entry only describes another one.
+  has(header) {
+    if ![_LONG_NAME, _LONG_LINK, _PAX, _PAX_FOR_ALL].contains(header.typeflag) {
+      return false
+    }
+
+    if header.size > _LONGEST_DESCRIPTION {
+      raise TarCorruptedError('the name of an entry is too long')
+    }
+
+    return true
+  }
+
+  add(type, data) {
+    if type == _PAX {
+      self._next.extend(_read_records(data))
+    } else if type == _PAX_FOR_ALL {
+      self._common.extend(_read_records(data))
+    } else {
+      self._next[type == _LONG_NAME ? 'path' : 'linkpath'] = _text(
+        data,
+        0,
+        data.length(),
+      )
+    }
+  }
+
+  # Completes the header that comes after them.
+  apply(header) {
+    var found = self._common.clone()
+
+    found.extend(self._next)
+    self._next = {}
+
+    header.filename = found.get('path', header.filename)
+    header.link = found.get('linkpath', header.link)
+    header.uname = found.get('uname', header.uname)
+    header.gname = found.get('gname', header.gname)
+
+    for name in ['mtime', 'uid', 'gid'] {
+      if found.contains(name) {
+        header[name] = found[name].to_number().floor()
+      }
+    }
+
+    if found.contains('size') and _has_content(header.typeflag) {
+      header.size = found.size.to_number()
+    }
+
+    # GNU tar marks sparse files in pax headers with names of its own.
+    if found.keys().some(@(name) => name.starts_with('GNU.sparse.')) {
+      header.typeflag = _SPARSE
+      header.filename = found.get('GNU.sparse.name', header.filename)
+    }
+
+    return header
+  }
+}
+
+# The number of zeros after a content, which fill its last block.
+def _padding_for(size) {
+  return (_BLOCK - size % _BLOCK) % _BLOCK
+}
+
+/**
+ * Reads an archive that arrives in pieces.
+ *
+ * The archive must not be compressed. Give compressed data to a decoder
+ * first, such as `GzipDecoder` with its `feed()`.
+ */
+class TarReader {
+  var _handlers
+  var _descriptions
+  var _rest
+  var _header
+
+  # What's collected of an entry that describes the next one.
+  var _collected
+
+  # How much is missing of the current content, and of the zeros after it.
+  var _left = 0
+  var _skip = 0
+  var _end_blocks = 0
+
+  /**
+   * The handlers are functions, and all of them are optional:
+   *
+   * - `on_entry` receives the header of each entry, a dictionary as in
+   *   `Tar.contents()`
+   * - `on_data` receives the content in pieces, as bytes
+   * - `on_end` receives the header again after the content
+   *
+   * @param dict handlers
+   */
+  @new(handlers: dict) {
+    self._handlers = handlers
+    self._descriptions = _Descriptions()
+    self._rest = bytes(0)
+  }
+
+  _tell(name, value) {
+    var handler = self._handlers.get(name, nil)
+
+    if handler != nil {
+      handler(value)
+    }
+  }
+
+  /**
+   * Reads the next piece of the archive. It can have any length.
+   *
+   * @param bytes data
+   * @throws TarCorruptedError
+   */
+  feed(data: bytes) {
+    var all = data
+
+    if !self._rest.is_empty() {
+      all = self._rest
+      all.extend(data)
+    }
+
+    var at = 0
+
+    while !self.is_done() {
+      var available = all.length() - at
+
+      if self._left > 0 or self._skip > 0 {
+        if available == 0 {
+          break
+        }
+
+        var length = available.min(self._left > 0 ? self._left : self._skip)
+
+        if self._left > 0 {
+          self._take(all[at, at + length])
+        } else {
+          self._skip -= length
+        }
+
+        at += length
+      } else if available < _BLOCK {
+        break
+      } else {
+        self._start(all[at, at + _BLOCK])
+        at += _BLOCK
+      }
+    }
+
+    self._rest = self.is_done() ? bytes(0) : all[at,]
+  }
+
+  _start(block) {
+    var header = _read_header(block)
+
+    if header == nil {
+      self._end_blocks++
+
+      return
+    }
+
+    self._end_blocks = 0
+
+    if self._descriptions.has(header) {
+      self._collected = bytes(0)
+    } else {
+      self._descriptions.apply(header)
+      self._tell('on_entry', header)
+    }
+
+    self._header = header
+    self._left = header.size
+    self._skip = _padding_for(header.size)
+
+    if header.size == 0 {
+      self._end()
+    }
+  }
+
+  _take(piece) {
+    self._left -= piece.length()
+
+    if self._collected == nil {
+      self._tell('on_data', piece)
+    } else {
+      self._collected.extend(piece)
+    }
+
+    if self._left == 0 {
+      self._end()
+    }
+  }
+
+  _end() {
+    if self._collected == nil {
+      self._tell('on_end', self._header)
+    } else {
+      self._descriptions.add(self._header.typeflag, self._collected)
+      self._collected = nil
+    }
+  }
+
+  /**
+   * Whether the end of the archive has arrived. Anything after it is
+   * ignored.
+   *
+   * @returns bool
+   */
+  is_done() {
+    return self._end_blocks > 1
+  }
+
+  /**
+   * Call this when nothing more arrives.
+   *
+   * @throws TarCorruptedError if the archive isn't complete
+   */
+  close() {
+    if self._left > 0 or self._skip > 0 or !self._rest.is_empty() {
+      raise TarCorruptedError('the archive ends in the middle of an entry')
+    }
+  }
+}
+
+/**
+ * Writes an archive in pieces.
+ */
+class TarWriter {
+  var _write
+  var _left = 0
+  var _padding = 0
+
+  /**
+   * @param function(1) write: receives the next bytes of the archive
+   */
+  @new(write: function) {
+    self._write = write
+  }
+
+  _send(data) {
+    var write = self._write
+
+    write(data)
+  }
+
+  _header(name, type, header) {
+    var block = struct.pack(
+      'a100/a8/a8/a8/a12/a12/a8/a1/a100/a6/a2/a32/a32/a8/a8/a155/x12',
+      name,
+      _field_for(header.get('perm', type == '5' ? 0c755 : 0c644), 8),
+      _field_for(header.get('uid', 0), 8),
+      _field_for(header.get('gid', 0), 8),
+      _field_for(header.get('size', 0), 12),
+      _field_for(header.get('mtime', 0), 12),
+      '',
+      type,
+      header.get('link_field', ''),
+      'ustar',
+      '00',
+      header.get('uname', ''),
+      header.get('gname', ''),
+      _field_for(0, 8),
+      _field_for(0, 8),
+      header.get('prefix', ''),
+    )
+    var sum = '${_sum_of(block).oct().to_string().lpad(6, '0')}\0 '.to_bytes()
+
+    for i in 0..8 {
+      block[148 + i] = sum[i]
+    }
+
+    self._send(block)
+  }
+
+  # Writes a name that doesn't fit into the header, in the way of GNU tar.
+  _describe(type, name) {
+    var data = '${name}\0'.to_bytes()
+
+    self._header('././@LongLink', type, { size: data.length() })
+    data.extend(bytes(_padding_for(data.length())))
+    self._send(data)
+  }
+
+  /**
+   * Starts an entry. Exactly `size` bytes have to follow with `write()`.
+   *
+   * The header is a dictionary as in `Tar.contents()`. Only `filename` is
+   * needed, and `size` for files with a content. A `typeflag` of `5` is for
+   * directories, `2` for symbolic links and `1` for hard links, whose targets
+   * are in `link`.
+   *
+   * @param dict header
+   * @throws TarIOError if the content of the last entry isn't complete
+   */
+  start(header: dict) {
+    self._finish()
+
+    header = header.clone()
+
+    var type = '${header.get('typeflag', 0)}'
+    var name = header.filename.to_bytes()
+    var link = header.get('link', '')
+
+    if !_has_content(type) {
+      header['size'] = 0
+    }
+
+    if is_string(link) and !link.is_empty() {
+      var target = link.to_bytes()
+
+      if target.length() > 100 {
+        self._describe(_LONG_LINK, link)
+      }
+
+      header['link_field'] = target[0, target.length().min(100)]
+    }
+
+    if name.length() > 100 {
+      var base = os.base_name(header.filename).to_bytes()
+      var dir = os.dir_name(header.filename).to_bytes()
+
+      if base.length() <= 100 and
+          dir.length() <= 155 and
+          dir.length() + base.length() + 1 == name.length() {
+        header['prefix'] = dir
+        name = base
+      } else {
+        self._describe(_LONG_NAME, header.filename)
+        name = name[0, 100]
+      }
+    }
+
+    self._header(name, type, header)
+    self._left = header.get('size', 0)
+    self._padding = _padding_for(self._left)
+  }
+
+  /**
+   * Writes a part of the content.
+   *
+   * @param bytes data
+   * @throws TarIOError if it's more than the size in the header
+   */
+  write(data: bytes) {
+    if data.length() > self._left {
+      raise TarIOError('the content is larger than the size in its header')
+    }
+
+    if !data.is_empty() {
+      self._left -= data.length()
+      self._send(data)
+    }
+  }
+
+  _finish() {
+    if self._left > 0 {
+      raise TarIOError('the content is smaller than the size in its header')
+    }
+
+    if self._padding > 0 {
+      self._send(bytes(self._padding))
+      self._padding = 0
+    }
+  }
+
+  /**
+   * Ends the archive.
+   *
+   * @throws TarIOError if the content of the last entry isn't complete
+   */
+  close() {
+    self._finish()
+    self._send(bytes(2 * _BLOCK))
+  }
 }
 
 #--------------------------------------------------------------------------------
 # Class TAR
 #--------------------------------------------------------------------------------
 
-/**
- * Creates or extracts TAR archives with a long pathname (> 100
- * characters) support in POSIX ustar and GNU longlink formats.
- *
- * For a more fine grained control and to create TAR archives
- * from scratch while adding file and data as you wish or to get
- * the list of files in a TAR archive, you need to make use of
- * the class API.
- */
 # Drops a trailing path separator before a path is joined onto or
 # tested. Windows accepts either slash, so both go there; on Unix a
 # backslash is an ordinary character in a filename and has to stay.
@@ -151,8 +715,16 @@ def _without_trailing_separator(path) {
   return trimmed
 }
 
+/**
+ * Creates or extracts TAR archives with a long pathname (> 100
+ * characters) support in POSIX ustar and GNU longlink formats.
+ *
+ * For a more fine grained control and to create TAR archives
+ * from scratch while adding file and data as you wish or to get
+ * the list of files in a TAR archive, you need to make use of
+ * the class API.
+ */
 class Tar {
-
   var _file
   var _comp_type = COMPRESS_AUTO
   var _comp_level = 9
@@ -162,6 +734,11 @@ class Tar {
   var _can_write = false
   var _on_extracts = []
   var _on_adds = []
+  var _writer
+  var _descriptions
+
+  # Where the archive is written, so that it isn't added to itself.
+  var _own_path
 
   /**
    * Sets the compression level and type.
@@ -224,6 +801,7 @@ class Tar {
       raise TarIOError('could not open file "${self._file}" for reading')
     }
 
+    self._descriptions = _Descriptions()
     self._closed = false
   }
 
@@ -237,6 +815,11 @@ class Tar {
    * rewinding is not possible in bzip2 streams. Reopen the file
    * with open() again if you want to do additional operations
    *
+   * Each one has `filename`, `size`, `perm`, `mtime`, `uid`, `gid`,
+   * `uname`, `gname`, `link`, which is the target of a link, and `typeflag`:
+   * `0` for a file, `1` for a hard link, `2` for a symbolic link and `5` for
+   * a directory.
+   *
    * @return {list[dict]}
    */
   contents() {
@@ -244,15 +827,10 @@ class Tar {
       raise TarIOError('cannot read from a closed archive')
     }
 
-    var result = [], read
+    var result = [], header
 
-    while read = self._read_bytes(512) {
-      var header = self._parse_header(read)
-      if !header or !is_dict(header) {
-        continue
-      }
-
-      self._skip_bytes((header.size / 512).ceil() * 512)
+    while header = self._next_header() {
+      self._skip_bytes(header.size + _padding_for(header.size))
       result.append(header)
     }
 
@@ -282,6 +860,9 @@ class Tar {
    * parameters can be used in combination. Expressions are
    * matched against stripped filenames as described above.
    *
+   * Symbolic links are created as links, and hard links as copies of
+   * their target. Devices and pipes are left out.
+   *
    * The Tar is closed afterwards. Reopen the file with open()
    * again if you want to do additional operations.
    *
@@ -295,8 +876,9 @@ class Tar {
    * @throws {TarIOError}
    * @throws {TarCorruptedError} when an entry's name would place it
    *    outside `outdir`, by being absolute or by climbing out through
-   *    `..`. Nothing past that entry is extracted.
-   * @return {list[string]}
+   *    `..`, or when a link leads out of it. Nothing past that entry is
+   *    extracted.
+   * @return {list[dict]} the headers of the extracted entries
    */
   extract(
     outdir: string,
@@ -315,30 +897,21 @@ class Tar {
       }
     }
 
-    var extracted = [], data
+    var extracted = [], header
+    var root = os.real_path(outdir)
 
-    while data = self._read_bytes(512) {
-      # read the file header
-      var header = self._parse_header(data)
-      if !header or !is_dict(header) {
-        continue
-      }
-
+    while header = self._next_header() {
       var is_dir = header.typeflag == 5
+      var skipped = header.size + _padding_for(header.size)
       if strip {
-        header.filename = self._strip(header.filename, is_dir, strip)
+        header.filename = self._strip(header.filename, strip)
       }
-
-      header.filename = header.filename.trim('\0')
 
       # skip unwanted files
-      if header.filename.length() == 0 {
-        continue
-      }
-      if exclude and header.filename.match(exclude) {
-        continue
-      }
-      if include and !header.filename.match(include) {
+      if header.filename.length() == 0 or
+          (exclude and header.filename.match(exclude)) or
+          (include and !header.filename.match(include)) {
+        self._skip_bytes(skipped)
         continue
       }
 
@@ -352,48 +925,55 @@ class Tar {
       if header.filename.starts_with('/') or
           header.filename.starts_with('\\') or
           !os.path_contains(outdir, output) {
-        self.close()
-        raise TarCorruptedError(
-          'entry "${header.filename}" would be written outside "${outdir}"',
-        )
+        self._refuse(header, outdir)
       }
 
       # create output directory
       var directory = _without_trailing_separator(
         is_dir ? output : os.dir_name(output),
       )
+
+      # The directory can be a link from the same archive, which must not lead
+      # out either.
+      if !os.path_contains(root, paths.real_path_of(directory)) {
+        self._refuse(header, outdir)
+      }
+
       if !os.dir_exists(directory) {
         # Recursively: an archive is not obliged to carry an entry for
         # every directory before the files inside it.
         os.create_dir(directory, nil, true)
+
+        # The files in it have to be written as well.
+        if is_dir {
+          file(directory).chmod(header.perm & 0c777 | 0c700)
+        }
       }
 
-      # extract data
       if !is_dir {
-        var fp = file(output, 'wb')
-        fp.open()
-
-        var size = header.size // 512
-        iter var i = 0; i < size; i++ {
-          fp.puts(self._read_bytes(512))
-        }
-        if header.size % 512 != 0 {
-          var rem = header.size % 512
-          fp.puts(self._read_bytes(512)[,rem])
+        if !paths.make_room(output) {
+          self.close()
+          raise TarIOError(
+            'entry "${header.filename}" would replace a directory',
+          )
         }
 
-        fp.close()
+        if header.typeflag == 1 or header.typeflag == 2 {
+          self._extract_link(header, output, root, outdir, strip)
+        } else if header.typeflag == 0 or header.typeflag == 7 {
+          self._extract_file(header, output)
+        } else {
+          self._skip_bytes(skipped)
 
-        if header.perm != nil {
-          fp.chmod(header.perm)
+          if header.typeflag == _SPARSE {
+            self.close()
+            raise TarIOError(
+              'entry "${header.filename}" is a sparse file, which is not supported',
+            )
+          }
+
+          continue
         }
-        if header.mtime != nil {
-          fp.set_times(-1, header.mtime)
-        }
-      } else {
-        self._skip_bytes(
-          (header.size / 512).ceil() * 512,
-        ) # the size is usually 0 for directories
       }
 
       # handle callbacks
@@ -410,6 +990,64 @@ class Tar {
     return extracted
   }
 
+  _refuse(header, outdir) {
+    self.close()
+    raise TarCorruptedError(
+      'entry "${header.filename}" would be written outside "${outdir}"',
+    )
+  }
+
+  _extract_file(header, output) {
+    var fp = file(output, 'wb')
+    fp.open()
+
+    var left = header.size
+
+    while left > 0 {
+      var piece = self._read_bytes(left.min(_PIECE))
+
+      if piece.is_empty() {
+        fp.close()
+        self.close()
+        raise TarCorruptedError(
+          'the archive ends in the middle of "${header.filename}"',
+        )
+      }
+
+      fp.puts(piece)
+      left -= piece.length()
+    }
+
+    fp.close()
+    self._skip_bytes(_padding_for(header.size))
+    fp.chmod(header.perm & 0c777)
+    fp.set_times(-1, header.mtime)
+  }
+
+  _extract_link(header, output, root, outdir, strip) {
+    if header.typeflag == 2 {
+      var target = paths.link_target(header.link, output, root)
+
+      if target == nil {
+        self._refuse(header, outdir)
+      }
+
+      file(target).symlink(output)
+
+      return
+    }
+
+    # The target of a hard link is the name of an earlier entry.
+    var name = strip ? self._strip(header.link, strip) : header.link
+    var target = os.join_paths(outdir, name)
+
+    if !file(target).exists() or !os.path_contains(root, os.real_path(target)) {
+      self._refuse(header, outdir)
+    }
+
+    file(target).copy(output)
+  }
+
   /**
    * Create a new Tar file.
    *
@@ -420,11 +1058,12 @@ class Tar {
   create(path: ?string) {
     self._file = path
     self._handle = nil
+    self._own_path = nil
     self._memory = bytes(0)
 
     if self._file {
       if self._comp_type == COMPRESS_AUTO {
-        self.set_compression(self._comp_level, self.file_type(path))
+        self.set_compression(self._comp_level, self._type_for(path))
       }
 
       if self._comp_type == COMPRESS_GZIP {
@@ -439,8 +1078,11 @@ class Tar {
       if !self._handle {
         raise TarIOError('could not open file "${self._file}" for writing')
       }
+
+      self._own_path = os.real_path(path)
     }
 
+    self._writer = TarWriter(@(data) => self._write_bytes(data))
     self._can_write = true
     self._closed = false
   }
@@ -464,27 +1106,31 @@ class Tar {
 
     if header == nil or is_string(header) {
       header = self._header_from_path(path, header)
+    } else if !header.contains('size') {
+      header = header.clone()
+      header['size'] = file(path).stats().size
     }
 
-    self._write_file_header(header)
-    var is_dir = header.typeflag == 5
+    self._writer.start(header)
+    var is_dir = header.get('typeflag', 0) == 5
 
     if !is_dir and header.size > 0 {
       var fp = file(path, 'rb')
       fp.open()
-      var read = 0, total = fp.stats().size
+      var read = 0, total = header.size
 
       while read < total {
-        var data = fp.gets(512)
-        if !data {
+        var data = fp.gets((total - read).min(_PIECE))
+        if data.is_empty() {
           break
         }
         read += data.length()
-        self._write_bytes(struct.pack('a512', data))
+        self._writer.write(data)
       }
       fp.close()
 
       if read != total {
+        self._can_write = false
         self.close()
         raise TarCorruptedError(
           'The size of ${path} changed while reading, archive corrupted. read ${read} expected ${total}',
@@ -509,7 +1155,8 @@ class Tar {
    *
    * @param {bytes} data binary content of the file to add
    * @param {?string|dict} header either the name to use in Tar
-   *    (string) or a dictionary oject with all meta data
+   *    (string) or a dictionary with the meta data, as for
+   *    `TarWriter.start()`. The size is taken from `data`.
    * @throws {TarIOError}
    */
   add_data(data: bytes, header: ?string|dict) {
@@ -528,21 +1175,17 @@ class Tar {
         size: data.length(),
         mtime: 0,
         typeflag: 0,
-        link: 0,
+        link: '',
         uname: '',
         gname: '',
       }
+    } else {
+      header = header.clone()
+      header['size'] = data.length()
     }
 
-    self._write_file_header(header)
-
-    iter var i = 0; i < data.length(); i += 512 {
-      var end = i + 512
-      if end > data.length() {
-        end = data.length()
-      }
-      self._write_bytes(struct.pack('a512', data[i, end]))
-    }
+    self._writer.start(header)
+    self._writer.write(data)
 
     # handle callbacks
     if self._on_adds {
@@ -573,8 +1216,7 @@ class Tar {
     }
 
     if self._can_write {
-      self._write_bytes(struct.pack('a512', ''))
-      self._write_bytes(struct.pack('a512', ''))
+      self._writer.close()
     }
 
     if self._file {
@@ -629,7 +1271,7 @@ class Tar {
    */
   save(path: string) {
     if self._comp_type == COMPRESS_AUTO {
-      self.set_compression(self._comp_level, self.file_type(path))
+      self.set_compression(self._comp_level, self._type_for(path))
     }
 
     return file(path, 'wb').write(self.get_archive())
@@ -638,6 +1280,9 @@ class Tar {
   /**
    * Adds the specified `directory` recursively to the archive
    * and set's it path in the archive to `dir`.
+   *
+   * Symbolic links are added as links. What they lead to isn't added,
+   * and neither is the archive itself if it's in the directory.
    *
    * @param {string} directory
    * @param {list} file_blacklist if not empty, this function
@@ -687,14 +1332,9 @@ class Tar {
         if source != '.' and source != '..' {
           var npath = os.join_paths(gpath, source)
 
-          var cur_dir = os.cwd()
+          var cur_dir = '${os.cwd()}/'
           if npath.starts_with(cur_dir) {
             npath = npath[cur_dir.length(),]
-
-            # Just in case...
-            if npath.starts_with('/') {
-              npath = npath[1,]
-            }
           }
 
           # check file blacklist here...
@@ -702,14 +1342,30 @@ class Tar {
             continue
           }
 
-          if os.is_dir(npath) {
+          if os.is_symlink(npath) {
+            self._add_link(npath)
+          } else if os.real_path(npath) == self._own_path {
+            continue
+          } else if !os.is_dir(npath) {
+            self.add_file(npath)
+          } else if os.read_dir(npath).length() > 2 {
             self._add_files(gpath, source, file_blacklist, ext_blacklist)
           } else {
+            # Nothing else in the archive would tell about it.
             self.add_file(npath)
           }
         }
       }
     }
+  }
+
+  _add_link(path) {
+    self.add_data(bytes(0), {
+      filename: path.ltrim('/'),
+      perm: 0c777,
+      typeflag: 2,
+      link: os.readlink(path),
+    })
   }
 
   _compression_check(type) {
@@ -742,19 +1398,23 @@ class Tar {
         var magic = ff.gets(5)
         ff.close()
 
-        if magic.to_string().starts_with('\x42\x5a') {
+        if magic[0] == 0x42 and magic[1] == 0x5a {
           return COMPRESS_BZIP
         }
-        if magic.to_string().starts_with('\x1f\x8b') {
+        if magic[0] == 0x1f and magic[1] == 0x8b {
           return COMPRESS_GZIP
         }
       }
     }
 
     # else rely on filename
-    if f.ends_with('.gz') or f.ends_with('.tgz') {
+    return self._type_for(f)
+  }
+
+  _type_for(name) {
+    if name.ends_with('.gz') or name.ends_with('.tgz') {
       return COMPRESS_GZIP
-    } else if f.ends_with('.bz2') or f.ends_with('.tbz') {
+    } else if name.ends_with('.bz2') or name.ends_with('.tbz') {
       return COMPRESS_BZIP
     }
 
@@ -771,7 +1431,7 @@ class Tar {
   _write_bytes(data) {
     var written
     if !self._file {
-      self._memory += data
+      self._memory.extend(data)
       written = data.length()
     } else {
       written = self._handle.puts(data)
@@ -784,97 +1444,57 @@ class Tar {
     return written
   }
 
-  _skip_bytes(bytes) {
-    self._handle.seek(bytes, io.SEEK_CUR)
+  _skip_bytes(count) {
+    if count > 0 {
+      self._handle.seek(count, io.SEEK_CUR)
+    }
   }
 
-  _parse_header(block) {
-    if !block or block.length() != 512 {
-      raise TarCorruptedError('unexpected length of header')
-    }
+  # Reads the header of the next entry. Returns `nil` at the end.
+  _next_header() {
+    var end_blocks = 0
 
-    block = block.to_string()
-    if !_field(block) {
-      # the end-of-archive marker is two all-NUL blocks; .trim() alone
-      # (space-only) leaves an all-NUL block non-empty, so this has to
-      # strip NUL too, same as every other field in this header.
-      return false
-    }
+    while end_blocks < 2 {
+      var block = self._read_bytes(_BLOCK)
 
-    var chks = 0
-    iter var i = 0; i < 148; i++ {
-      chks += block[i].ord()
-    }
-
-    chks += 256
-    iter var i = 156; i < 512; i++ {
-      chks += block[i].ord()
-    }
-
-    var header = struct.unpack(_header_unpack, block)
-    if !header {
-      raise TarCorruptedError('failed to parse header')
-    }
-
-    var result = { checksum: _octdec(header.checksum.trim()) }
-
-    if result.checksum != chks {
-      raise TarCorruptedError(
-        'header for "${_field(header.filename)}" does not match its checksum',
-      )
-    }
-
-    result.filename = _field(header.filename)
-    result.perm = _octdec(header.perm)
-    result.uid = _octdec(header.uid)
-    result.gid = _octdec(header.gid)
-    result.size = _octdec(header.size)
-    result.mtime = _octdec(header.mtime)
-    result.link = _field(header.link)
-    result.uname = _field(header.uname)
-    result.gname = _field(header.gname)
-
-    # handle ustar Posix compliant path prefixes
-    var prefix = _field(header.prefix)
-    if prefix {
-      result.filename = prefix + '/' + result.filename
-    }
-
-    # handle Long-link entries from GNU Tar: the typeflag check has to
-    # happen against the RAW header field (a single character, 'L' for
-    # a longlink), before any numeric conversion: result.typeflag
-    # below is a plain digit-turned-number for every other entry type,
-    # so 'L' can never survive that conversion to be checked against.
-    if header.typeflag == 'L' {
-      # the following data block(s) hold the real filename
-      var filename = self._read_bytes((result.size / 512).ceil() * 512)
-      # the next block after that is the real header for this entry
-      var next_block = self._read_bytes(512)
-      result = self._parse_header(next_block)
-      if !result or !is_dict(result) {
-        raise TarCorruptedError('GNU longlink entry is missing its real header')
+      if block.is_empty() {
+        break
       }
-      result.filename = filename.to_string().trim('\0')
-      return result
+
+      if block.length() != _BLOCK {
+        raise TarCorruptedError('unexpected length of header')
+      }
+
+      var header = _read_header(block)
+
+      if header == nil {
+        end_blocks++
+        continue
+      }
+
+      end_blocks = 0
+
+      if !self._descriptions.has(header) {
+        return self._descriptions.apply(header)
+      }
+
+      self._descriptions.add(header.typeflag, self._read_bytes(header.size))
+      self._skip_bytes(_padding_for(header.size))
     }
 
-    result.typeflag = header.typeflag.to_number()
-    return result
+    return nil
   }
 
-  _strip(filename, is_dir, strip) {
-    if is_number(strip) {
-      # if strip is an integer we strip this many path components
-      var parts = filename.split('/'), base = is_dir ? '' : parts.pop()
-
-      filename = '/'.join(parts[strip,])
-    } else {
-      if filename.starts_with(strip) {
-        filename = filename[strip.length(),]
-      }
+  # Removes the first parts of a name, or a fixed beginning. Nothing is left of
+  # a name that has no more parts than that.
+  _strip(filename, strip) {
+    if is_string(strip) {
+      return filename.starts_with(strip) ? filename[strip.length(),] : filename
     }
 
-    return filename
+    var parts = filename.split('/')
+
+    return strip < parts.length() ? '/'.join(parts[strip,]) : ''
   }
 
   _header_from_path(path, _as) {
@@ -886,116 +1506,18 @@ class Tar {
     var stat = fp.stats()
 
     return {
-      filename: _as ? _as : fp.path(),
-      perm: stat.mode or 0c664,
+      # An archive has no absolute names.
+      filename: _as ? _as : fp.path().ltrim('/'),
+      perm: (stat.mode or 0c664) & 0c7777,
       uid: stat.uid or 0,
       gid: stat.gid or 0,
       size: stat.size or 0,
       mtime: stat.mtime or 0,
       typeflag: os.dir_exists(path) ? 5 : 0,
-      link: stat.nlink or 0,
+      link: '',
       uname: '',
       gname: '',
     }
-  }
-
-  _write_file_header(header) {
-    self._write_raw_file_header(
-      header.filename,
-      header.uid,
-      header.gid,
-      header.perm,
-      header.size,
-      header.mtime,
-      header.typeflag,
-    )
-  }
-
-  _write_raw_file_header(name, uid, gid, perm, size, mtime, typeflag) {
-    # typeflag is a single tar-format character ('0', '5', 'L', ...);
-    # callers pass either that character directly (the GNU longlink
-    # case) or the numeric typeflag a header dict carries everywhere
-    # else, so normalize to a string before it hits struct.pack().
-    if !is_string(typeflag) {
-      typeflag = typeflag.to_string()
-    }
-
-    var prefix = ''
-    if name.length() > 100 {
-      var file = os.base_name(name)
-      var dir = os.dir_name(name)
-
-      if file.length() > 100 or dir.length() > 155 {
-        # we're still too large. Let's use GNU longlink
-        self._write_raw_file_header(
-          '././@LongLink',
-          0,
-          0,
-          0,
-          name.length(),
-          0,
-          'L',
-        )
-
-        iter var i = 0; i < name.length(); i += 512 {
-          var end = i + 512
-          if end > name.length() {
-            end = name.length()
-          }
-          self._write_bytes(struct.pack('a512', name[i, end]))
-        }
-        name = name[,100] # cut off name
-      } else {
-        # we're fine when splitting, use POSIX ustar
-        prefix = dir
-        name = file
-      }
-    }
-
-    # values needed in octal
-    uid = uid.oct().to_string().lpad(6) + ' '
-    gid = gid.oct().to_string().lpad(6) + ' '
-    perm = perm.oct().to_string().lpad(6) + ' '
-    size = size.oct().to_string().lpad(11) + ' '
-    mtime = mtime.oct().to_string().lpad(11)
-
-    var first_data = struct.pack(
-      'a100a8a8a8a12A12',
-      name,
-      perm,
-      uid,
-      gid,
-      size,
-      mtime,
-    )
-    var last_data = struct.pack(
-      'a1a100a6a2a32a32a8a8a155a12',
-      typeflag,
-      '',
-      'ustar',
-      '',
-      '',
-      '',
-      '',
-      '',
-      prefix,
-      '',
-    )
-
-    var chks = 0
-    iter var i = 0; i < 148; i++ {
-      chks += first_data[i]
-    }
-
-    chks += 256
-    iter var i = 156; i < 512; i++ {
-      chks += last_data[i - 156]
-    }
-
-    self._write_bytes(first_data)
-
-    chks = struct.pack('a8', chks.oct().to_string().lpad(6) + ' ')
-    self._write_bytes(chks + last_data)
   }
 }
 
@@ -1014,7 +1536,7 @@ class Tar {
  * @param {string} destination the destination of the compressed
  *    TAR ball.
  */
-def compress(path: string, destination: string) {
+def compress(path: string, destination: ?string) {
   if !destination {
     destination = os.base_name(path) + '.tar.gz'
   }
@@ -1027,7 +1549,7 @@ def compress(path: string, destination: string) {
     raise TarIOError('cannot find path "${path}"')
   }
 
-  tar.create()
+  tar.create(destination)
 
   if is_dir {
     tar.add_directory(path)
@@ -1035,7 +1557,7 @@ def compress(path: string, destination: string) {
     tar.add_file(path)
   }
 
-  tar.save(destination)
+  tar.close()
 }
 
 /**
@@ -1047,7 +1569,7 @@ def compress(path: string, destination: string) {
  * @param {string} destination the path to extract to (Optional).
  * @returns {list} list of extracted items
  */
-def extract(file: string, destination: string) {
+def extract(file: string, destination: ?string) {
   if !destination {
     destination = '.'.join(file.split('.')[,-1])
   }

@@ -304,6 +304,512 @@ for escaping in [
 }
 ok('extract() refuses entries that climb out of the output directory')
 
+# ---------------------------------------------------------------------------
+# TarWriter and TarReader
+# ---------------------------------------------------------------------------
+
+# Writes the entries, which are pairs of a header and its content.
+def archive_of(entries) {
+  var data = bytes(0)
+  var writer = tar.TarWriter(@(piece) {
+    data.extend(piece)
+  })
+
+  for entry in entries {
+    var content = entry[1].to_bytes()
+    var header = entry[0].clone()
+
+    if !header.contains('size') {
+      header['size'] = content.length()
+    }
+
+    writer.start(header)
+    writer.write(content)
+  }
+
+  writer.close()
+
+  return data
+}
+
+# Reads an archive in pieces of the given length.
+def entries_of(data, length) {
+  var found = []
+  var ended = 0
+  var reader = tar.TarReader({
+    on_entry: @(header) {
+      found.append({ header, content: bytes(0) })
+    },
+    on_data: @(piece) {
+      found.last().content.extend(piece)
+    },
+    on_end: @(header) {
+      ended++
+    },
+  })
+
+  iter var i = 0; i < data.length(); i += length {
+    reader.feed(data[i, (i + length).min(data.length())])
+  }
+
+  reader.close()
+  assert reader.is_done(), 'is_done() must be true after the whole archive'
+  assert ended == found.length(), 'on_end must be called for every entry'
+
+  return found
+}
+
+var long_name = 'ü' * 70 + '.txt'
+var long_link = 'target/' * 20 + 'end'
+var sample = archive_of([
+  [
+    { filename: 'empty.txt' },
+    '',
+  ],
+  [
+    { filename: 'exact.txt' },
+    'x' * 512,
+  ],
+  [
+    {
+      filename: 'script.sh',
+      perm: 0c755,
+      mtime: 1700000000,
+      uid: 501,
+      uname: 'zoë',
+    },
+    '#!/bin/sh\n',
+  ],
+  [
+    { filename: 'folder/', typeflag: 5 },
+    '',
+  ],
+  [
+    { filename: long_name },
+    'long',
+  ],
+  [
+    { filename: 'deep/' * 25 + 'file.txt' },
+    'deep',
+  ],
+  [
+    { filename: 'link', typeflag: 2, link: long_link },
+    '',
+  ],
+])
+
+for length in [1, 511, 512, 513, 100000] {
+  var found = entries_of(sample, length)
+
+  assert found.map(@(entry) => entry.header.filename) ==
+      [
+        'empty.txt',
+        'exact.txt',
+        'script.sh',
+        'folder/',
+        long_name,
+        'deep/' * 25 + 'file.txt',
+        'link',
+      ],
+      'every name must arrive, whatever the length of the pieces'
+  assert found.map(@(entry) => entry.content.to_string()) ==
+      ['', 'x' * 512, '#!/bin/sh\n', '', 'long', 'deep', ''],
+      'every content must arrive, whatever the length of the pieces'
+
+  var script = found[2].header
+
+  assert script.perm == 0c755 and
+      script.mtime == 1700000000 and
+      script.uid == 501 and
+      script.uname == 'zoë' and
+      script.size == 10,
+      'the header must hold what was written'
+  assert found[3].header.typeflag == 5, 'a directory must keep its type'
+  assert found[6].header.typeflag == 2 and found[6].header.link == long_link,
+      'a link must keep its type and its long target'
+}
+ok('TarReader reads what TarWriter writes in pieces of any length')
+
+var cut_short = tar.TarReader({})
+
+cut_short.feed(sample[0, 1100])
+assert !cut_short.is_done(), 'is_done() must be false in the middle'
+assert raises(@() => cut_short.close()),
+    'close() must raise in the middle of an entry'
+ok('TarReader notices an archive that ends too early')
+
+var strict = tar.TarWriter(@(piece) {})
+
+strict.start({ filename: 'a', size: 3 })
+assert raises(@() => strict.write('four'.to_bytes())),
+    'more content than announced must be refused'
+strict.write('tw'.to_bytes())
+assert raises(@() => strict.start({ filename: 'b' })),
+    'the next entry must wait for the whole content'
+assert raises(@() => strict.close()),
+    'close() must refuse an entry with missing content'
+ok('TarWriter insists on the size in the header')
+
+# Numbers that don't fit into the digits of their fields.
+var large = nil
+var large_reader = tar.TarReader({
+  on_entry: @(header) {
+    large = header
+  },
+})
+
+tar.TarWriter(@(piece) => large_reader.feed(piece))
+    .start({ filename: 'large.bin', size: 20000000000, uid: 4000000000 })
+assert large.size == 20000000000 and large.uid == 4000000000,
+    'sizes over 8 GB and large ids must be kept'
+ok('large numbers survive in the header')
+
+# ---------------------------------------------------------------------------
+# pax headers
+# ---------------------------------------------------------------------------
+
+# One record, which starts with its own length.
+def record(name, value) {
+  var rest = ' ${name}=${value}\n'
+  var length = rest.to_bytes().length()
+  var total = length + '${length}'.length()
+
+  if '${total}'.length() > '${length}'.length() {
+    total++
+  }
+
+  return '${total}${rest}'
+}
+
+var pax = archive_of([
+  [
+    { filename: 'pax_global_header', typeflag: 'g' },
+    record('uname', 'team'),
+  ],
+  [
+    { filename: 'PaxHeader/first', typeflag: 'x' },
+    record('path', 'größe/' * 30 + 'erste.txt') +
+        record('mtime', '1700000000.75') +
+        record('uname', 'ada'),
+  ],
+  [
+    { filename: 'first' },
+    'one',
+  ],
+  [
+    { filename: 'PaxHeader/second', typeflag: 'x' },
+    record('linkpath', 'größe'),
+  ],
+  [
+    { filename: 'second', typeflag: 2, link: 'short' },
+    '',
+  ],
+  [
+    { filename: 'third' },
+    'three',
+  ],
+])
+var pax_path = os.join_paths(_root, 'pax.tar')
+
+file(pax_path, 'wb').write(pax)
+
+var pax_tar = tar.Tar()
+
+pax_tar.open(pax_path)
+
+var listed = pax_tar.contents()
+
+for list in [listed, entries_of(pax, 700).map(@(entry) => entry.header)] {
+  assert list.length() == 3, 'pax headers must not be listed as entries'
+  assert list[0].filename == 'größe/' * 30 + 'erste.txt' and
+      list[0].mtime == 1700000000 and
+      list[0].uname == 'ada',
+      'a pax header must apply to the next entry'
+  assert list[1].link == 'größe' and list[1].uname == 'team',
+      'a global pax header must apply to all entries'
+  assert list[2].filename == 'third' and list[2].uname == 'team',
+      'a pax header must not apply to later entries'
+}
+ok('pax headers complete the entries that follow them')
+
+# The size can be in the pax header only.
+var sized = bytes(0)
+var sized_writer = tar.TarWriter(@(piece) {
+  sized.extend(piece)
+})
+var size_record = record('size', '5').to_bytes()
+
+sized_writer.start({
+  filename: 'PaxHeader',
+  typeflag: 'x',
+  size: size_record.length(),
+})
+sized_writer.write(size_record)
+sized_writer.start({ filename: 'sized.txt', size: 0 })
+
+var content_block = 'fives'.to_bytes()
+
+content_block.extend(bytes(507))
+sized.extend(content_block)
+sized.extend(bytes(1024))
+assert entries_of(sized, 512)[0].content.to_string() == 'fives',
+    'the size of a pax header must count'
+ok('a size in a pax header replaces the one in the entry')
+
+assert raises(@() {
+  entries_of(
+    archive_of([
+      [
+        { filename: 'x', typeflag: 'x' },
+        'not a record',
+      ],
+    ]),
+    512,
+  )
+}),
+    'a damaged pax header must raise'
+ok('a damaged pax header is refused')
+
+# ---------------------------------------------------------------------------
+# Links
+# ---------------------------------------------------------------------------
+
+# Extracts the entries into a new directory, whose path is returned.
+def extract_all(entries, strip) {
+  var path = os.join_paths(_root, 'links.tar')
+  var out = os.join_paths(_root, 'links_out')
+
+  file(path, 'wb').write(archive_of(entries))
+  fresh_dir(out)
+
+  var t = tar.Tar()
+
+  t.open(path)
+  t.extract(out, strip)
+
+  return out
+}
+
+if os.platform != 'windows' {
+  var out = extract_all([
+    [
+      { filename: 'top/data/a.txt', perm: 0c640 },
+      'shared',
+    ],
+    [
+      { filename: 'top/links/one', typeflag: 2, link: '../data/a.txt' },
+      '',
+    ],
+    [
+      { filename: 'top/links/dir', typeflag: 2, link: '../data' },
+      '',
+    ],
+    [
+      { filename: 'top/links/dir/b.txt' },
+      'through a link',
+    ],
+    [
+      { filename: 'top/same.txt', typeflag: 1, link: 'top/data/a.txt' },
+      '',
+    ],
+    [
+      { filename: 'top/pipe', typeflag: 6 },
+      '',
+    ],
+    [
+      { filename: 'other.txt' },
+      'has nothing to strip',
+    ],
+  ], 1)
+
+  assert os.readlink('${out}/links/one') == '../data/a.txt' and
+      file('${out}/links/one').read() == 'shared',
+      'a symbolic link must be created as a link'
+  assert file('${out}/data/b.txt').read() == 'through a link',
+      'a link inside of the directory can be used by later entries'
+  assert !os.is_symlink('${out}/same.txt') and
+      file('${out}/same.txt').read() == 'shared',
+      'a hard link must have the content of its target'
+  assert file('${out}/data/a.txt').stats().mode & 0c777 == 0c640,
+      'the permissions must be applied'
+  assert !file('${out}/pipe').exists() and !file('${out}/other.txt').exists(),
+      'pipes and names without enough parts must be left out'
+  ok('extract() creates links and strips parts of the names')
+
+  var outside = os.join_paths(_root, 'outside.txt')
+
+  file(outside, 'w').write('untouched')
+
+  for entries in [
+    [
+      [
+        { filename: 'link', typeflag: 2, link: '/etc' },
+        '',
+      ],
+    ],
+    [
+      [
+        { filename: 'link', typeflag: 2, link: '../outside.txt' },
+        '',
+      ],
+    ],
+    [
+      [
+        { filename: 'a/link', typeflag: 2, link: '../../outside.txt' },
+        '',
+      ],
+    ],
+    [
+      [
+        { filename: 'a/b/up', typeflag: 2, link: '../..' },
+        '',
+      ],
+      [
+        { filename: 'link', typeflag: 2, link: 'a/../../outside.txt' },
+        '',
+      ],
+    ],
+    [
+      [
+        { filename: 'hard', typeflag: 1, link: '../outside.txt' },
+        '',
+      ],
+    ],
+    [
+      [
+        { filename: 'hard', typeflag: 1, link: 'missing.txt' },
+        '',
+      ],
+    ],
+  ] {
+    catch {
+      extract_all(entries)
+      assert false, 'a link that leads out must be refused'
+    } as e {
+      assert instance_of(e, tar.TarCorruptedError),
+          'a link that leads out must be refused with TarCorruptedError'
+    }
+  }
+
+  # `a/b/up/..` is above the output directory once `up` leads to it.
+  out = extract_all([
+    [
+      { filename: 'link', typeflag: 2, link: 'a/b/up/../outside.txt' },
+      '',
+    ],
+    [
+      { filename: 'a/b/up', typeflag: 2, link: '../..' },
+      '',
+    ],
+    [
+      { filename: 'a/b/outside.txt' },
+      'inside',
+    ],
+  ])
+  assert file('${out}/link').read() == 'inside',
+      'a link must not lead out with the help of another one'
+
+  # A file replaces a link instead of writing to its target.
+  out = extract_all([
+    [
+      { filename: 'a.txt' },
+      'first',
+    ],
+    [
+      { filename: 'b.txt', typeflag: 2, link: 'a.txt' },
+      '',
+    ],
+    [
+      { filename: 'b.txt' },
+      'second',
+    ],
+  ])
+  assert file('${out}/a.txt').read() == 'first' and
+      file('${out}/b.txt').read() == 'second' and
+      !os.is_symlink('${out}/b.txt'),
+      'a file must replace a link with the same name'
+
+  # A link that was there before must not be followed out either.
+  var prepared = os.join_paths(_root, 'prepared')
+
+  fresh_dir(prepared)
+  file('..').symlink('${prepared}/out')
+  file(
+    os.join_paths(_root, 'links.tar'),
+    'wb',
+  ).write(
+    archive_of([
+      [
+        { filename: 'out/outside.txt' },
+        'changed',
+      ],
+    ]),
+  )
+  assert raises(@() {
+    tar.extract(os.join_paths(_root, 'links.tar'), prepared)
+  }),
+      'an existing link that leads out must not be followed'
+  assert file(outside).read() == 'untouched',
+      'nothing outside of the directory may change'
+  ok('extract() refuses links that lead out of the output directory')
+}
+
+# ---------------------------------------------------------------------------
+# Directories and large files
+# ---------------------------------------------------------------------------
+var tree = os.join_paths(_root, 'tree')
+var large_content = bytes(200000)
+
+for i in 0..(large_content.length()) {
+  large_content[i] = i * 31 % 251
+}
+
+fresh_dir(os.join_paths(tree, 'empty'))
+file(os.join_paths(tree, 'large.bin'), 'wb').write(large_content)
+
+if os.platform != 'windows' {
+  file('large.bin').symlink(os.join_paths(tree, 'link.bin'))
+  file('.').symlink(os.join_paths(tree, 'loop'))
+}
+
+for name in ['tree.tar', 'tree.tar.gz', 'tree.tbz'] {
+  # The archive is in the directory that it's made of.
+  var path = os.join_paths(tree, name)
+
+  tar.compress(tree, path)
+
+  var t = tar.Tar()
+
+  t.open(path)
+
+  var names = t.contents().map(@(entry) => os.base_name(entry.filename))
+
+  assert names.contains('empty') and names.contains('large.bin'),
+      'contents() must list large files and empty directories in ${name}'
+  assert !names.contains(name), '${name} must not contain itself'
+
+  var out = os.join_paths(_root, 'tree_out')
+
+  fresh_dir(out)
+  tar.extract(path, out)
+
+  var copied = os.join_paths(out, tree)
+
+  assert file(os.join_paths(copied, 'large.bin'), 'rb').read() == large_content,
+      'a large file must come out of ${name} as it was'
+  assert os.is_dir(os.join_paths(copied, 'empty')),
+      'an empty directory must come out of ${name}'
+
+  if os.platform != 'windows' {
+    assert os.readlink(os.join_paths(copied, 'link.bin')) == 'large.bin' and
+        os.readlink(os.join_paths(copied, 'loop')) == '.',
+        'links must stay links in ${name}'
+  }
+
+  file(path).delete()
+}
+ok('compress() keeps links, empty directories and large files')
+
 os.remove_dir(_root, true)
 
 # ===========================================================================
