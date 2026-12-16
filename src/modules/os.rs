@@ -429,7 +429,8 @@ fn createdir(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_arg_type!(ctx, 2, ArgType::Bool);
 
   let path = ctx.args[0].as_str();
-  let permission = ctx.args[1].as_number() as u32;
+  // A negative number leaves the permission to the umask of the process.
+  let permission = ctx.args[1].as_number();
   let recursive = ctx.args[2].as_bool();
 
   // Per spec: "if the directory already exists, it returns false".
@@ -446,9 +447,9 @@ fn createdir(ctx: &mut ZuriContext) -> Result<Value, String> {
   match result {
     Ok(()) => {
       #[cfg(unix)]
-      {
+      if permission >= 0.0 {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(permission));
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(permission as u32));
       }
       #[cfg(not(unix))]
       {

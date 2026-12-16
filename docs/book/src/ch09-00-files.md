@@ -315,8 +315,9 @@ os.create_dir('sub/deep', nil, true)
 ```
 
 The three arguments are the path, the permission bits, and whether to create
-any missing parent directories. It returns `false` if the directory already
-existed.
+any missing parent directories. Without permission bits, the directory gets the
+usual ones of the system, which are `0c755` in most cases. It returns `false` if
+the directory already existed.
 
 ```zuri
 echo os.dir_exists('sub')

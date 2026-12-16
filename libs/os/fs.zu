@@ -83,8 +83,12 @@ var DT_WHT: number = _os.DT_WHT
  * @note if the directory already exists, it returns `false`
  *    otherwise, it returns `true`.
  * @note permission should be given as octal number.
+ * @note the permission is only for `path` itself. Missing directories
+ *    above it are created with the default.
  * @param string path
- * @param ?int permission: Default value is `0c777`
+ * @param ?int permission: The default is what the system gives to new
+ *    directories, which is `0c777` without the bits in the umask, so
+ *    `0c755` in most cases.
  * @param ?bool recursive: Default value is `true`.
  * @returns boolean
  */
@@ -93,15 +97,11 @@ def create_dir(path: string, permission: ?int, recursive: ?bool) {
     path = path.replace('@\/@', '\\')
   }
 
-  if permission == nil {
-    permission = 0c777
-  }
-
   if recursive == nil {
     recursive = true
   }
 
-  return _os.createdir(path, permission, recursive)
+  return _os.createdir(path, permission == nil ? -1 : permission, recursive)
 }
 
 /**
