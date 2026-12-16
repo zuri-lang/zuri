@@ -541,6 +541,7 @@ class _Parser {
   var _sc = nil # _Scanner instance
   var _anchors = {} # name → value, for anchor/alias resolution
   var _flow_depth = 0 # how many nested flow collections we are inside
+  var _is_entry = false # whether the node is an entry of a flow sequence
 
   @new(source) {
     self._sc = _Scanner(source)
@@ -603,7 +604,8 @@ class _Parser {
     return val
   }
 
-  # Skip %YAML / %TAG directives and the '---' document-start marker.
+  # Skip %YAML / %TAG directives, comments, and the '---' document-start
+  # marker.
   _skip_document_prefix() {
     while !self._sc.at_end() {
       self._sc.skip_spaces()
@@ -612,6 +614,8 @@ class _Parser {
       if ch == '%' {
         # Directive line: consume to end of line.
         self._parse_directive()
+      } else if ch == '#' {
+        self._sc.skip_comment()
       } else if ch == '-' and
           self._sc.peek(1) == '-' and
           self._sc.peek(2) == '-' {
@@ -628,13 +632,15 @@ class _Parser {
     }
   }
 
-  # Consume trailing blank lines, '...' end markers, and '---' starters.
+  # Consume trailing blank lines, comments, and '...' end markers.
   _skip_document_suffix() {
     while !self._sc.at_end() {
       self._sc.skip_spaces()
       var ch = self._sc.peek()
       if ch == '\n' {
         self._sc.advance()
+      } else if ch == '#' {
+        self._sc.skip_comment()
       } else if ch == '.' and
           self._sc.peek(1) == '.' and
           self._sc.peek(2) == '.' {
@@ -1193,7 +1199,7 @@ class _Parser {
       }
 
       # ': ' or ':\n' ends a plain scalar (it becomes a mapping key).
-      if ch == ':' and !in_flow {
+      if ch == ':' and (!in_flow or self._is_entry) {
         var nx = self._sc.peek(1)
         if nx == ' ' or nx == '\t' or nx == '\n' or nx == '' {
           break
@@ -1270,8 +1276,14 @@ class _Parser {
     self._sc.skip_inline_ws()
     self._sc.consume_newline()
 
-    # Determine the block indentation by scanning the first non-empty line.
+    # Determine the block indentation by scanning the first non-empty line. An
+    # indentation in the header counts from the column of the collection that
+    # the scalar is in, which is one less than the minimum for its content.
     var block_indent = explicit_indent
+
+    if block_indent != -1 and indent > 0 {
+      block_indent += indent - 1
+    }
 
     if block_indent == -1 {
       # Auto-detect from the first non-empty content line: but only
@@ -1647,8 +1659,7 @@ class _Parser {
         continue
       }
 
-      var item = self._parse_node(0, true)
-      items.append(item)
+      items.append(self._parse_flow_entry())
       self._skip_ws_and_comments()
 
       if self._sc.peek() == ',' {
@@ -1665,10 +1676,44 @@ class _Parser {
     return items
   }
 
+  # Parse an entry of a flow sequence. One that's written `key: value` is a
+  # mapping with a single key.
+  _parse_flow_entry() {
+    var was_entry = self._is_entry
+
+    self._is_entry = true
+    var entry = self._parse_node(0, true)
+    self._is_entry = false
+    self._skip_ws_and_comments()
+
+    if self._sc.peek() == ':' {
+      self._sc.advance()
+      self._skip_ws_and_comments()
+
+      var key = is_string(entry) ? entry : entry.to_string()
+      var map = {}
+      var value = self._parse_node(0, true)
+
+      if key == '<<' {
+        self._apply_merge(map, [], value)
+      } else {
+        map[key] = value
+      }
+
+      entry = map
+    }
+
+    self._is_entry = was_entry
+    return entry
+  }
+
   # Parse a flow mapping: { key: value, ... }
   _parse_flow_mapping(tag) {
+    var was_entry = self._is_entry
+
     self._sc.advance() # '{'
     self._flow_depth++
+    self._is_entry = false
     var map = {}
 
     self._skip_ws_and_comments()
@@ -1712,6 +1757,7 @@ class _Parser {
     }
     self._sc.advance() # '}'
     self._flow_depth--
+    self._is_entry = was_entry
     return map
   }
 

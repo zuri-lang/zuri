@@ -1305,6 +1305,196 @@ _ok(
   { a: '  one\ntwo\n' },
 )
 
+# Comments around the start of a document.
+_ok(
+  'a comment before the start of the document',
+  yaml.parse_all('# a comment\n' + '---\n' + 'a: 1\n'),
+  [
+    { a: 1 },
+  ],
+)
+
+_ok(
+  'parse() with a comment before the start of the document',
+  yaml.parse('# a comment\n' + '\n' + '# another\n' + '---\n' + 'a: 1\n'),
+  { a: 1 },
+)
+
+_ok(
+  'a comment with a directive',
+  yaml.parse_all('# a\n' + '%YAML 1.2\n' + '# b\n' + '---\n' + 'a: 1\n'),
+  [
+    { a: 1 },
+  ],
+)
+
+_ok(
+  'an empty document counts',
+  yaml.parse_all('---\n' + '# nothing\n' + '---\n' + 'a: 1\n'),
+  [
+    nil,
+    { a: 1 },
+  ],
+)
+
+_ok(
+  'comments between documents',
+  yaml.parse_all(
+    'one\n' +
+        '# c\n' +
+        '---\n' +
+        '# d\n' +
+        '[2]\n' +
+        '# e\n' +
+        '...\n' +
+        '# f\n' +
+        '---\n' +
+        'a: 3\n' +
+        '# g\n',
+  ),
+  [
+    'one',
+    [2],
+    { a: 3 },
+  ],
+)
+
+_ok('only a comment', yaml.parse_all('# a comment\n'), [])
+
+# Pairs in flow sequences.
+_ok('a pair in a flow sequence', yaml.parse('a: [cron: "1 2"]'), {
+  a: [
+    { cron: '1 2' },
+  ],
+})
+
+_ok('pairs and scalars in a flow sequence', yaml.parse('[b: 1, c: 2, d]'), [
+  { b: 1 },
+  { c: 2 },
+  'd',
+])
+
+_ok('a pair with a quoted key', yaml.parse('["a": 1, \'b\':2, c : 3]'), [
+  { a: 1 },
+  { b: 2 },
+  { c: 3 },
+])
+
+_ok(
+  'pairs with collections',
+  yaml.parse('[a: [b: 1, c], d: {e: 2}, {f: 3}, g: 4]'),
+  [
+    {
+      a: [
+        { b: 1 },
+        'c',
+      ],
+    },
+    {
+      d: { e: 2 },
+    },
+    { f: 3 },
+    { g: 4 },
+  ],
+)
+
+_ok(
+  'pairs on lines of their own',
+  yaml.parse('[\n' + '  a: 1,\n' + '  b:\n' + '    2,\n' + ']'),
+  [
+    { a: 1 },
+    { b: 2 },
+  ],
+)
+
+_ok('a pair with an alias', yaml.parse('x: &q 5\n' + 'y: [a: *q]'), {
+  x: 5,
+  y: [
+    { a: 5 },
+  ],
+})
+
+_ok(
+  'a colon inside a word is text',
+  yaml.parse('[http://localhost:80/a, a:b, 12:30]'),
+  ['http://localhost:80/a', 'a:b', '12:30'],
+)
+
+_ok(
+  'text with a colon comes back as text',
+  yaml.parse(yaml.dump(['a: b', 'c'])),
+  ['a: b', 'c'],
+)
+
+# Indentations in the header of a block scalar.
+_ok(
+  'an explicit indentation in a nested mapping',
+  yaml.parse(
+    'a:\n' + '  b: |2\n' + '      first\n' + '    second\n' + '  c: 1\n',
+  ),
+  {
+    a: { b: '  first\nsecond\n', c: 1 },
+  },
+)
+
+_ok(
+  'an explicit indentation of a folded block',
+  yaml.parse(
+    'a:\n' +
+        '  b: >2-\n' +
+        '      first\n' +
+        '      second\n' +
+        '\n' +
+        '      third\n' +
+        '  c: 1\n',
+  ),
+  {
+    a: { b: '  first\n  second\n\n  third', c: 1 },
+  },
+)
+
+_ok(
+  'an explicit indentation after the chomping indicator',
+  yaml.parse(
+    'a:\n' +
+        '  b:\n' +
+        '    c: |-4\n' +
+        '          one\n' +
+        '        two\n' +
+        '    d: 1\n',
+  ),
+  {
+    a: {
+      b: { c: '  one\ntwo', d: 1 },
+    },
+  },
+)
+
+_ok(
+  'an explicit indentation in a sequence',
+  yaml.parse(
+    'a:\n' + '  - |2-\n' + '      one\n' + '    two\n' + '  - b\n' + 'c: 1\n',
+  ),
+  {
+    a: ['  one\ntwo', 'b'],
+    c: 1,
+  },
+)
+
+_ok(
+  'an explicit indentation in a mapping of a sequence',
+  yaml.parse('- a: |2\n' + '      one\n' + '    two\n' + '  b: 1\n'),
+  [
+    { a: '  one\ntwo\n', b: 1 },
+  ],
+)
+
+_ok(
+  'an explicit indentation at the start of a document',
+  yaml.parse('--- |2\n' + '    one\n' + '  two\n'),
+  '  one\ntwo\n',
+)
+
 # ===========================================================================
 # Summary
 # ===========================================================================
