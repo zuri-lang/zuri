@@ -17,6 +17,7 @@
  * | Asymmetric   | RSA-2048/4096 (OAEP and PSS-SHA256/384/512) |
  * | Signatures   | ECDSA P-256/P-384/P-521, Ed25519         |
  * | Key exchange | X25519, ECDH P-256/P-384/P-521, ML-KEM-768 |
+ * | Sealed boxes | X25519 with XSalsa20-Poly1305, as in libsodium |
  * | Password KDF | Argon2id                                 |
  * | Key stretch  | HKDF-SHA256, bcrypt_pbkdf                |
  * | Key import   | `jwk.to_pem()`: RSA, EC and OKP JWK to PEM |
@@ -36,9 +37,10 @@
  * deterministic. Use `ecdsa` when working with systems that require
  * NIST curves, and only use `rsa` when a protocol requires it.
  *
- * **Asymmetric encryption**: use `rsa` with OAEP. For larger amounts of
- * data, use a hybrid scheme: exchange a symmetric key with RSA-OAEP,
- * and then encrypt the data with `aes_gcm`.
+ * **Asymmetric encryption**: use `sealed_box`, which takes data of any
+ * size. Use `rsa` with OAEP when a protocol requires it. For larger
+ * amounts of data, RSA needs a hybrid scheme: exchange a symmetric key
+ * with RSA-OAEP, and then encrypt the data with `aes_gcm`.
  *
  * **Key agreement**: use `x25519.exchange()`, followed by `hkdf()` to
  * derive a symmetric key from the shared secret.
@@ -846,6 +848,85 @@ class _X25519 {
  * @see _X25519
  */
 var x25519 = _X25519()
+
+# ---------------------------------------------------------------------------
+# sealed_box: encryption for the owner of a public key
+# ---------------------------------------------------------------------------
+
+/**
+ * Encrypts data for the owner of an X25519 key pair.
+ *
+ * Anyone who has the public key can seal a box, and only the private key
+ * opens it. The sender stays anonymous: a box doesn't show who sealed
+ * it, and the sender can't open it again either. A box is 48 bytes
+ * longer than its content.
+ *
+ * The format is the one of libsodium's `crypto_box_seal()`, so boxes can
+ * be exchanged with every program that uses libsodium.
+ *
+ * ### Example
+ *
+ * ```zuri
+ * import crypto
+ *
+ * var receiver = crypto.sealed_box.generate()
+ * var box = crypto.sealed_box.seal(receiver.public_key, 'the password')
+ *
+ * echo box.length()
+ * echo crypto.sealed_box.open(receiver.private_key, box).to_string()
+ * ```
+ *
+ * ```console
+ * 60
+ * the password
+ * ```
+ */
+class _SealedBox {
+
+  /**
+   * Generates a key pair. It's the same as `x25519.generate()`.
+   *
+   * @return dict{private_pem: string, public_pem: string,
+   *    private_key: bytes, public_key: bytes} The key as PEM and as
+   *    raw bytes. libsodium uses the raw ones.
+   * @throws CryptoError
+   */
+  generate() {
+    return x25519.generate()
+  }
+
+  /**
+   * Encrypts data for the owner of a public key.
+   *
+   * @param string|bytes public_key The receiver's X25519 public key, as
+   *    PEM or as the raw 32 bytes.
+   * @param string|bytes data
+   * @return bytes
+   * @throws Error if the key is invalid.
+   */
+  seal(public_key: string|bytes, data: string|bytes) {
+    return _crypto.sealed_box_seal(public_key, data)
+  }
+
+  /**
+   * Decrypts a box.
+   *
+   * @param string|bytes private_key Your X25519 private key, as PEM or as
+   *    the raw 32 bytes.
+   * @param bytes box
+   * @return bytes
+   * @throws Error if the box was changed or was sealed for another key.
+   */
+  open(private_key: string|bytes, box: bytes) {
+    return _crypto.sealed_box_open(private_key, box)
+  }
+}
+
+/**
+ * Sealed box namespace.
+ * @see _SealedBox
+ */
+var sealed_box = _SealedBox()
 
 # ---------------------------------------------------------------------------
 # jwk: build a usable public key PEM from raw JWK key material

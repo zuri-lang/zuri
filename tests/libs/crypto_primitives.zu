@@ -1,12 +1,14 @@
 /**
  * The building blocks in `crypto` that protocols assemble themselves:
  * AES-CTR, the bare ChaCha20 keystream, Poly1305, HMAC, ECDSA and ECDH
- * on all three NIST curves, ML-KEM-768, bcrypt_pbkdf and PEM parts.
+ * on all three NIST curves, ML-KEM-768, sealed boxes, bcrypt_pbkdf and
+ * PEM parts.
  * Published test vectors are used wherever one exists.
  */
 
 import convert
 import crypto
+import hash
 
 def hex(text) {
   return convert.hex_to_bytes(text)
@@ -238,3 +240,79 @@ var explicit_signature = crypto.ecdsa.sign(explicit_curve, 'm'.to_bytes(), nil)
 
 echo 'explicit curve: ${[explicit_parts.type, explicit_parts.curve, crypto.ecdsa.verify(explicit_parts.public_key, 'm'.to_bytes(), explicit_signature, nil)]}'
 
+# Boxes that another implementation sealed for the key with the bytes from 1 to
+# 32. That implementation gives the published values of NaCl's own tests.
+var box_key = bytes(32)
+
+for i in 0..32 {
+  box_key[i] = i + 1
+}
+
+for known in [
+  '5714769d116bf76436ae74bc793d2c30ad1903c59ac5273805c7e2698b410c365773feac0d1c7c8839d284df88605f66',
+  '5714769d116bf76436ae74bc793d2c30ad1903c59ac5273805c7e2698b410c36806599dc99bb7c01e38adf65ccc737d555f646427364ef756d9349d7',
+  '5714769d116bf76436ae74bc793d2c30ad1903c59ac5273805c7e2698b410c36eb629cf8ee564f0859351dc3dc927528219f216107009a0112f531b8c57ab0fce67ce980928695bb97850aca9bb0c6e093f1156be934b879dbd7eb23fe6dc083803fbf8c0c4cb0e0236f8b4f0873082cfa7ac6ad1d4eb3ded36883ac65d7b03bf9fc33e047f4fff1c7bf40378d996ae87548f6eb03d7202680bd9ced79cdbcc7d2646dc0fdfd092c84c982532e5fa35776d568b5bf0fe96cd04bd2b13e9a1bcd695b8752699360cf43eff089ed4477c778b029a8f559a6f762e923202ccf92a6ca291a13dd706404631d3cbd7031cb17beaf3cadf6e77d8b',
+] {
+  var content = crypto.sealed_box.open(box_key, hex(known))
+
+  show('sealed_box opens a known box', [
+    content.length(),
+    content.length() < 100 ? content.to_string() : hash.md5(content),
+  ])
+}
+
+var receiver = crypto.sealed_box.generate()
+var sealed = crypto.sealed_box.seal(receiver.public_key, 'the password')
+var again = crypto.sealed_box.seal(
+  receiver.public_pem,
+  'the password'.to_bytes(),
+)
+
+show('sealed_box round trip', [
+  sealed.length(),
+  sealed != again,
+  crypto.sealed_box.open(receiver.private_key, sealed).to_string(),
+  crypto.sealed_box.open(receiver.private_pem, again).to_string(),
+])
+
+def refused(action) {
+  catch {
+    action()
+  } as problem
+
+  return problem == nil ? nil : problem.message
+}
+
+show(
+  'sealed_box refuses another key',
+  refused(
+    @() => crypto.sealed_box.open(
+      crypto.sealed_box.generate().private_key,
+      sealed,
+    ),
+  ),
+)
+
+for position in [0, 31, 32, 47, 48, 59] {
+  var damaged = sealed[0, sealed.length()]
+
+  damaged[position] = damaged[position] ^ 1
+  show(
+    'sealed_box refuses a change at ${position}',
+    refused(@() => crypto.sealed_box.open(receiver.private_key, damaged)) !=
+        nil,
+  )
+}
+
+show(
+  'sealed_box refuses a short box',
+  refused(@() => crypto.sealed_box.open(receiver.private_key, sealed[0, 47])),
+)
+show(
+  'sealed_box refuses a short key',
+  refused(@() => crypto.sealed_box.seal(sealed[0, 31], 'a')),
+)
+show(
+  'sealed_box refuses a small-order key',
+  refused(@() => crypto.sealed_box.seal(bytes(32), 'a')),
+)

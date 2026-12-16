@@ -42,3 +42,19 @@ catch {
 } as error {
   echo error.message
 }
+
+# BLAKE2b has the size as a part of its parameters.
+for size in [1, 16, 24, 63, 64] {
+  echo 'blake2b512 ${size} ${hash.blake2b512('zuri', false, size)}'
+}
+
+echo hash.blake2b512('zuri', false, 64) == hash.blake2b512('zuri')
+echo hash.blake2b512('zuri'.to_bytes(), true, 24).length()
+
+for size in [0, 65, 1.5, -1] {
+  catch {
+    hash.blake2b512('zuri', false, size)
+  } as error {
+    echo error.message
+  }
+}

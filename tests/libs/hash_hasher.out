@@ -13,3 +13,14 @@ sm3 true
 <Hasher sha256>
 sha256
 Hasher(): 'fnv1' cannot be computed in pieces
+blake2b512 1 63
+blake2b512 16 e7e67f3472033d40b1b5f6d56dd1af2a
+blake2b512 24 3dcba13ebdc18f7af68300d373f471e4f8642022d01670c8
+blake2b512 63 88ae1b7ad7bf1c29f8b233716eb6895604fefd0a57eb82443946f750c41f495bb4318aff0731f050bf5aa934ba7f22a057c975dd3827251f12f542d98dfcab
+blake2b512 64 dae704c5f6933e2d9802d973901771e0c849371f4b8e0b39f627e381b76cf00fcb9976018e28da7dc93144ec6a8421d5659ac43ffd1f281194a5a4206b9f18fa
+true
+24
+blake2b512(): the size must be a whole number from 1 to 64
+blake2b512(): the size must be a whole number from 1 to 64
+blake2b512(): the size must be a whole number from 1 to 64
+blake2b512(): the size must be a whole number from 1 to 64

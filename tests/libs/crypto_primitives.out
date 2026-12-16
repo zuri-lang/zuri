@@ -24,3 +24,17 @@ rsa parts: [rsa, true, true]
 encrypted pkcs8: [true, true]
 wrong passphrase: true
 explicit curve: [ecdsa, P-256, true]
+sealed_box opens a known box: [0, ]
+sealed_box opens a known box: [12, the password]
+sealed_box opens a known box: [200, fb7001d34b8e82c9b579be5005d5b0a5]
+sealed_box round trip: [60, true, the password, the password]
+sealed_box refuses another key: sealed_box.open(): the box is damaged or was sealed for another key
+sealed_box refuses a change at 0: true
+sealed_box refuses a change at 31: true
+sealed_box refuses a change at 32: true
+sealed_box refuses a change at 47: true
+sealed_box refuses a change at 48: true
+sealed_box refuses a change at 59: true
+sealed_box refuses a short box: sealed_box.open(): a sealed box has at least 48 bytes, got 47
+sealed_box refuses a short key: crypto: invalid public key: a raw X25519 key is 32 bytes
+sealed_box refuses a small-order key: crypto: the peer's X25519 key is invalid

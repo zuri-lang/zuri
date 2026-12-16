@@ -30,7 +30,7 @@ fn crypto_err(context: &str, e: impl std::fmt::Display) -> String {
 }
 
 /// The bytes of a string or a bytes value.
-fn bytes_of(value: &Value) -> Vec<u8> {
+pub(crate) fn bytes_of(value: &Value) -> Vec<u8> {
   if value.is_string() {
     value.as_str().as_bytes().to_vec()
   } else {

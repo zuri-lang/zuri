@@ -4707,6 +4707,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pemfile",
  "rustls-pki-types",
+ "salsa20",
  "sec1",
  "sha1",
  "sha2",

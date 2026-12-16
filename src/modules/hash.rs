@@ -56,6 +56,7 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
   vec![
     ("id", native(vm, "id", 1, false, id_fn)),
     ("hash", native(vm, "hash", 2, false, hash_fn)),
+    ("blake2b", native(vm, "blake2b", 2, false, blake2b_fn)),
     ("fnv1", native(vm, "fnv1", 1, false, fnv1_fn)),
     ("fnv1_64", native(vm, "fnv1_64", 1, false, fnv1_64_fn)),
     ("fnv1a", native(vm, "fnv1a", 1, false, fnv1a_fn)),
@@ -244,6 +245,32 @@ fn hash_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   let data = data_bytes(ctx.args[1])?;
   let out = digest_bytes(&algorithm, &data)?;
   Ok(ctx.heap().alloc_bytes(out))
+}
+
+/// `_hash.blake2b(data, size)`: a BLAKE2b digest of 1 to 64 bytes. The size is
+/// part of the hash, so a shorter one isn't the start of a longer one.
+fn blake2b_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
+  use blake2::digest::{Update, VariableOutput};
+
+  enforce_arg_count!(ctx, 2);
+  enforce_arg_type!(ctx, 1, ArgType::Number);
+
+  let data = data_bytes(ctx.args[0])?;
+  let size = ctx.args[1].as_number();
+
+  if size.fract() != 0.0 || !(1.0..=64.0).contains(&size) {
+    return Err("blake2b512(): the size must be a whole number from 1 to 64".to_string());
+  }
+
+  let mut digest = vec![0u8; size as usize];
+  let mut hasher = blake2::Blake2bVar::new(digest.len()).map_err(|e| e.to_string())?;
+
+  hasher.update(&data);
+  hasher
+    .finalize_variable(&mut digest)
+    .map_err(|e| e.to_string())?;
+
+  Ok(ctx.heap().alloc_bytes(digest))
 }
 
 pub const HASHER_NAME: &str = "zuri::hash::hasher";

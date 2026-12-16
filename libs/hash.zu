@@ -523,15 +523,37 @@ def shake256(data, as_bytes) {
 #################################################################################
 
 /**
- * Returns the BLAKE2B-512 cryptographic hash of the given string
- * or bytes.
+ * Returns the BLAKE2B cryptographic hash of the given string or bytes.
+ * It has 512 bits, or the number of bytes in `size`.
+ *
+ * The size is part of the hash, so a shorter one isn't the start of a
+ * longer one.
+ *
+ * ```zuri
+ * import hash
+ *
+ * echo hash.blake2b512('zuri', false, 16)
+ * ```
+ *
+ * ```console
+ * e7e67f3472033d40b1b5f6d56dd1af2a
+ * ```
  *
  * @param {string|bytes} data
  * @param ?bool as_bytes
+ * @param ?number size The length of the hash in bytes, from 1 to 64. The
+ *    default is 64.
  * @returns {string|bytes}
+ * @throws Error if the size is invalid.
  */
-def blake2b512(data, as_bytes) {
-  return hash('blake2b512', data, as_bytes)
+def blake2b512(data, as_bytes, size: ?number) {
+  if size == nil {
+    return hash('blake2b512', data, as_bytes)
+  }
+
+  var result = _hash.blake2b(data, size)
+
+  return as_bytes ? result : convert.bytes_to_hex(result)
 }
 
 /**

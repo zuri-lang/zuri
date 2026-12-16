@@ -84,6 +84,8 @@ hkdf = "0.12"
 ctr = "0.9"
 chacha20 = "0.9"
 poly1305 = "0.8"
+# The cipher of libsodium's boxes, with its 192-bit nonce.
+salsa20 = "0.10"
 hmac = "0.12"
 subtle = "2"
 # Reading and writing private keys in the formats other tools write
@@ -342,7 +344,8 @@ opt-level = 3
 [profile.dev.package.blowfish]
 opt-level = 3
 
-# scrypt, which `crypto.pem.write()` encrypts PKCS#8 keys with.
+# scrypt, which `crypto.pem.write()` encrypts PKCS#8 keys with, and Salsa20,
+# which scrypt and `crypto.sealed_box` use.
 [profile.dev.package.scrypt]
 opt-level = 3
 

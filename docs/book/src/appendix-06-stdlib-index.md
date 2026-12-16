@@ -44,7 +44,7 @@ its edge cases.
 | --- | --- | --- |
 | `hash` | Digests and HMACs, plus PBKDF2 | [10](ch10-00-binary-data.md) |
 | `bcrypt` | Password hashing | [13](ch13-00-stdlib-tour.md) |
-| `crypto` | RSA signing and HKDF | [13](ch13-00-stdlib-tour.md) |
+| `crypto` | Encryption, signatures, key exchange and key derivation | [13](ch13-00-stdlib-tour.md) |
 | `uuid` | UUID versions 1, 3, 4, 5, 6, 7 and 8 | [13](ch13-00-stdlib-tour.md) |
 | `jwt` | Sign, verify and decode JSON Web Tokens, with JWKS | [13](ch13-00-stdlib-tour.md) |
 

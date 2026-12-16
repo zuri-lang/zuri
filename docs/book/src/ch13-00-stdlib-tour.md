@@ -308,7 +308,27 @@ require.
 
 ### `crypto`
 
-RSA signatures and HKDF key derivation.
+Encryption, signatures, key exchange and key derivation, with functions for
+AES, ChaCha20-Poly1305, RSA, ECDSA, Ed25519, X25519 and others.
+
+`sealed_box` encrypts data for the owner of a public key, and only the private
+key can decrypt it:
+
+```zuri
+import crypto
+
+var keys = crypto.sealed_box.generate()
+var box = crypto.sealed_box.seal(keys.public_key, 'the password')
+
+echo crypto.sealed_box.open(keys.private_key, box).to_string()
+```
+
+```console
+the password
+```
+
+The boxes have the format of `crypto_box_seal()` in libsodium, so programs in
+other languages can create and open them too.
 
 ### `uuid`
 

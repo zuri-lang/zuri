@@ -251,6 +251,15 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
       "x25519_exchange",
       native(vm, "x25519_exchange", 2, false, x25519_exchange_fn),
     ),
+    // Sealed boxes
+    (
+      "sealed_box_seal",
+      native(vm, "sealed_box_seal", 2, false, sealed_box_seal_fn),
+    ),
+    (
+      "sealed_box_open",
+      native(vm, "sealed_box_open", 2, false, sealed_box_open_fn),
+    ),
     // Argon2id
     (
       "argon2_hash",
@@ -1270,8 +1279,16 @@ fn x25519_exchange_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
 
   let secret = StaticSecret::from(x25519_raw(&ctx.args[0], true)?);
   let peer_public = PublicKey::from(x25519_raw(&ctx.args[1], false)?);
+  let shared = x25519_shared(&secret, &peer_public)?;
 
-  let shared = secret.diffie_hellman(&peer_public);
+  Ok(ctx.heap().alloc_bytes(shared.to_vec()))
+}
+
+fn x25519_shared(
+  secret: &x25519_dalek::StaticSecret,
+  peer_public: &x25519_dalek::PublicKey,
+) -> Result<[u8; 32], String> {
+  let shared = secret.diffie_hellman(peer_public);
 
   // RFC 7748 section 6.1: a peer key of small order gives an all-zero
   // secret, which a protocol has to refuse.
@@ -1279,7 +1296,111 @@ fn x25519_exchange_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
     return Err("crypto: the peer's X25519 key is invalid".to_string());
   }
 
-  Ok(ctx.heap().alloc_bytes(shared.to_bytes().to_vec()))
+  Ok(shared.to_bytes())
+}
+
+// Sealed boxes, in the format of libsodium's `crypto_box_seal()`: the public
+// key of a pair that's made for the one message, the 16-byte authenticator,
+// and the data encrypted with XSalsa20.
+
+const SEALED_BOX_EXTRA: usize = 48;
+
+/// The cipher of a box, and the authenticator for its ciphertext. The nonce is
+/// the BLAKE2b hash of both public keys, and the key is HSalsa20 of the shared
+/// secret. The first 32 bytes of the stream are the key of the authenticator.
+fn sealed_box_parts(
+  shared: &[u8; 32],
+  sender_public: &[u8; 32],
+  receiver_public: &[u8; 32],
+) -> Result<(salsa20::XSalsa20, poly1305::Poly1305), String> {
+  use blake2::digest::{Update, VariableOutput};
+  use poly1305::universal_hash::KeyInit as PolyKeyInit;
+  use salsa20::cipher::{StreamCipher, consts::U10};
+
+  let mut nonce = [0u8; 24];
+  let mut hasher = blake2::Blake2bVar::new(nonce.len()).map_err(|e| crypto_err("sealed_box", e))?;
+
+  hasher.update(sender_public);
+  hasher.update(receiver_public);
+  hasher
+    .finalize_variable(&mut nonce)
+    .map_err(|e| crypto_err("sealed_box", e))?;
+
+  let key = salsa20::hsalsa::<U10>(shared.into(), &Default::default());
+  let mut cipher = salsa20::XSalsa20::new(&key, &nonce.into());
+  let mut mac_key = poly1305::Key::default();
+
+  cipher.apply_keystream(&mut mac_key);
+
+  Ok((cipher, poly1305::Poly1305::new(&mac_key)))
+}
+
+fn sealed_box_seal_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
+  use salsa20::cipher::StreamCipher;
+  use x25519_dalek::{PublicKey, StaticSecret};
+
+  enforce_arg_count!(ctx, 2);
+  enforce_arg_type_any_of!(ctx, 0, [ArgType::String, ArgType::Bytes]);
+  enforce_arg_type_any_of!(ctx, 1, [ArgType::String, ArgType::Bytes]);
+
+  let receiver = PublicKey::from(x25519_raw(&ctx.args[0], false)?);
+  let secret = StaticSecret::random_from_rng(OsRng);
+  let sender = PublicKey::from(&secret);
+  let shared = x25519_shared(&secret, &receiver)?;
+  let (mut cipher, mac) = sealed_box_parts(&shared, sender.as_bytes(), receiver.as_bytes())?;
+  let mut data = util::bytes_of(&ctx.args[1]);
+
+  cipher.apply_keystream(&mut data);
+
+  let tag = mac.compute_unpadded(&data);
+  let mut sealed = Vec::with_capacity(SEALED_BOX_EXTRA + data.len());
+
+  sealed.extend_from_slice(sender.as_bytes());
+  sealed.extend_from_slice(&tag);
+  sealed.extend_from_slice(&data);
+
+  Ok(ctx.heap().alloc_bytes(sealed))
+}
+
+fn sealed_box_open_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
+  use salsa20::cipher::StreamCipher;
+  use subtle::ConstantTimeEq;
+  use x25519_dalek::{PublicKey, StaticSecret};
+
+  enforce_arg_count!(ctx, 2);
+  enforce_arg_type_any_of!(ctx, 0, [ArgType::String, ArgType::Bytes]);
+  enforce_arg_type!(ctx, 1, ArgType::Bytes);
+
+  let secret = StaticSecret::from(x25519_raw(&ctx.args[0], true)?);
+  let sealed = ctx.args[1].as_bytes();
+
+  if sealed.len() < SEALED_BOX_EXTRA {
+    return Err(format!(
+      "sealed_box.open(): a sealed box has at least {SEALED_BOX_EXTRA} bytes, got {}",
+      sealed.len()
+    ));
+  }
+
+  let invalid =
+    || "sealed_box.open(): the box is damaged or was sealed for another key".to_string();
+  let sender: [u8; 32] = sealed[..32].try_into().map_err(|_| invalid())?;
+  let receiver = PublicKey::from(&secret);
+  let shared = x25519_shared(&secret, &PublicKey::from(sender)).map_err(|_| invalid())?;
+  let (mut cipher, mac) = sealed_box_parts(&shared, &sender, receiver.as_bytes())?;
+  let mut data = sealed[SEALED_BOX_EXTRA..].to_vec();
+
+  if !bool::from(
+    mac
+      .compute_unpadded(&data)
+      .as_slice()
+      .ct_eq(&sealed[32..SEALED_BOX_EXTRA]),
+  ) {
+    return Err(invalid());
+  }
+
+  cipher.apply_keystream(&mut data);
+
+  Ok(ctx.heap().alloc_bytes(data))
 }
 
 // Argon2id

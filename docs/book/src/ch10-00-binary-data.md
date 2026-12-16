@@ -676,8 +676,9 @@ echo hash.hmac_sha256('key', 'hello')
 9307b3b915efb5171ff14d8cb55fbcc798c6c0ef1456d66ded1a6aa723a58b7b
 ```
 
-Each function takes an optional last argument, `as_bytes`. Pass `true` to
-get raw `bytes` instead of a hex string.
+Each function takes an optional argument after the data, `as_bytes`. Pass
+`true` to get raw `bytes` instead of a hex string. `blake2b512()` also takes the
+length of the digest in bytes after it, such as `blake2b512('hello', false, 32)`.
 
 The available algorithms are md2, md4, md5, sha1, sha224, sha256, sha384,
 sha512, the sha3 family, shake128 and shake256, blake2b512, blake2s256,
