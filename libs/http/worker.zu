@@ -112,8 +112,10 @@ def _build(setup, options, halt, relay, inbox) {
  * @param Channel ready: told once `setup` has run, with whether there
  *    are any routes for transfers
  * @param Channel transfers: where connections go for a transfer
- * @param number transfer_limit: how many may wait there, or `0` to serve
- *    them here
+ * @param Channel places: holds a message for each transfer that's running
+ *    or waiting
+ * @param number transfer_limit: how many of those there can be, or `0` to
+ *    serve them here
  */
 def worker_main(
   connections,
@@ -124,12 +126,13 @@ def worker_main(
   inbox,
   ready,
   transfers,
+  places,
   transfer_limit,
 ) {
   var instance = _build(setup, options, halt, relay, inbox)
 
   if transfer_limit > 0 {
-    instance.send_transfers_to(transfers, transfer_limit)
+    instance.send_transfers_to(transfers, places, transfer_limit)
   }
 
   var loop = ConnectionLoop(
@@ -185,6 +188,7 @@ def _take(loop, client) {
  *    once there won't be any more
  * @param Channel connections: where a connection goes when its transfer
  *    is over
+ * @param Channel places: gives up a message for each transfer that's over
  * @param Channel halt: closed when the server is stopped
  * @param function(1) setup: called once with this isolate's server
  * @param dict options
@@ -197,6 +201,7 @@ def _take(loop, client) {
 def transfer_main(
   transfers,
   connections,
+  places,
   halt,
   setup,
   options,
@@ -208,7 +213,7 @@ def transfer_main(
 
   catch {
     instance = _build(setup, options, halt, relay, nil)
-    instance.send_back_to(connections)
+    instance.send_back_to(connections, places)
   } as error
 
   started.send(error == nil)
@@ -608,6 +613,7 @@ def serve(setup, options: ?dict) {
   var ready = isolate.channel()
   var started = isolate.channel()
   var away = isolate.channel()
+  var places = isolate.channel()
   var inboxes = []
 
   iter var i = 0; i < workers; i++ {
@@ -621,6 +627,7 @@ def serve(setup, options: ?dict) {
       transfer_main,
       away,
       connections,
+      places,
       halt,
       setup,
       settings,
@@ -643,7 +650,8 @@ def serve(setup, options: ?dict) {
         inboxes[i],
         ready,
         away,
-        most > 0 ? queued : 0,
+        places,
+        most > 0 ? most + queued : 0,
       ),
     )
   }

@@ -290,6 +290,10 @@ class HttpServer {
   var _transfers
   var _transfer_limit = 0
 
+  # Holds a message for each transfer that's running or waiting in other
+  # isolates.
+  var _transfer_places
+
   # In an isolate that serves transfers, where their connections go
   # afterwards.
   var _way_back
@@ -1409,15 +1413,18 @@ class HttpServer {
   }
 
   /**
-   * Sends transfers to `channel`, for other isolates to serve, and lets
-   * up to `limit` of them wait there.
+   * Sends transfers to `channel`, for other isolates to serve, with up to
+   * `limit` of them running or waiting at once.
    *
    * @internal Called by `http.serve()`.
    * @param isolate.Channel channel
+   * @param isolate.Channel places: shared by all the isolates of the server,
+   *    with a message in it for each transfer that's running or waiting
    * @param number limit
    */
-  send_transfers_to(channel, limit: number) {
+  send_transfers_to(channel, places, limit: number) {
     self._transfers = channel
+    self._transfer_places = places
     self._transfer_limit = limit
   }
 
@@ -1427,9 +1434,11 @@ class HttpServer {
    *
    * @internal Called by `http.serve()`.
    * @param isolate.Channel channel: where connections go afterwards
+   * @param isolate.Channel places: the ones given to `send_transfers_to()`
    */
-  send_back_to(channel) {
+  send_back_to(channel, places) {
     self._way_back = channel
+    self._transfer_places = places
   }
 
   /**
@@ -1442,12 +1451,13 @@ class HttpServer {
   }
 
   /**
-   * Whether another transfer may wait to be served by another isolate.
+   * Whether another isolate can take one more transfer, to serve now or
+   * when its turn comes.
    *
    * @returns bool
    */
   has_transfer_room() {
-    return self._transfers.length() < self._transfer_limit
+    return self._transfer_places.length() < self._transfer_limit
   }
 
   /**
@@ -1463,6 +1473,8 @@ class HttpServer {
    */
   send_away(connection, served: number, session, request) {
     var parcel
+
+    self._transfer_places.send(true)
 
     catch {
       var state = session == nil ? nil : session.pack()
@@ -1480,6 +1492,7 @@ class HttpServer {
     } as error
 
     if error {
+      self._transfer_places.try_recv()
       self._report(error, nil)
 
       # The socket is in the parcel by now, if there is one.
@@ -1515,6 +1528,10 @@ class HttpServer {
     if error {
       self._report(error, connection)
     }
+
+    # Before the connection goes back, which may ask for another transfer
+    # at once.
+    self._transfer_places.try_recv()
 
     if back == nil {
       self.finish_connection(connection)
