@@ -365,6 +365,19 @@ opt-level = 3
 [profile.dev.package.libbz2-rs-sys]
 opt-level = 3
 
+# Cranelift and its register allocator. They compile hot functions in the
+# background for as long as a program runs, which at debug opt-level keeps
+# every core busy. Their debug assertions and the verifier stay on.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+# SHA-256 and SHA-512, for CPUs that have no instructions for them.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [features]
 opcode-profile = []
 ast-log = []

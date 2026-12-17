@@ -1,6 +1,8 @@
 # A program can reach its end while the JIT still has functions to compile in
 # the background. It has to exit normally then, whatever the compile workers
-# are doing. Each run below gets 600 functions hot just before it ends.
+# are doing. Each run below gets 600 functions hot just before it ends. Half
+# of them go on for a little longer, since how far the workers are by the end
+# depends on the build and on the compiler.
 
 import os
 
@@ -18,12 +20,20 @@ for i in 0..functions {
   source += '  f${i},\n'
 }
 
-source += ']\n\nfor round in 0..1000 {\n  for f in all {\n    f(round)\n  }\n}\n'
+source += ']\n\n'
 
 var folder = os.create_temp_dir('zuri-jit-exit-')
-var path = os.join_paths(folder, 'hot.zu')
+var paths = []
 
-file(path, 'w').write(source)
+for rounds in [300, 500] {
+  var path = os.join_paths(folder, 'hot-${rounds}.zu')
+
+  file(path, 'w').write(
+    source +
+        'for round in 0..${rounds} {\n  for f in all {\n    f(round)\n  }\n}\n',
+  )
+  paths.append(path)
+}
 
 var codes = []
 
@@ -34,7 +44,7 @@ for i in 0..(runs / 4) {
     started.append(
       os.spawn(
         os.exe_path,
-        ['run', path],
+        ['run', paths[j % paths.length()]],
         { stdout: 'inherit', stderr: 'inherit' },
       ),
     )
