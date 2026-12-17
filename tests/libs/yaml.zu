@@ -8,6 +8,7 @@
  *   - Anchors, aliases, and merge keys
  *   - Explicit tags
  *   - Multi-document streams
+ *   - Lines of values (parse_with_lines)
  *   - Emitter output (dump / dump_all)
  *   - Round-trip fidelity (parse → dump → parse)
  *   - Error cases (YamlError raised for malformed input)
@@ -1493,6 +1494,207 @@ _ok(
   'an explicit indentation at the start of a document',
   yaml.parse('--- |2\n' + '    one\n' + '  two\n'),
   '  one\ntwo\n',
+)
+
+# ===========================================================================
+# Lines of values
+# ===========================================================================
+
+_begin('Lines of values')
+
+# The lines of some values in a text.
+def _lines(text, paths) {
+  var found = yaml.parse_with_lines(text)
+
+  _ok('the same value as parse()', found.value, yaml.parse(text))
+
+  return paths.map(@(path) => found.line_of(path))
+}
+
+_ok(
+  'mappings and sequences',
+  _lines(
+    '# A comment\n\nlabels:\n' +
+        '  - name: bug\n' +
+        '    color: red\n\n' +
+        '  # Another one\n' +
+        '  -\n' +
+        '    name: docs\n' +
+        'rules:\n' +
+        '- name: main\n' +
+        '  who:\n' +
+        '  - ada\n' +
+        '  - ben\n' +
+        'last:\n',
+    [
+      [],
+      ['labels'],
+      ['labels', 0],
+      ['labels', 0, 'color'],
+      ['labels', 1],
+      ['labels', 1, 'name'],
+      ['rules', 0, 'who'],
+      ['rules', 0, 'who', 1],
+      ['last'],
+    ],
+  ),
+  [3, 3, 4, 5, 8, 9, 12, 14, 15],
+)
+
+_ok(
+  'flow collections over several lines',
+  _lines(
+    'labels: [\n' +
+        '  { name: bug, color: red },\n' +
+        '  { name: docs,\n' +
+        '    color: 1 },\n' +
+        '  size: 10,\n' +
+        ']\n' +
+        'merging: {\n' +
+        '  auto: yes please,\n' +
+        '  methods: [merge]\n' +
+        '}\n',
+    [
+      ['labels', 0, 'color'],
+      ['labels', 1],
+      ['labels', 1, 'color'],
+      ['labels', 2, 'size'],
+      ['merging', 'auto'],
+      ['merging', 'methods', 0],
+    ],
+  ),
+  [2, 3, 4, 5, 8, 9],
+)
+
+_ok(
+  'after text over several lines',
+  _lines(
+    'a: some text\n  that goes on here\n' +
+        "b: 'x\n  y: z\n  '\n" +
+        'c: |\n  one\n\n  d: two\n' +
+        'd: 1\n' +
+        '? e\n' +
+        ': 2\n' +
+        '"f g": 3\n',
+    [
+      ['b'],
+      ['c'],
+      ['d'],
+      ['e'],
+      ['f g'],
+    ],
+  ),
+  [3, 6, 10, 11, 13],
+)
+
+_ok(
+  'anchors, aliases and merged keys',
+  _lines(
+    'base: &base\n' +
+        '  color: red\n' +
+        '  size: { wide: 1 }\n' +
+        'other: &other\n' +
+        '  font: mono\n' +
+        'one:\n' +
+        '  <<: *base\n' +
+        '  color: blue\n' +
+        'two: *base\n' +
+        'three:\n' +
+        '  <<: [*base, *other]\n',
+    [
+      ['one', 'color'],
+      ['one', 'size', 'wide'],
+      ['two'],
+      ['two', 'color'],
+      ['three', 'size'],
+      ['three', 'font'],
+    ],
+  ),
+  [8, 3, 9, 2, 3, 5],
+)
+
+_ok(
+  'values that do not exist have the line of the closest one',
+  _lines('a:\n  b:\n    - c: 1\n', [
+    ['x'],
+    ['a', 'x'],
+    ['a', 'b', 4, 'c'],
+    ['a', 'b', 0, 'c', 'x'],
+  ]),
+  [1, 1, 2, 3],
+)
+
+_ok(
+  'documents without collections',
+  [
+    _lines('', [
+      [],
+      ['a'],
+    ]),
+    _lines('\n\ntext\n', [
+      [],
+      ['a'],
+    ]),
+    _lines('---\n# Nothing\n- 1\n---\nb: 2\n', [
+      [0],
+    ]),
+  ],
+  [
+    [1, 1],
+    [3, 3],
+    [3],
+  ],
+)
+
+_ok(
+  'keys that are defined again',
+  yaml
+      .parse_with_lines(
+        'a: 1\n' +
+            'b:\n' +
+            '  - c: 1\n' +
+            '    d: 2\n' +
+            '    c: 3\n' +
+            'a: 4\n' +
+            'e: { f: 1,\n' +
+            '  f: 2 }\n',
+      )
+      .repeated,
+  [
+    {
+      path: ['b', 0, 'c'],
+      name: 'c',
+      line: 5,
+    },
+    {
+      path: ['a'],
+      name: 'a',
+      line: 6,
+    },
+    {
+      path: ['e', 'f'],
+      name: 'f',
+      line: 8,
+    },
+  ],
+)
+
+_ok(
+  'a merged key that is replaced is not defined again',
+  yaml
+      .parse_with_lines(
+        'a: &a { b: 1 }\nc:\n  <<: *a\n  b: 2\nd:\n  b: 3\n  <<: *a\n',
+      )
+      .repeated,
+  [],
+)
+
+_ok(
+  'Windows line breaks',
+  _lines('a: 1\r\nb:\r\n  - 2\r\n', [
+    ['b', 0],
+  ]),
+  [3],
 )
 
 # ===========================================================================

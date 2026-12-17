@@ -61,6 +61,23 @@ echo yaml.parse('name: zuri\ntags:\n  - fast\n  - small')
 Anchors, aliases, tags, documents with several parts and block scalars are
 all supported.
 
+`parse_with_lines()` also tells on which line each value is, for pointing to a
+mistake in a file:
+
+```zuri
+import yaml
+
+var found = yaml.parse_with_lines('name: zuri\ntags:\n  - fast\n  - small')
+
+echo found.value.tags[1]
+echo found.line_of(['tags', 1])
+```
+
+```console
+small
+4
+```
+
 ### `toml`
 
 ```zuri

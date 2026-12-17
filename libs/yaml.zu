@@ -101,6 +101,20 @@
  * yaml.dump_file('out.yaml', data)
  * ```
  *
+ * ## Lines of values
+ *
+ * `parse_with_lines()` also tells where each value is, so that a program can
+ * point to the line with a mistake in someone's file:
+ *
+ * ```zuri
+ * import yaml
+ *
+ * var found = yaml.parse_with_lines('name: web\nports:\n  - 80\n  - none\n')
+ *
+ * echo found.value.ports[1]         # none
+ * echo found.line_of(['ports', 1])  # 4
+ * ```
+ *
  * @copyright 2026, Richard Ore and The Zuri Contributors
  */
 
@@ -543,8 +557,57 @@ class _Parser {
   var _flow_depth = 0 # how many nested flow collections we are inside
   var _is_entry = false # whether the node is an entry of a flow sequence
 
-  @new(source) {
+  # The rest is only used if the lines of values are wanted.
+  var _has_lines = false
+  var _inside = nil # the entries of the last node, as in `_keep()`
+  var _anchor_lines = {} # name → entries of the node
+  var _path = [] # keys and positions that lead to the current node
+  var _first = 1 # the line where the document starts
+  var _repeated = [] # keys that are defined again
+
+  @new(source, has_lines) {
     self._sc = _Scanner(source)
+    self._has_lines = has_lines == true
+  }
+
+  # Parse a single document and return it with the lines of its values.
+  parse_with_lines() {
+    var value = self.parse_one()
+
+    return Document(value, self._first, self._inside, self._repeated)
+  }
+
+  # Remember the line of an entry, and the entries of its value. `lines` is nil
+  # if nobody asked for lines.
+  _keep(lines, key, line) {
+    if lines != nil {
+      lines[key] = { line, lines: self._inside }
+    }
+  }
+
+  # Parse the value of an entry. `key` is its key or its position.
+  _parse_entry(key, indent, in_flow) {
+    if !self._has_lines {
+      return self._parse_node(indent, in_flow)
+    }
+
+    self._path.append(key)
+    var val = self._parse_node(indent, in_flow)
+    self._path.pop()
+    return val
+  }
+
+  # Remember a key that the same mapping already has. A merged key isn't one.
+  _note_repeated(lines, key, line) {
+    if lines != nil and
+        lines.contains(key) and
+        !lines[key].get('is_merged', false) {
+      self._repeated.append({
+        path: self._path + [key],
+        name: key,
+        line,
+      })
+    }
   }
 
   # Raise a YamlError at the current scanner position.
@@ -713,6 +776,7 @@ class _Parser {
       return nil
     }
 
+    self._first = self._sc.line()
     return self._parse_node(0, false)
   }
 
@@ -724,6 +788,7 @@ class _Parser {
   # `indent`  : the minimum column indent for block content.
   # `in_flow` : whether we are inside a flow collection.
   _parse_node(indent, in_flow) {
+    self._inside = nil
     self._skip_ws_and_comments()
     if self._sc.at_end() {
       return nil
@@ -753,6 +818,7 @@ class _Parser {
       var alias_val = self._parse_alias()
       if anchor != nil {
         self._anchors[anchor] = alias_val
+        self._anchor_lines[anchor] = self._inside
       }
       return alias_val
     }
@@ -761,6 +827,7 @@ class _Parser {
 
     if anchor != nil {
       self._anchors[anchor] = val
+      self._anchor_lines[anchor] = self._inside
     }
     return val
   }
@@ -936,6 +1003,7 @@ class _Parser {
     if !self._anchors.contains(name) {
       self._error('undefined alias: *' + name)
     }
+    self._inside = self._anchor_lines.get(name, nil)
     return self._anchors[name]
   }
 
@@ -1423,6 +1491,7 @@ class _Parser {
   # Parse a block sequence (list of '- item' entries).
   _parse_block_sequence(indent, tag) {
     var items = []
+    var lines = self._has_lines ? {} : nil
     var seq_indent = self._sc.col() - 1 # 0-based column of the first '-'
 
     while !self._sc.at_end() {
@@ -1446,6 +1515,10 @@ class _Parser {
         break
       }
 
+      var line = self._sc.line()
+      var position = items.length()
+
+      self._inside = nil
       self._sc.advance() # '-'
       self._sc.skip_inline_ws()
 
@@ -1460,21 +1533,23 @@ class _Parser {
         } else {
           var next_col = self._sc.col() - 1
           if next_col > seq_indent {
-            var item = self._parse_node(seq_indent + 1, false)
-            items.append(item)
+            items.append(self._parse_entry(position, seq_indent + 1, false))
           } else {
             items.append(nil)
           }
         }
       } else {
-        items.append(self._parse_node(seq_indent + 1, false))
+        items.append(self._parse_entry(position, seq_indent + 1, false))
       }
+
+      self._keep(lines, position, line)
 
       # Consume trailing whitespace/comments on the value line.
       self._sc.skip_inline_ws()
       self._sc.consume_newline()
     }
 
+    self._inside = lines
     return items
   }
 
@@ -1491,6 +1566,7 @@ class _Parser {
   _parse_block_mapping(indent, tag) {
     var map = {}
     var key_order = [] # preserve insertion order
+    var lines = self._has_lines ? {} : nil
     var map_indent = self._sc.col() - 1
 
     while !self._sc.at_end() {
@@ -1518,6 +1594,7 @@ class _Parser {
 
       var key
       var val
+      var line = self._sc.line()
 
       # Complex key: '? key\n: value'
       if self._sc.peek() == '?' and
@@ -1548,6 +1625,10 @@ class _Parser {
       # A comment isn't a value.
       self._sc.skip_inline_ws()
 
+      var key_str = is_string(key) ? key : key.to_string()
+
+      self._inside = nil
+
       # Value on the same line or next indented block.
       if self._sc.peek() == '\n' or self._sc.at_end() {
         self._sc.consume_newline()
@@ -1558,30 +1639,34 @@ class _Parser {
         # counts as part of their indentation.
         var next_col = self._sc.col() - 1
         if next_col > map_indent {
-          val = self._parse_node(map_indent + 1, false)
+          val = self._parse_entry(key_str, map_indent + 1, false)
         } else if next_col == map_indent and self._at_entry() {
+          self._path.append(key_str)
           val = self._parse_block_sequence(map_indent, nil)
+          self._path.pop()
         } else {
           val = nil
         }
       } else {
-        val = self._parse_node(map_indent + 1, false)
+        val = self._parse_entry(key_str, map_indent + 1, false)
         self._sc.skip_inline_ws()
         self._sc.consume_newline()
       }
 
       # Merge key: <<: *anchor merges a referenced mapping.
-      var key_str = is_string(key) ? key : key.to_string()
       if key_str == '<<' {
-        self._apply_merge(map, key_order, val)
+        self._apply_merge(map, key_order, val, lines, self._inside)
       } else {
         if !map.contains(key_str) {
           key_order.append(key_str)
         }
         map[key_str] = val
+        self._note_repeated(lines, key_str, line)
+        self._keep(lines, key_str, line)
       }
     }
 
+    self._inside = lines
     return map
   }
 
@@ -1623,18 +1708,32 @@ class _Parser {
   }
 
   # Apply a merge key value (a single mapping or list of mappings) into `map`.
-  _apply_merge(map, key_order, val) {
+  # `lines` and `inside` are the entries of `map` and `val`, or nil.
+  _apply_merge(map, key_order, val, lines, inside) {
     if is_dict(val) {
       for k, v in val {
         if !map.contains(k) {
           map[k] = v
           key_order.append(k)
+          if lines != nil and inside != nil and inside.contains(k) {
+            lines[k] = {
+              line: inside[k].line,
+              lines: inside[k].lines,
+              is_merged: true,
+            }
+          }
         }
       }
     } else if is_list(val) {
-      for item in val {
+      for position, item in val {
         if is_dict(item) {
-          self._apply_merge(map, key_order, item)
+          self._apply_merge(
+            map,
+            key_order,
+            item,
+            lines,
+            inside == nil ? nil : inside[position].lines,
+          )
         }
       }
     }
@@ -1649,6 +1748,7 @@ class _Parser {
     self._sc.advance() # '['
     self._flow_depth++
     var items = []
+    var lines = self._has_lines ? {} : nil
 
     self._skip_ws_and_comments()
 
@@ -1659,7 +1759,10 @@ class _Parser {
         continue
       }
 
-      items.append(self._parse_flow_entry())
+      var line = self._sc.line()
+
+      items.append(self._parse_flow_entry(items.length()))
+      self._keep(lines, items.length() - 1, line)
       self._skip_ws_and_comments()
 
       if self._sc.peek() == ',' {
@@ -1673,16 +1776,18 @@ class _Parser {
     }
     self._sc.advance() # ']'
     self._flow_depth--
+    self._inside = lines
     return items
   }
 
   # Parse an entry of a flow sequence. One that's written `key: value` is a
   # mapping with a single key.
-  _parse_flow_entry() {
+  _parse_flow_entry(position) {
     var was_entry = self._is_entry
+    var line = self._sc.line()
 
     self._is_entry = true
-    var entry = self._parse_node(0, true)
+    var entry = self._parse_entry(position, 0, true)
     self._is_entry = false
     self._skip_ws_and_comments()
 
@@ -1692,14 +1797,17 @@ class _Parser {
 
       var key = is_string(entry) ? entry : entry.to_string()
       var map = {}
-      var value = self._parse_node(0, true)
+      var lines = self._has_lines ? {} : nil
+      var value = self._parse_entry(key, 0, true)
 
       if key == '<<' {
-        self._apply_merge(map, [], value)
+        self._apply_merge(map, [], value, lines, self._inside)
       } else {
         map[key] = value
+        self._keep(lines, key, line)
       }
 
+      self._inside = lines
       entry = map
     }
 
@@ -1715,6 +1823,7 @@ class _Parser {
     self._flow_depth++
     self._is_entry = false
     var map = {}
+    var lines = self._has_lines ? {} : nil
 
     self._skip_ws_and_comments()
 
@@ -1726,24 +1835,30 @@ class _Parser {
       }
 
       # Key.
+      var line = self._sc.line()
       var key = self._parse_flow_key()
       self._skip_ws_and_comments()
 
+      var key_str = is_string(key) ? key : key.to_string()
       var val = nil
+
+      self._inside = nil
+
       if self._sc.peek() == ':' {
         self._sc.advance()
         self._skip_ws_and_comments()
-        val = self._parse_node(0, true)
+        val = self._parse_entry(key_str, 0, true)
       }
 
       self._skip_ws_and_comments()
 
-      var key_str = is_string(key) ? key : key.to_string()
       if key_str == '<<' {
         var key_order = map.keys()
-        self._apply_merge(map, key_order, val)
+        self._apply_merge(map, key_order, val, lines, self._inside)
       } else {
         map[key_str] = val
+        self._note_repeated(lines, key_str, line)
+        self._keep(lines, key_str, line)
       }
 
       if self._sc.peek() == ',' {
@@ -1758,6 +1873,7 @@ class _Parser {
     self._sc.advance() # '}'
     self._flow_depth--
     self._is_entry = was_entry
+    self._inside = lines
     return map
   }
 
@@ -2376,6 +2492,96 @@ def parse(text: string) {
   text = _strip_bom_and_normalise(text)
   var p = _Parser(text)
   return p.parse_one()
+}
+
+/**
+ * A document with the lines of its values, from `parse_with_lines()`.
+ */
+class Document {
+
+  /**
+   * The value, the same as from `parse()`.
+   * @type any
+   */
+  var value
+
+  /**
+   * The keys that a mapping has more than once, each with its `path`, its
+   * `name` and the `line` where it's defined again. The last definition is the
+   * one in `value`.
+   * @type list
+   */
+  var repeated = []
+
+  var _first
+  var _lines
+
+  @new(value, first, lines, repeated) {
+    self.value = value
+    self.repeated = repeated
+    self._first = first
+    self._lines = lines
+  }
+
+  /**
+   * Finds the line of a value: where its key is, or its entry in a sequence.
+   * A value that was merged with `<<` or repeated with an alias is where it's
+   * written in the file.
+   *
+   * ```zuri
+   * import yaml
+   *
+   * var found = yaml.parse_with_lines('jobs:\n  test:\n    steps:\n      - run: make\n')
+   *
+   * echo found.line_of(['jobs', 'test'])                     # 2
+   * echo found.line_of(['jobs', 'test', 'steps', 0, 'run'])  # 4
+   * echo found.line_of(['jobs', 'test', 'timeout'])          # 2, the closest
+   * ```
+   *
+   * @param list path The keys and the positions in sequences that lead to the
+   *    value, the first one at the top of the document.
+   * @return number The line, starting at 1. If the value doesn't exist, it's
+   *    the line of the closest one around it that does.
+   */
+  line_of(path: list) {
+    var line = self._first
+    var lines = self._lines
+
+    for key in path {
+      if lines == nil or !lines.contains(key) {
+        break
+      }
+
+      line = lines[key].line
+      lines = lines[key].lines
+    }
+
+    return line
+  }
+}
+
+/**
+ * Parses a YAML string like `parse()`, and keeps the lines of the values. Use
+ * it to tell people where a mistake in their file is.
+ *
+ * ```zuri
+ * import yaml
+ *
+ * var found = yaml.parse_with_lines('color: red\nsize: 10\ncolor: blue\n')
+ *
+ * echo found.value             # {color: blue, size: 10}
+ * echo found.line_of(['size']) # 2
+ * echo found.repeated          # [{path: [color], name: color, line: 3}]
+ * ```
+ *
+ * @param string text The YAML text to parse.
+ * @return Document The first (or only) document.
+ * @throws YamlError On any YAML syntax or structural error.
+ */
+def parse_with_lines(text: string) {
+  text = _strip_bom_and_normalise(text)
+  var p = _Parser(text, true)
+  return p.parse_with_lines()
 }
 
 /**
