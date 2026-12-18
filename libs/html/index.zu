@@ -7,7 +7,8 @@
  * You can parse a page, walk through it, query it with CSS selectors,
  * change it, and write it out again. Nothing here fetches anything over
  * the network or runs any scripts. The content of a `<script>` element
- * is just text.
+ * is just text. The same tree also holds XML documents, as described in
+ * "XML documents" below.
  *
  * ### A first example
  *
@@ -113,10 +114,12 @@
  *
  * ### Character encoding
  *
- * The input is UTF-8 text that has already been decoded, which a Zuri
- * string always is. There's no character set detection, no byte order
- * mark handling and no `<meta charset>` processing. If you're reading
- * bytes from a socket, decode them before passing them here.
+ * An HTML document is parsed from text that has already been decoded,
+ * which a Zuri string always is. There's no character set detection, no
+ * byte order mark handling and no `<meta charset>` processing. If you're
+ * reading bytes from a socket, decode them before passing them here. An
+ * XML document can be given as bytes instead, and its encoding is found
+ * the way XML specifies.
  *
  * ### Parse errors
  *
@@ -134,6 +137,40 @@
  * Each entry has the standard's own name for the error, so you can look
  * it up, along with the line and column where it was found.
  *
+ * ### XML documents
+ *
+ * Pass `{ xml: true }` to `parse()`, `parse_file()` or
+ * `parse_fragment()` to read XML instead of HTML. You get the same kind
+ * of tree, built the way a browser's `DOMParser` builds an
+ * `application/xml` document: names keep their case, `<item/>` is an
+ * empty element, CDATA sections and processing instructions are nodes of
+ * their own, and namespaces are resolved.
+ *
+ * ```zuri
+ * import html
+ *
+ * var feed = html.parse('<feed xmlns="http://www.w3.org/2005/Atom">' +
+ *     '<entry><title>First</title></entry></feed>', { xml: true })
+ *
+ * echo feed.query_selector('entry > title').text_content()   # First
+ * echo feed.document_element().namespace   # http://www.w3.org/2005/Atom
+ * echo feed.content_type()   # application/xml
+ * ```
+ *
+ * XML has fatal errors, unlike HTML. A document that isn't well-formed
+ * raises an `XmlError` with the line and column of the problem. The
+ * source can be bytes as well as a string, and the encoding is found
+ * from the byte order mark or the encoding declaration.
+ *
+ * Every node of an XML document is written out as XML, so `outer_html()`
+ * gives `<item/>` for an empty element and declares the namespaces it
+ * needs. `format()` and `minify()` take `{ xml: true }` too. Selectors
+ * match names with their case kept, and a type selector such as `title`
+ * matches the local name in any namespace.
+ *
+ * {html.xml} covers the rest: the document type declaration, entities
+ * and their limits, and the encodings that can be read.
+ *
  * @copyright 2026, Richard Ore and The Zuri Contributors
  */
 
@@ -144,6 +181,7 @@ import @.tokenizer { Token, ParseError, Tokenizer, tokenize }
 import @.parser { TreeBuilder, parse, parse_file, parse_fragment }
 import @.entities { encode, decode, escape_text, escape_attribute }
 import @.serialize { minify, format }
+import @.xml { XmlError }
 
 import @.entities
 import @.selector
@@ -152,3 +190,4 @@ import @.tokenizer
 import @.parser
 import @.elements
 import @.namespaces
+import @.xml

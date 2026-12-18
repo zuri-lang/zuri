@@ -36,6 +36,7 @@ import @.namespaces { * }
 import .entities
 import .selector
 import .parser
+import .xml
 
 /**
  * Node type of an `Element`.
@@ -46,6 +47,17 @@ var NODE_ELEMENT = 1
  * Node type of a `Text` node.
  */
 var NODE_TEXT = 3
+
+/**
+ * Node type of a `CDATASection`, which only an XML document has.
+ */
+var NODE_CDATA_SECTION = 4
+
+/**
+ * Node type of a `ProcessingInstruction`, which only an XML document
+ * has.
+ */
+var NODE_PROCESSING_INSTRUCTION = 7
 
 /**
  * Node type of a `Comment`.
@@ -176,6 +188,18 @@ class Node {
   var children = []
 
   /**
+   * `true` for a node of an XML document, and `false` for a node of an
+   * HTML document.
+   *
+   * The XML parser sets it on every node it creates. A node inserted
+   * into another one takes that node's value, and so does everything
+   * under it. The value decides how the node is serialized, and whether
+   * names keep their case: an XML document is case-sensitive
+   * throughout, even for elements in the HTML namespace.
+   */
+  var xml = false
+
+  /**
    * @param number node_type
    * @constructor
    */
@@ -209,6 +233,24 @@ class Node {
    */
   is_comment() {
     return self.node_type == NODE_COMMENT
+  }
+
+  /**
+   * True when this node is a `CDATASection`.
+   *
+   * @returns bool
+   */
+  is_cdata_section() {
+    return self.node_type == NODE_CDATA_SECTION
+  }
+
+  /**
+   * True when this node is a `ProcessingInstruction`.
+   *
+   * @returns bool
+   */
+  is_processing_instruction() {
+    return self.node_type == NODE_PROCESSING_INSTRUCTION
   }
 
   /**
@@ -497,6 +539,10 @@ class Node {
     self._check_insertable(node)
     node.detach()
 
+    if node.xml != self.xml {
+      _adopt(node, self.xml)
+    }
+
     self.children.append(node)
     node.parent_node = self
 
@@ -529,6 +575,10 @@ class Node {
 
     if at < 0 or id(reference.parent_node) != id(self) {
       raise HierarchyError('the reference node is not a child of this node')
+    }
+
+    if node.xml != self.xml {
+      _adopt(node, self.xml)
     }
 
     self.children.insert(node, at)
@@ -577,6 +627,10 @@ class Node {
 
     self._check_insertable(replacement)
     replacement.detach()
+
+    if replacement.xml != self.xml {
+      _adopt(replacement, self.xml)
+    }
 
     var at = existing.index_in_parent()
 
@@ -630,8 +684,9 @@ class Node {
   }
 
   /**
-   * The text of every `Text` node under this one, joined together in
-   * document order. Comments and doctypes don't contribute anything.
+   * The text of every `Text` and `CDATASection` node under this one,
+   * joined together in document order. Comments, processing
+   * instructions and doctypes don't contribute anything.
    *
    * `Text` and `Comment` override this to return their own data.
    *
@@ -645,7 +700,7 @@ class Node {
     var parts = []
 
     for node in self.descendants() {
-      if node.is_text() {
+      if node.is_text() or node.is_cdata_section() {
         parts.append(node.data)
       }
     }
@@ -675,10 +730,22 @@ class Node {
    * The markup of this node's children, serialized the way the HTML
    * fragment serialization algorithm specifies.
    *
+   * The children of a node of an XML document are written as XML
+   * instead. Each child declares the namespaces it uses, so the result
+   * reads correctly on its own.
+   *
    * @returns string
    */
   inner_html() {
     var out = []
+
+    if self.xml {
+      for child in self.children {
+        xml.serialize_into(child, out)
+      }
+
+      return ''.join(out)
+    }
 
     for child in self.children {
       child.serialize_into(out)
@@ -700,11 +767,17 @@ class Node {
    * Nothing is run and nothing is fetched. The content of a `<script>`
    * element becomes an ordinary text node.
    *
+   * On a node of an XML document, _source_ is read as XML, with the
+   * namespace prefixes that are declared on this node and its ancestors
+   * available to it.
+   *
    * @param string source
    * @returns Node
+   * @throws XmlError on a node of an XML document, when _source_ isn't
+   *   well-formed.
    */
   set_inner_html(source: string) {
-    var fragment = parser.parse_fragment(source, self)
+    var fragment = _parse_inside(self, source, self)
     self.clear_children()
 
     # Copied out first: appending re-parents each child, which mutates
@@ -720,13 +793,20 @@ class Node {
    * The markup of this node, including its own tags.
    *
    * For a `Document`, this is the whole document. For a `Text` node,
-   * it's the escaped text, and for a `Comment`, it's `<!--...-->`.
+   * it's the escaped text, and for a `Comment`, it's `<!--...-->`. A
+   * node of an XML document is written as XML.
    *
    * @returns string
    */
   outer_html() {
     var out = []
-    self.serialize_into(out)
+
+    if self.xml {
+      xml.serialize_into(self, out)
+    } else {
+      self.serialize_into(out)
+    }
+
     return ''.join(out)
   }
 
@@ -742,6 +822,8 @@ class Node {
    * @returns list
    * @throws HierarchyError when this node has no parent, since there
    *   would be nowhere to put the result.
+   * @throws XmlError on a node of an XML document, when _source_ isn't
+   *   well-formed.
    */
   set_outer_html(source: string) {
     var host = self.parent_node
@@ -754,10 +836,10 @@ class Node {
     # replacing one of its children parses against `<html>` instead.
     var context = host
     if host.is_document() {
-      context = Element('html')
+      context = host.xml ? nil : Element('html')
     }
 
-    var fragment = parser.parse_fragment(source, context)
+    var fragment = _parse_inside(host, source, context)
     var inserted = fragment.children.clone()
 
     for node in inserted {
@@ -796,6 +878,7 @@ class Node {
    */
   clone_node(deep: ?bool) {
     var copy = self._clone_self()
+    copy.xml = self.xml
 
     if deep == true {
       for child in self.children {
@@ -900,8 +983,10 @@ class Node {
    * Every element beneath this node whose tag name is _name_, in
    * document order.
    *
-   * The comparison folds ASCII case, so `'DIV'` and `'div'` find the
-   * same elements. Passing `'*'` returns every element.
+   * In an HTML document the comparison folds ASCII case, so `'DIV'` and
+   * `'div'` find the same elements. In an XML document _name_ has to
+   * match the tag name exactly, prefix included. Passing `'*'` returns
+   * every element.
    *
    * @param string name
    * @returns list
@@ -915,7 +1000,7 @@ class Node {
         continue
       }
 
-      if wanted == '*' or node.tag_name == wanted {
+      if name == '*' or node.tag_name == (node.xml ? name : wanted) {
         out.append(node)
       }
     }
@@ -1068,7 +1153,122 @@ class Text < Node {
 }
 
 /**
- * An HTML comment.
+ * A CDATA section, `<![CDATA[...]]>`, which only an XML document has.
+ *
+ * The text inside one is read as it's written, so `<` and `&`
+ * need no escaping there. A `CDATASection` is a kind of `Text`, as in
+ * the DOM, so `text_content()` includes it. `is_text()` is `false` for
+ * one, because `is_text()` compares the node type.
+ *
+ * ```zuri
+ * import html
+ *
+ * var doc = html.parse('<code><![CDATA[a < b]]></code>', { xml: true })
+ * var section = doc.document_element().first_child()
+ *
+ * echo section.is_cdata_section()   # true
+ * echo section.data                 # a < b
+ * ```
+ *
+ * @printable
+ */
+class CDATASection < Text {
+
+  /**
+   * @param string data
+   * @constructor
+   */
+  @new(data: string) {
+    parent(data)
+    self.node_type = NODE_CDATA_SECTION
+  }
+
+  /**
+   * @returns CDATASection
+   */
+  _clone_self() {
+    return CDATASection(self.data)
+  }
+}
+
+/**
+ * A processing instruction, such as
+ * `<?xml-stylesheet href="style.css"?>`, which only an XML document
+ * has.
+ *
+ * The XML declaration at the start of a document looks like one, but it
+ * isn't a node. The document keeps it in `xml_declaration`.
+ *
+ * @printable
+ */
+class ProcessingInstruction < Node {
+
+  /**
+   * The name right after `<?`, which says what the instruction is for.
+   */
+  var target = ''
+
+  /**
+   * Everything after the target and the white space that follows it,
+   * up to `?>`.
+   */
+  var data = ''
+
+  /**
+   * @param string target
+   * @param ?string data
+   * @constructor
+   */
+  @new(target: string, data: ?string) {
+    parent(NODE_PROCESSING_INSTRUCTION)
+    self.target = target
+    self.data = data == nil ? '' : data
+  }
+
+  /**
+   * The instruction's data, as in the DOM.
+   *
+   * @returns string
+   */
+  text_content() {
+    return self.data
+  }
+
+  /**
+   * Replaces the instruction's data with _value_.
+   *
+   * @param string value
+   * @returns ProcessingInstruction
+   */
+  set_text_content(value: string) {
+    self.data = value
+    return self
+  }
+
+  /**
+   * Writes the instruction the way the HTML serialization algorithm
+   * does, which ends it with `>`. In an XML document it ends with `?>`.
+   *
+   * @param list out
+   */
+  serialize_into(out: list) {
+    out.append('<?')
+    out.append(self.target)
+    out.append(' ')
+    out.append(self.data)
+    out.append('>')
+  }
+
+  /**
+   * @returns ProcessingInstruction
+   */
+  _clone_self() {
+    return ProcessingInstruction(self.target, self.data)
+  }
+}
+
+/**
+ * A comment, `<!--...-->`.
  *
  * @printable
  */
@@ -1136,7 +1336,8 @@ class DocumentType < Node {
 
   /**
    * The doctype's name, lowercased by the tokenizer. For any modern
-   * document this is `'html'`.
+   * document this is `'html'`. In an XML document it keeps its case, and
+   * it names the root element.
    */
   var name = ''
 
@@ -1153,13 +1354,30 @@ class DocumentType < Node {
   var system_id = ''
 
   /**
+   * The declarations between `[` and `]` in the doctype of an XML
+   * document, as they were written, or an empty string when
+   * there are none. They're written back out with the doctype, so a
+   * document that's read and written again keeps its entities and
+   * attribute defaults.
+   */
+  var internal_subset = ''
+
+  /**
    * @param string name
    * @param ?string public_id
    * @param ?string system_id
+   * @param ?string internal_subset
    * @constructor
    */
-  @new(name: string, public_id: ?string, system_id: ?string) {
+  @new(
+    name: string,
+    public_id: ?string,
+    system_id: ?string,
+    internal_subset: ?string,
+  ) {
     parent(NODE_DOCUMENT_TYPE)
+
+    self.internal_subset = internal_subset == nil ? '' : internal_subset
 
     self.name = name
     self.public_id = ''
@@ -1216,7 +1434,12 @@ class DocumentType < Node {
    * @returns DocumentType
    */
   _clone_self() {
-    return DocumentType(self.name, self.public_id, self.system_id)
+    return DocumentType(
+      self.name,
+      self.public_id,
+      self.system_id,
+      self.internal_subset,
+    )
   }
 }
 
@@ -1285,11 +1508,49 @@ class Document < Node {
   var errors = []
 
   /**
+   * The XML declaration an XML document started with, or `nil` when it
+   * had none, which is always the case for an HTML document.
+   *
+   * It's a dictionary with `version`, `encoding` and `standalone`.
+   * `version` is the string the declaration gave, such as `'1.0'`.
+   * `encoding` is the encoding name it gave, or `nil`. `standalone` is
+   * `true` for `standalone="yes"`, `false` for `standalone="no"` and
+   * `nil` when it isn't there. Serializing the document writes the
+   * declaration back with the same values.
+   */
+  var xml_declaration = nil
+
+  /**
+   * The entity references an XML document left out because their text
+   * wasn't read, in the order they appeared. General entities are listed
+   * by name, such as `'sender'`, and parameter entities in the
+   * internal subset as `'%name'`. It's always empty for an HTML
+   * document.
+   *
+   * XML lets a processor that doesn't read the external DTD skip these
+   * references, and asks it to tell you which ones it skipped. See
+   * {html.xml} for when a reference is skipped and when it raises an
+   * `XmlError`.
+   */
+  var skipped_entities = []
+
+  /**
    * @constructor
    */
   @new() {
     parent(NODE_DOCUMENT)
     self.errors = []
+    self.skipped_entities = []
+  }
+
+  /**
+   * `'application/xml'` for a document read with `{ xml: true }`, and
+   * `'text/html'` for any other.
+   *
+   * @returns string
+   */
+  content_type() {
+    return self.xml ? 'application/xml' : 'text/html'
   }
 
   /**
@@ -1397,9 +1658,9 @@ class Document < Node {
   }
 
   /**
-   * A copy of the document, carrying its quirks mode and parse errors
-   * across. As with any node the copy is shallow unless _deep_ is
-   * `true`.
+   * A copy of the document, carrying its quirks mode, parse errors, XML
+   * declaration and skipped entities across. As with any node the copy
+   * is shallow unless _deep_ is `true`.
    *
    * @returns Document
    */
@@ -1408,6 +1669,10 @@ class Document < Node {
 
     copy.mode = self.mode
     copy.errors = self.errors.clone()
+    copy.skipped_entities = self.skipped_entities.clone()
+    copy.xml_declaration = self.xml_declaration == nil
+        ? nil
+        : self.xml_declaration.clone()
 
     return copy
   }
@@ -1632,12 +1897,20 @@ class Element < Node {
    * written. SVG and MathML tag names keep the case the standard
    * gives them, which is why `foreignObject` reads back with its
    * capital `O`.
+   *
+   * In an XML document the tag name is the qualified name as it was
+   * written, prefix included, such as `xs:element`. `prefix()` and
+   * `local_name()` give you the two parts.
    */
   var tag_name = ''
 
   /**
-   * The namespace this element lives in: one of `HTML_NAMESPACE`,
-   * `SVG_NAMESPACE` or `MATHML_NAMESPACE`.
+   * The namespace this element lives in. In an HTML document that's one
+   * of `HTML_NAMESPACE`, `SVG_NAMESPACE` or `MATHML_NAMESPACE`.
+   *
+   * In an XML document it's the namespace URI that the element's prefix,
+   * or the default namespace, is bound to, or `nil` for an element in no
+   * namespace.
    *
    * Tag names are only unique within a namespace. `<a>` means a link
    * in HTML and an anchor in SVG, and matching on `tag_name` alone
@@ -1652,7 +1925,9 @@ class Element < Node {
    * Names are lowercase for HTML elements. Foreign elements keep the
    * adjusted names that the standard defines, so an SVG element can
    * have `viewBox` and `xlink:href` with their capitals and prefixes
-   * intact.
+   * intact. In an XML document names are kept as they were written,
+   * and namespace declarations such as `xmlns:xs` are
+   * attributes like any other.
    *
    * An attribute without a value, such as `<input disabled>`, has an
    * empty string as its value, never `nil`. Use `has_attribute()` to
@@ -1664,10 +1939,14 @@ class Element < Node {
   var attributes = {}
 
   /**
-   * Namespace URIs for the few attributes that have one, keyed by the
-   * same qualified name used in `attributes`. `nil` until a
-   * namespaced attribute is actually seen, which for ordinary HTML is
-   * never.
+   * Namespace URIs for the attributes that have one, keyed by the same
+   * qualified name used in `attributes`. `nil` until a namespaced
+   * attribute is actually seen, which for ordinary HTML is never.
+   *
+   * In an XML document a prefixed attribute is in the namespace its
+   * prefix is bound to, and a namespace declaration is in
+   * `XMLNS_NAMESPACE`. An attribute without a prefix is in no
+   * namespace.
    */
   var attribute_namespaces = nil
 
@@ -1748,10 +2027,11 @@ class Element < Node {
    * The value of the attribute _name_, or `nil` when the element does
    * not carry it.
    *
-   * The lookup folds ASCII case for HTML elements, so
-   * `get_attribute('HREF')` and `get_attribute('href')` are the same
-   * question. For foreign elements the name is matched exactly,
-   * because SVG really does distinguish `viewBox` from `viewbox`.
+   * The lookup folds ASCII case for HTML elements of an HTML document,
+   * so `get_attribute('HREF')` and `get_attribute('href')` are the same
+   * question. For foreign elements and in an XML document the name is
+   * matched exactly, because SVG really does distinguish `viewBox` from
+   * `viewbox`.
    *
    * @param string name
    * @returns ?string
@@ -1827,7 +2107,10 @@ class Element < Node {
 
   /**
    * The namespace URI of the attribute _name_, or `nil` when it has
-   * none. Only foreign content produces namespaced attributes.
+   * none. In an HTML document only foreign content has namespaced
+   * attributes. In an XML document a prefixed attribute is in its
+   * prefix's namespace, and `xmlns` declarations are in
+   * `XMLNS_NAMESPACE`.
    *
    * @param string name
    * @returns ?string
@@ -1865,11 +2148,44 @@ class Element < Node {
    * @returns string
    */
   _attribute_key(name: string) {
-    if self.is_html() {
+    if self.is_html() and !self.xml {
       return name.lower()
     }
 
     return name
+  }
+
+  /**
+   * The namespace prefix of the element's name, such as `'xs'` for
+   * `xs:element`, or `nil` when the name has no prefix.
+   *
+   * Only an element of an XML document can have a prefix. In an HTML
+   * document a colon is just part of the name, as in the DOM.
+   *
+   * @returns ?string
+   */
+  prefix() {
+    if !self.xml {
+      return nil
+    }
+
+    var at = self.tag_name.index_of(':')
+    return at > 0 ? self.tag_name[0, at] : nil
+  }
+
+  /**
+   * The element's name without its prefix, such as `'element'` for
+   * `xs:element`. For a name without a prefix, this is `tag_name`.
+   *
+   * @returns string
+   */
+  local_name() {
+    if !self.xml {
+      return self.tag_name
+    }
+
+    var at = self.tag_name.index_of(':')
+    return at > 0 ? self.tag_name[at + 1,] : self.tag_name
   }
 
   /**
@@ -2042,7 +2358,7 @@ class Element < Node {
       return parent.set_inner_html(source)
     }
 
-    var fragment = parser.parse_fragment(source, self)
+    var fragment = _parse_inside(self, source, self)
     self.content.clear_children()
 
     for child in fragment.children.clone() {
@@ -2060,7 +2376,18 @@ class Element < Node {
    * @returns Element
    */
   _clone_self() {
-    var copy = Element(self.tag_name, self.namespace, self.attributes.clone())
+    # The constructor reads `nil` as the HTML namespace, and an element of
+    # an XML document can be in no namespace at all.
+    var copy = Element(
+      self.tag_name,
+      self.namespace == nil ? '' : self.namespace,
+      self.attributes.clone(),
+    )
+    copy.namespace = self.namespace
+
+    if self.content != nil and copy.content == nil {
+      copy.content = DocumentFragment()
+    }
 
     if self.attribute_namespaces != nil {
       copy.attribute_namespaces = self.attribute_namespaces.clone()
@@ -2110,4 +2437,45 @@ def _check_attribute_name(name: string) {
       'an attribute name cannot contain whitespace or any of ` " \' > / = `: "${name}"',
     )
   }
+}
+
+/**
+ * Sets `xml` to _xml_ on _target_ and everything under it, including the
+ * content of a `<template>`.
+ *
+ * @param Node target
+ * @param bool xml
+ */
+def _adopt(target, xml: bool) {
+  var pending = [target]
+
+  while !pending.is_empty() {
+    var current = pending.pop()
+    current.xml = xml
+
+    for child in current.children {
+      pending.append(child)
+    }
+
+    if current.is_element() and current.content != nil {
+      pending.append(current.content)
+    }
+  }
+}
+
+/**
+ * Parses _source_ as content for _host_: as XML when _host_ belongs to an
+ * XML document, and as HTML otherwise.
+ *
+ * @param Node host
+ * @param string source
+ * @param ?Element context
+ * @returns DocumentFragment
+ */
+def _parse_inside(host, source: string, context) {
+  if host.xml {
+    return xml.parse_fragment(source, context)
+  }
+
+  return parser.parse_fragment(source, context)
 }

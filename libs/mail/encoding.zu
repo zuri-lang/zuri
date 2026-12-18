@@ -81,6 +81,8 @@ var _LATIN9 = {
   190: 0x0178,
 }
 
+var _REPLACEMENT = 0xfffd.chr()
+
 def _raw_bytes(data) {
   return is_bytes(data) ? data : data.to_bytes()
 }
@@ -345,17 +347,60 @@ def decode_quoted_printable(text) {
  * directly: UTF-8, US-ASCII, the ISO 8859 Latin sets 1 and 15,
  * windows-1252, and UTF-16 in either byte order. An unknown character
  * set is read as UTF-8, which keeps the ASCII text intact, instead of
- * discarding the part that could have been read.
+ * discarding the part that could have been read. A byte sequence that
+ * isn't valid in the character set becomes U+FFFD, the replacement
+ * character.
+ *
+ * Pass `true` for _strict_ to raise an error for text that can't be
+ * decoded without loss. An unknown character set then raises one, and
+ * so does a byte sequence that isn't valid in the character set: bytes
+ * that aren't UTF-8, a byte above 127 in US-ASCII, and an odd number of
+ * bytes or a lone surrogate in UTF-16. Every byte has a meaning in the
+ * ISO 8859 sets and in windows-1252.
+ *
+ * ```zuri
+ * import mail.encoding
+ *
+ * echo encoding.decode_text(bytes([0x93, 0x41, 0x94]), 'windows-1252')
+ *
+ * catch {
+ *   encoding.decode_text(bytes([0xc3, 0x28]), 'utf-8', true)
+ * } as error {
+ *   echo error.message
+ * }
+ * ```
+ *
+ * ```console
+ * “A”
+ * the text is not valid utf-8
+ * ```
  *
  * @param string|bytes raw
  * @param ?string charset: `utf-8` if it isn't given
+ * @param ?bool strict: `false` if it isn't given
  * @returns string
+ * @throws MessageError when _strict_ is `true` and the character set is
+ *    unknown, or the bytes aren't valid in it.
  */
-def decode_text(raw, charset: ?string) {
+def decode_text(raw, charset: ?string, strict: ?bool) {
   var data = _raw_bytes(raw)
   var name = charset == nil ? 'utf-8' : _canonical_charset(charset)
 
-  if name == 'utf-8' or name == 'us-ascii' {
+  strict = strict == true
+
+  if name == 'utf-8' {
+    return _from_utf8(data, name, strict)
+  }
+
+  if name == 'us-ascii' {
+    if strict {
+      for value in data {
+        if value > 0x7f {
+          raise MessageError('the text is not valid us-ascii')
+        }
+      }
+    }
+
     return data.to_string()
   }
 
@@ -372,10 +417,26 @@ def decode_text(raw, charset: ?string) {
   }
 
   if name == 'utf-16' or name == 'utf-16le' or name == 'utf-16be' {
-    return _from_utf16(data, name)
+    return _from_utf16(data, name, strict)
+  }
+
+  if strict {
+    raise MessageError('unsupported character set "${charset}"')
   }
 
   return data.to_string()
+}
+
+# UTF-8 decoding already puts U+FFFD in place of a sequence that isn't
+# valid, so encoding the text back is how a strict read finds one.
+def _from_utf8(data, name: string, strict: bool) {
+  var text = data.to_string()
+
+  if strict and text.to_bytes() != data {
+    raise MessageError('the text is not valid ${name}')
+  }
+
+  return text
 }
 
 # The many spellings one character set goes by, reduced to one.
@@ -454,7 +515,7 @@ def _from_cp1252(data) {
 # from the name otherwise. A set named `utf-16` with no mark is
 # big-endian, which is what the specification says and not what every
 # sender does.
-def _from_utf16(data, name: string) {
+def _from_utf16(data, name: string, strict: bool) {
   var at = 0
   var big = name != 'utf-16le'
 
@@ -466,6 +527,12 @@ def _from_utf16(data, name: string) {
       big = false
       at = 2
     }
+  }
+
+  if strict and (data.length() - at) % 2 != 0 {
+    raise MessageError(
+      'the text is not valid utf-16: it ends in half a character',
+    )
   }
 
   var parts = []
@@ -489,6 +556,18 @@ def _from_utf16(data, name: string) {
         parts.append((0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)).chr())
         continue
       }
+    }
+
+    # Half of a pair on its own is not a character.
+    if unit >= 0xd800 and unit <= 0xdfff {
+      if strict {
+        raise MessageError(
+          'the text is not valid utf-16: it has an unpaired surrogate',
+        )
+      }
+
+      parts.append(_REPLACEMENT)
+      continue
     }
 
     parts.append(unit.chr())

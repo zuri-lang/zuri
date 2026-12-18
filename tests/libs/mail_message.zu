@@ -276,6 +276,66 @@ check(
   enc.decode_text('plain'.to_bytes(), 'x-made-up'),
   'plain',
 )
+check(
+  'invalid utf-8 replaced',
+  enc.decode_text(bytes([0x61, 0xc3, 0x28]), 'utf-8'),
+  'a\ufffd(',
+)
+check(
+  'utf-16 lone surrogate replaced',
+  enc.decode_text(bytes([0xd8, 0x00, 0x00, 0x41]), 'utf-16be'),
+  '\ufffdA',
+)
+check(
+  'utf-16 pair joined',
+  enc.decode_text(bytes([0x3d, 0xd8, 0x00, 0xde]), 'utf-16le'),
+  '\U0001f600',
+)
+check(
+  'strict utf-8 read',
+  enc.decode_text('été'.to_bytes(), 'UTF8', true),
+  'été',
+)
+check(
+  'strict utf-16 with a mark read',
+  enc.decode_text(bytes([0xff, 0xfe, 0x41, 0x00]), 'utf-16', true),
+  'A',
+)
+check(
+  'strict latin-1 read',
+  enc.decode_text(bytes([0xe9]), 'latin1', true),
+  'é',
+)
+ok(
+  'strict invalid utf-8 raises',
+  raises(@() {
+    enc.decode_text(bytes([0x61, 0xc3, 0x28]), 'utf-8', true)
+  }),
+)
+ok(
+  'strict high byte in us-ascii raises',
+  raises(@() {
+    enc.decode_text(bytes([0x41, 0xe9]), 'us-ascii', true)
+  }),
+)
+ok(
+  'strict odd utf-16 raises',
+  raises(@() {
+    enc.decode_text(bytes([0x00, 0x41, 0x00]), 'utf-16be', true)
+  }),
+)
+ok(
+  'strict lone surrogate raises',
+  raises(@() {
+    enc.decode_text(bytes([0x00, 0xdc]), 'utf-16le', true)
+  }),
+)
+ok(
+  'strict unknown charset raises',
+  raises(@() {
+    enc.decode_text('plain'.to_bytes(), 'x-made-up', true)
+  }),
+)
 
 check(
   'short ascii parameter quoted',

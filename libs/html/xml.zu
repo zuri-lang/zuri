@@ -1,0 +1,3119 @@
+/**
+ * @module html.xml
+ *
+ * Reads and writes XML documents: XML 1.0 (Fifth Edition) with
+ * Namespaces in XML 1.0 (Third Edition), as a non-validating processor.
+ *
+ * You normally reach this module through the rest of `html`.
+ * `html.parse()`, `html.parse_file()` and `html.parse_fragment()` read
+ * XML when you pass `{ xml: true }`, and any node of an XML document
+ * writes itself out as XML. The tree is the one HTML documents use, with
+ * two more kinds of node: `CDATASection` and `ProcessingInstruction`.
+ *
+ * ```zuri
+ * import html
+ *
+ * var pom = html.parse('<project xmlns="http://maven.apache.org/POM/4.0.0">' +
+ *     '<groupId>org.example</groupId><artifactId>tools</artifactId></project>',
+ *     { xml: true })
+ *
+ * echo pom.query_selector('artifactId').text_content()   # tools
+ * echo pom.document_element().namespace   # http://maven.apache.org/POM/4.0.0
+ * ```
+ *
+ * ## Errors
+ *
+ * XML has no error recovery. The first well-formedness error raises an
+ * `XmlError` with a `code`, and the `line` and `column` where it was
+ * found, so there's never a partial tree.
+ *
+ * ## The document type declaration
+ *
+ * The internal subset of a `<!DOCTYPE>` is read as section 5.1 of the
+ * specification requires: entity declarations, attribute defaults and
+ * attribute types are used, and element and notation declarations are
+ * checked for syntax. Nothing is ever fetched, so external entities and
+ * the external subset aren't read.
+ *
+ * A reference to an entity that isn't declared raises an `XmlError` when
+ * the document has no external subset and no parameter entity
+ * references, or when it says `standalone="yes"`. In any other document
+ * the declaration could be in a part of the DTD that wasn't read, so
+ * XML treats the reference as a validity error, which a non-validating
+ * processor doesn't report. The reference is left out of the tree and
+ * its name is added to the document's `skipped_entities`. A reference
+ * to an external entity in content is left out and listed the same way.
+ * In an attribute value it raises an `XmlError`, because XML doesn't
+ * allow external entities there.
+ *
+ * ```zuri
+ * import html
+ *
+ * var note = html.parse('<!DOCTYPE note SYSTEM "note.dtd">' +
+ *     '<note><to>Ada</to><from>&sender;</from></note>', { xml: true })
+ *
+ * echo note.document_element().outer_html()   # <note><to>Ada</to><from/></note>
+ * echo note.skipped_entities   # [sender]
+ * ```
+ *
+ * The one exception is the set of XHTML and MathML doctypes that the HTML
+ * standard lists. For those, the HTML named character references, such
+ * as `&nbsp;`, are available, the way a browser makes them available.
+ *
+ * Entity references are limited, so that a small document can't expand
+ * into a very large one. Two options of `html.parse()` set the limits:
+ *
+ * - `max_entity_depth`, 20 by default: how deeply entity references can
+ *   nest.
+ * - `max_entity_expansion`, 100 by default: how many times the length of
+ *   the document the text from entity references can add up to. Up to
+ *   1,048,576 characters are always allowed.
+ *
+ * Pass `{ dtd: false }` to raise an `XmlError` for any document with a
+ * `<!DOCTYPE>`.
+ *
+ * ## Encodings
+ *
+ * A string is already text, so its encoding declaration is checked for
+ * syntax and otherwise ignored. Bytes are decoded as Appendix F of the
+ * specification describes: from the byte order mark, then from the
+ * encoding declaration, and as UTF-8 when there's neither. UTF-8,
+ * UTF-16, US-ASCII, ISO 8859-1, ISO 8859-15 and windows-1252 can be read.
+ * Any other encoding raises an `XmlError`, and so do bytes that aren't
+ * valid in the encoding.
+ *
+ * ## Writing XML
+ *
+ * A node of an XML document is written as XML by `outer_html()`,
+ * `inner_html()` and `to_string()`, following the XML serialization
+ * algorithm of the DOM Parsing specification. Elements without children
+ * are written as `<name/>`, CDATA sections and processing instructions
+ * are kept, and namespaces are declared where they're needed, so the
+ * output reads back as the same tree.
+ *
+ * Namespace declarations are only added where the tree needs one that
+ * isn't in scope. That happens for nodes you created or moved yourself,
+ * and for `inner_html()`, which writes the children on their own. An
+ * element keeps its prefix. An attribute in a namespace that has no
+ * declaration in scope gets a generated prefix, such as `ns1`, as the
+ * algorithm specifies.
+ *
+ * @copyright 2026, Richard Ore and The Zuri Contributors
+ */
+
+import mail.encoding as charsets
+import mail.errors { MessageError }
+
+import .namespaces { HTML_NAMESPACE, XML_NAMESPACE, XMLNS_NAMESPACE }
+import .node
+import ._entities_data { NAMED_REFERENCES }
+
+/**
+ * Raised for XML that isn't well-formed, and for input this module
+ * doesn't read, such as an unsupported encoding or a reference to an
+ * external entity.
+ *
+ * `code` says what went wrong. `line` and `column` count from 1 and point
+ * to where the problem was found. For a problem inside the text of an
+ * entity, they point to the reference to that entity.
+ *
+ * | Code | Meaning |
+ * | --- | --- |
+ * | `bad_encoding` | Bytes that aren't valid in the document's encoding |
+ * | `unsupported_encoding` | An encoding this module can't read |
+ * | `encoding_mismatch` | A byte order mark or byte pattern that contradicts the encoding declaration |
+ * | `invalid_character` | A character, or a character reference, that XML doesn't allow |
+ * | `bad_declaration` | A malformed or misplaced XML declaration |
+ * | `bad_doctype` | A malformed `<!DOCTYPE>` or internal subset |
+ * | `dtd_not_allowed` | A `<!DOCTYPE>`, when the options don't allow one |
+ * | `bad_name` | A name that isn't allowed where it appears |
+ * | `bad_tag` | A malformed start or end tag |
+ * | `mismatched_tag` | An end tag that doesn't match the open element |
+ * | `unclosed_element` | An element that is never closed |
+ * | `duplicate_attribute` | An attribute that appears twice on one element |
+ * | `bad_attribute_value` | An attribute value without quotes, or with `<` in it |
+ * | `bad_reference` | A malformed `&...;` or `%...;` reference |
+ * | `undeclared_entity` | A reference to an entity that isn't declared, where XML requires a declaration |
+ * | `external_entity` | A reference to an external entity in an attribute value |
+ * | `unparsed_entity` | A reference to an unparsed (`NDATA`) entity |
+ * | `recursive_entity` | An entity that refers to itself |
+ * | `entity_depth` | Entity references nested deeper than the limit |
+ * | `entity_expansion` | Entity references that expand past the limit |
+ * | `bad_comment` | A malformed comment |
+ * | `bad_cdata` | A CDATA section that is never closed |
+ * | `bad_processing_instruction` | A malformed processing instruction |
+ * | `bad_text` | Text where XML doesn't allow it, or `]]>` in text |
+ * | `bad_namespace` | An unbound prefix, or a reserved prefix or namespace used wrongly |
+ * | `no_root` | A document without a root element |
+ * | `content_after_root` | Anything but comments, processing instructions and white space after the root element |
+ *
+ * ```zuri
+ * import html
+ *
+ * catch {
+ *   html.parse('<a><b></a>', { xml: true })
+ * } as error {
+ *   echo '${error.code} at ${error.line}:${error.column}: ${error.message}'
+ * }
+ * ```
+ *
+ * ```console
+ * mismatched_tag at 1:7: the end tag </a> does not match the open element <b>
+ * ```
+ *
+ * @printable
+ */
+class XmlError < Error {
+
+  /**
+   * What went wrong, as one of the codes in the table above.
+   */
+  var code = 'bad_text'
+
+  /**
+   * The line of the problem, counting from 1.
+   */
+  var line = 1
+
+  /**
+   * The column of the problem, counting characters from 1.
+   */
+  var column = 1
+
+  /**
+   * @param string message
+   * @param string code
+   * @param number line
+   * @param number column
+   * @constructor
+   */
+  @new(message: string, code: string, line: number, column: number) {
+    parent(message)
+    self.code = code
+    self.line = line
+    self.column = column
+  }
+
+  /**
+   * @returns string
+   */
+  to_string() {
+    return '<XmlError: ${self.code} at ${self.line}:${self.column}: ${self.message}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# The five entities every XML document has without declaring them.
+var _PREDEFINED = { lt: '<', gt: '>', amp: '&', apos: "'", quot: '"' }
+
+# The public identifiers that the HTML standard's XML parser section
+# maps to a DTD holding the HTML named character references.
+var _HTML_ENTITY_DOCTYPES = [
+  '-//W3C//DTD XHTML 1.0 Transitional//EN',
+  '-//W3C//DTD XHTML 1.1//EN',
+  '-//W3C//DTD XHTML 1.0 Strict//EN',
+  '-//W3C//DTD XHTML 1.0 Frameset//EN',
+  '-//W3C//DTD XHTML Basic 1.0//EN',
+  '-//W3C//DTD XHTML 1.1 plus MathML 2.0//EN',
+  '-//W3C//DTD XHTML 1.1 plus MathML 2.0 plus SVG 1.1//EN',
+  '-//W3C//DTD MathML 2.0//EN',
+  '-//WAPFORUM//DTD XHTML Mobile 1.0//EN',
+]
+
+var _ATTRIBUTE_TYPES = [
+  'CDATA',
+  'ID',
+  'IDREF',
+  'IDREFS',
+  'ENTITY',
+  'ENTITIES',
+  'NMTOKEN',
+  'NMTOKENS',
+]
+
+var _DEFAULT_ENTITY_DEPTH = 20
+var _DEFAULT_ENTITY_EXPANSION = 100
+var _EXPANSION_FLOOR = 1048576
+
+/**
+ * Parses _source_ as a complete XML document. `html.parse()` calls this
+ * for `{ xml: true }`, and takes the same options.
+ *
+ * @param string|bytes source
+ * @param ?dict options
+ * @returns Document
+ * @throws XmlError
+ */
+def parse(source: string|bytes, options: ?dict) {
+  var text = _text_of(source)
+  var context = _Context(options == nil ? {} : options, text.length())
+  var reader = _Reader(context, text, nil, nil)
+
+  return reader.document()
+}
+
+/**
+ * Parses _source_ as XML content, the way it would be read inside
+ * _context_, and returns the nodes in a `DocumentFragment`.
+ * `html.parse_fragment()` calls this for `{ xml: true }`.
+ *
+ * The namespace prefixes in scope at _context_, from its own name and
+ * from the declarations on it and its ancestors, are in scope for
+ * _source_ too. A string or `nil` for _context_ means no namespaces but
+ * `xml`. There's no document type declaration, so only the five
+ * predefined entities and character references can be used.
+ *
+ * @param string|bytes source
+ * @param {?Node|string} context
+ * @param ?dict options
+ * @returns DocumentFragment
+ * @throws XmlError
+ */
+def parse_fragment(source: string|bytes, context, options: ?dict) {
+  var text = _text_of(source)
+  var reader = _Reader(
+    _Context(options == nil ? {} : options, text.length()),
+    text,
+    nil,
+    nil,
+  )
+
+  var fragment = node.DocumentFragment()
+  fragment.xml = true
+
+  reader.content(fragment, _scope_of(context), [], false)
+  return fragment
+}
+
+/**
+ * Writes _target_ as XML into _out_, a list of strings for the caller to
+ * join. `outer_html()` calls this for a node of an XML document.
+ *
+ * The XML declaration and the nodes at the top of a document are
+ * separated by _separator_, which is a line feed when it isn't given.
+ *
+ * @param Node target
+ * @param list out
+ * @param ?string separator
+ */
+def serialize_into(target, out: list, separator: ?string) {
+  if target.is_document() {
+    _write_document(target, out, separator == nil ? '\n' : separator)
+    return
+  }
+
+  _write(target, nil, _Prefixes(), [1], out)
+}
+
+/**
+ * _target_ as XML. This is what `outer_html()` returns for a node of an
+ * XML document.
+ *
+ * @param Node target
+ * @returns string
+ */
+def serialize(target) {
+  var out = []
+  serialize_into(target, out)
+  return ''.join(out)
+}
+
+# ---------------------------------------------------------------------------
+# Input
+# ---------------------------------------------------------------------------
+
+# The source as text with its line ends normalized, as section 2.11
+# requires before anything else is read.
+def _text_of(source) {
+  var text = ''
+
+  if is_string(source) {
+    text = source.starts_with('\ufeff') ? source[1,] : source
+  } else {
+    text = _decode(source)
+  }
+
+  if text.contains('\r') {
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+  }
+
+  return text
+}
+
+# Decodes a document's bytes following Appendix F: a byte order mark
+# decides first, then the byte pattern of `<?xml`, then the encoding
+# declaration, and UTF-8 is what's left.
+def _decode(data: bytes) {
+  var b = []
+
+  for i in 0..4 {
+    b.append(i < data.length() ? data[i] : -1)
+  }
+
+  if (b[0] == 0 and b[1] == 0) or
+      (b[2] == 0 and b[3] == 0 and b[0] != 0x3c) or
+      (b[0] == 0 and b[2] == 0 and b[3] == 0) or
+      (b[0] == 0xff and b[1] == 0xfe and b[2] == 0 and b[3] == 0) {
+    _fail_bytes(
+      'unsupported_encoding',
+      'the document is in a four-byte encoding such as UCS-4, which cannot be read',
+    )
+  }
+
+  if b[0] == 0x4c and b[1] == 0x6f and b[2] == 0xa7 and b[3] == 0x94 {
+    _fail_bytes(
+      'unsupported_encoding',
+      'the document is in EBCDIC, which cannot be read',
+    )
+  }
+
+  if b[0] == 0xef and b[1] == 0xbb and b[2] == 0xbf {
+    var text = _decode_as(data[3,], 'utf-8')
+    var declared = _declared_encoding(text)
+
+    if declared != nil and !['utf-8', 'utf8'].contains(declared.lower()) {
+      _fail_bytes(
+        'encoding_mismatch',
+        'the document starts with a UTF-8 byte order mark but declares the encoding ${declared}',
+      )
+    }
+
+    return text
+  }
+
+  var sixteen = nil
+  var marked = false
+
+  if b[0] == 0xfe and b[1] == 0xff {
+    sixteen = 'utf-16be'
+    marked = true
+  } else if b[0] == 0xff and b[1] == 0xfe {
+    sixteen = 'utf-16le'
+    marked = true
+  } else if b[0] == 0 and b[1] == 0x3c and b[2] == 0 and b[3] == 0x3f {
+    sixteen = 'utf-16be'
+  } else if b[0] == 0x3c and b[1] == 0 and b[2] == 0x3f and b[3] == 0 {
+    sixteen = 'utf-16le'
+  }
+
+  if sixteen != nil {
+    var text = _decode_as(data[marked ? 2 : 0,], sixteen)
+    var declared = _declared_encoding(text)
+    var name = declared == nil ? nil : declared.lower()
+
+    if marked {
+      if name != nil and name != 'utf-16' and name != sixteen {
+        _fail_bytes(
+          'encoding_mismatch',
+          'the document starts with a UTF-16 byte order mark but declares the encoding ${declared}',
+        )
+      }
+    } else if name != sixteen {
+      _fail_bytes(
+        'encoding_mismatch',
+        name == nil
+            ? 'the document is in UTF-16 without a byte order mark, and has no encoding declaration'
+            : 'the document is in ${sixteen.upper()} without a byte order mark, but declares the encoding ${declared}',
+      )
+    }
+
+    return text
+  }
+
+  var declared = _prescan_encoding(data)
+  var name = declared == nil ? 'utf-8' : declared
+
+  if ['utf-16', 'utf-16le', 'utf-16be'].contains(name.lower()) {
+    _fail_bytes(
+      'encoding_mismatch',
+      'the document declares the encoding ${declared}, but its bytes are not UTF-16',
+    )
+  }
+
+  return _decode_as(data, name)
+}
+
+# _data_ read in the encoding _name_, refusing an encoding that can't be
+# read and bytes that aren't valid in it.
+def _decode_as(data, name: string) {
+  catch {
+    charsets.decode_text(bytes([]), name, true)
+  } as error {
+    _fail_bytes(
+      'unsupported_encoding',
+      'the encoding ${name} cannot be read. UTF-8, UTF-16, US-ASCII, ' +
+          'ISO-8859-1, ISO-8859-15 and windows-1252 can',
+    )
+  }
+
+  catch {
+    return charsets.decode_text(data, name, true)
+  } as error {
+    _fail_bytes(
+      'bad_encoding',
+      'the document is not valid ${name}: ${error.message}',
+    )
+  }
+}
+
+# The encoding named in the XML declaration at the start of _text_, or
+# `nil`. Only a quick look: the declaration is read properly later.
+def _declared_encoding(text: string) {
+  if !text.starts_with('<?xml') {
+    return nil
+  }
+
+  var end = text.index_of('?>')
+  var head = end < 0
+      ? text[0, text.length() < 200 ? text.length() : 200]
+      : text[0, end]
+  var found = head.match(
+    '/\\sencoding\\s*=\\s*(["\'])([A-Za-z][A-Za-z0-9._-]*)\\1/',
+  )
+
+  return found == false ? nil : found[2]
+}
+
+# The encoding declared by bytes in an encoding that writes ASCII as
+# ASCII, read from the first bytes alone.
+def _prescan_encoding(data: bytes) {
+  var limit = data.length() < 512 ? data.length() : 512
+  var ascii = []
+
+  for i in 0..limit {
+    var value = data[i]
+
+    if value > 0x7f {
+      break
+    }
+
+    ascii.append(value)
+
+    if value == 0x3e {
+      break
+    }
+  }
+
+  return _declared_encoding(bytes(ascii).to_string())
+}
+
+def _fail_bytes(code: string, message: string) {
+  raise XmlError(message, code, 1, 1)
+}
+
+# ---------------------------------------------------------------------------
+# Characters
+# ---------------------------------------------------------------------------
+
+# The `Char` production: every character a document can contain.
+def _is_char_code(n: number) {
+  if n >= 0x20 {
+    return n <= 0xd7ff or
+        (n >= 0xe000 and n <= 0xfffd) or
+        (n >= 0x10000 and n <= 0x10ffff)
+  }
+
+  return n == 0x9 or n == 0xa or n == 0xd
+}
+
+def _is_space(c: string) {
+  return c == ' ' or c == '\n' or c == '\t' or c == '\r'
+}
+
+def _is_name_start(c: string) {
+  var n = c.ord()
+
+  if n < 0x80 {
+    return (n >= 0x61 and n <= 0x7a) or
+        (n >= 0x41 and n <= 0x5a) or
+        n == 0x5f or
+        n == 0x3a
+  }
+
+  return (n >= 0xc0 and n <= 0xd6) or
+      (n >= 0xd8 and n <= 0xf6) or
+      (n >= 0xf8 and n <= 0x2ff) or
+      (n >= 0x370 and n <= 0x37d) or
+      (n >= 0x37f and n <= 0x1fff) or
+      (n >= 0x200c and n <= 0x200d) or
+      (n >= 0x2070 and n <= 0x218f) or
+      (n >= 0x2c00 and n <= 0x2fef) or
+      (n >= 0x3001 and n <= 0xd7ff) or
+      (n >= 0xf900 and n <= 0xfdcf) or
+      (n >= 0xfdf0 and n <= 0xfffd) or
+      (n >= 0x10000 and n <= 0xeffff)
+}
+
+def _is_name_char(c: string) {
+  var n = c.ord()
+
+  if n < 0x80 {
+    return (n >= 0x61 and n <= 0x7a) or
+        (n >= 0x41 and n <= 0x5a) or
+        (n >= 0x30 and n <= 0x39) or
+        n == 0x5f or
+        n == 0x3a or
+        n == 0x2d or
+        n == 0x2e
+  }
+
+  return n == 0xb7 or
+      (n >= 0x300 and n <= 0x36f) or
+      (n >= 0x203f and n <= 0x2040) or
+      _is_name_start(c)
+}
+
+# The `PubidChar` production, the characters a public identifier can
+# hold.
+def _is_pubid_char(c: string) {
+  var n = c.ord()
+
+  return (n >= 0x61 and n <= 0x7a) or
+      (n >= 0x41 and n <= 0x5a) or
+      (n >= 0x30 and n <= 0x39) or
+      " \r\n-'()+,./:=?;!*#@$_%".contains(c)
+}
+
+# Attribute value normalization for a type other than CDATA (3.3.3):
+# no spaces at the ends, and single spaces between tokens.
+def _collapse(value: string) {
+  var tokens = []
+
+  for token in value.split(' ') {
+    if !token.is_empty() {
+      tokens.append(token)
+    }
+  }
+
+  return ' '.join(tokens)
+}
+
+# White space inside a public identifier counts as one space, and none
+# at the ends, when identifiers are compared (4.2.2).
+def _normalized_public_id(value: string) {
+  return _collapse(
+    value.replace('\n', ' ').replace('\t', ' ').replace('\r', ' '),
+  )
+}
+
+# ---------------------------------------------------------------------------
+# Reading
+# ---------------------------------------------------------------------------
+
+# A declared entity.
+class _Entity {
+  var name = ''
+  var parameter = false
+  var value = nil
+  var external = false
+  var public_id = ''
+  var system_id = ''
+  var notation = nil
+
+  # Whether the declaration came from the text of a parameter entity.
+  var in_parameter = false
+
+  @new(name: string, parameter: bool) {
+    self.name = name
+    self.parameter = parameter
+  }
+
+  reference() {
+    return self.parameter ? '%${self.name};' : '&${self.name};'
+  }
+}
+
+# What every reader of one parse shares: the options, the declarations
+# and the limits.
+class _Context {
+  var options = nil
+  var general = {}
+  var parameters = {}
+  var attributes = {}
+
+  # Whether declarations are still used. Section 5.1 stops using entity
+  # and attribute list declarations after a reference to a parameter
+  # entity that isn't read, unless the document is standalone.
+  var processing = true
+
+  # Whether a reference to an undeclared general entity is an error.
+  # Section 4.1 makes it one only in a document without an external
+  # subset or parameter entity references, or in a standalone one.
+  var must_declare = true
+
+  # The references that were left out, in order: general entities by
+  # name and parameter entities as `%name`.
+  var skipped = []
+
+  var standalone = false
+  var html_entities = false
+  var max_depth = _DEFAULT_ENTITY_DEPTH
+  var budget = _EXPANSION_FLOOR
+  var expanded = 0
+  var open = []
+
+  @new(options: dict, length: number) {
+    self.options = options
+    self.general = {}
+    self.parameters = {}
+    self.attributes = {}
+    self.open = []
+    self.skipped = []
+    self.max_depth = options.get('max_entity_depth', _DEFAULT_ENTITY_DEPTH)
+
+    var ratio = options.get('max_entity_expansion', _DEFAULT_ENTITY_EXPANSION)
+    var budget = ratio * length
+
+    self.budget = budget > _EXPANSION_FLOOR ? budget : _EXPANSION_FLOOR
+  }
+}
+
+# Reads one piece of text: the document itself, or the replacement text
+# of an entity, which shares the context of the document it's in.
+class _Reader {
+  var context = nil
+  var chars = []
+  var length = 0
+  var pos = 0
+  var breaks = []
+
+  # For the text of an entity: where the reference to it is in the
+  # document, as `[line, column]`, and the reference itself.
+  var origin = nil
+  var entity = nil
+
+  @new(context, text: string, origin, entity) {
+    self.context = context
+    self.chars = text.to_list()
+    self.length = self.chars.length()
+    self.breaks = []
+    self.origin = origin
+    self.entity = entity
+
+    if origin == nil {
+      self._scan()
+    }
+  }
+
+  # Checks every character against the `Char` production, and notes
+  # where the lines break so that a position can be reported.
+  _scan() {
+    var i = 0
+
+    while i < self.length {
+      var c = self.chars[i]
+
+      if c == '\n' {
+        self.breaks.append(i)
+      } else {
+        var n = c.ord()
+
+        if n < 0x20
+            ? (n != 0x9 and n != 0xd)
+            : (n > 0xd7ff and !_is_char_code(n)) {
+          self._fail(
+            'invalid_character',
+            'the character U+${_hex(n)} is not allowed in XML',
+            i,
+          )
+        }
+      }
+
+      i++
+    }
+  }
+
+  _position(at: number) {
+    var low = 0
+    var high = self.breaks.length()
+
+    while low < high {
+      var middle = (low + high) // 2
+
+      if self.breaks[middle] < at {
+        low = middle + 1
+      } else {
+        high = middle
+      }
+    }
+
+    var column = low == 0 ? at + 1 : at - self.breaks[low - 1]
+    return [low + 1, column]
+  }
+
+  # Where the node starting at _at_ came from: its own position, or the
+  # position of the entity reference that produced it.
+  _where(at: number) {
+    return self.origin != nil ? self.origin : self._position(at)
+  }
+
+  _fail(code: string, message: string, at: ?number) {
+    var where = self._where(at == nil ? self.pos : at)
+
+    if self.entity != nil {
+      message += ' (in the text of ${self.entity})'
+    }
+
+    raise XmlError(message, code, where[0], where[1])
+  }
+
+  _peek_at(offset: number) {
+    var at = self.pos + offset
+    return at < self.length ? self.chars[at] : ''
+  }
+
+  _peek() {
+    return self.pos < self.length ? self.chars[self.pos] : ''
+  }
+
+  _starts(text: string) {
+    var count = text.length()
+
+    if self.pos + count > self.length {
+      return false
+    }
+
+    for i in 0..count {
+      if self.chars[self.pos + i] != text[i] {
+        return false
+      }
+    }
+
+    return true
+  }
+
+  _space() {
+    var start = self.pos
+
+    while self.pos < self.length and _is_space(self.chars[self.pos]) {
+      self.pos++
+    }
+
+    return self.pos - start
+  }
+
+  _require_space(code: string, message: string) {
+    if self._space() == 0 {
+      self._fail(code, message)
+    }
+  }
+
+  _expect(text: string, code: string, message: string) {
+    if !self._starts(text) {
+      self._fail(code, message)
+    }
+
+    self.pos += text.length()
+  }
+
+  _slice(start: number, end: number) {
+    return ''.join(self.chars[start, end])
+  }
+
+  # A `Name`, or `nil` when there isn't one at the cursor.
+  _name() {
+    if self.pos >= self.length or !_is_name_start(self.chars[self.pos]) {
+      return nil
+    }
+
+    var start = self.pos
+    self.pos++
+
+    while self.pos < self.length and _is_name_char(self.chars[self.pos]) {
+      self.pos++
+    }
+
+    return self._slice(start, self.pos)
+  }
+
+  _require_name(code: string, message: string) {
+    var name = self._name()
+
+    if name == nil {
+      self._fail(code, message)
+    }
+
+    return name
+  }
+
+  # An `Nmtoken`, or `nil`.
+  _nmtoken() {
+    var start = self.pos
+
+    while self.pos < self.length and _is_name_char(self.chars[self.pos]) {
+      self.pos++
+    }
+
+    return self.pos > start ? self._slice(start, self.pos) : nil
+  }
+
+  # `Eq`: optional white space, `=`, optional white space.
+  _eq(code: string, message: string) {
+    self._space()
+    self._expect('=', code, message)
+    self._space()
+  }
+
+  # Text between matching quotes, with nothing interpreted.
+  _quoted(code: string, what: string) {
+    var quote = self._peek()
+
+    if quote != '"' and quote != "'" {
+      self._fail(code, '${what} must be in quotes')
+    }
+
+    var start = self.pos
+    self.pos++
+
+    while self.pos < self.length and self.chars[self.pos] != quote {
+      self.pos++
+    }
+
+    if self.pos >= self.length {
+      self._fail(code, '${what} is not closed', start)
+    }
+
+    self.pos++
+    return self._slice(start + 1, self.pos - 1)
+  }
+
+  # A name used as an element or attribute name, which Namespaces in XML
+  # limits to an `NCName` or one prefix and an `NCName`.
+  _check_qname(name: string, at: number) {
+    var colon = name.index_of(':')
+
+    if colon < 0 {
+      return
+    }
+
+    if colon == 0 or
+        colon == name.length() - 1 or
+        name[colon + 1,].contains(':') or
+        !_is_name_start(name[colon + 1]) {
+      self._fail(
+        'bad_name',
+        'the name ${name} is not a valid qualified name: use at most one colon, between two names',
+        at,
+      )
+    }
+  }
+
+  # -------------------------------------------------------------------------
+  # The document
+  # -------------------------------------------------------------------------
+
+  document() {
+    var document = node.Document()
+    document.xml = true
+
+    if self._starts('<?xml') and _is_space(self._peek_at(5)) {
+      document.xml_declaration = self._xml_declaration()
+      self.context.standalone = document.xml_declaration.standalone == true
+    }
+
+    var seen_doctype = false
+    var root = nil
+
+    while true {
+      self._space()
+
+      if self.pos >= self.length {
+        break
+      }
+
+      if self._starts('<!--') {
+        document.append_child(self._comment())
+        continue
+      }
+
+      if self._starts('<?') {
+        document.append_child(self._instruction())
+        continue
+      }
+
+      if root != nil {
+        self._fail(
+          'content_after_root',
+          'only comments, processing instructions and white space can follow the root element',
+        )
+      }
+
+      if self._starts('<!DOCTYPE') {
+        if seen_doctype {
+          self._fail('bad_doctype', 'a document can only have one doctype')
+        }
+
+        seen_doctype = true
+        document.append_child(self._doctype())
+        continue
+      }
+
+      if self._peek() == '<' and _is_name_start(self._peek_at(1)) {
+        root = self._root(document)
+        continue
+      }
+
+      if self._peek() == '<' {
+        self._fail(
+          'bad_text',
+          'expected the root element, a comment or a processing instruction',
+        )
+      }
+
+      self._fail('bad_text', 'text cannot appear before the root element')
+    }
+
+    if root == nil {
+      self._fail('no_root', 'the document has no root element')
+    }
+
+    document.skipped_entities = self.context.skipped
+
+    return document
+  }
+
+  _xml_declaration() {
+    var start = self.pos
+    var declaration = { version: nil, encoding: nil, standalone: nil }
+
+    self.pos += 5
+    self._space()
+
+    if !self._starts('version') {
+      self._fail(
+        'bad_declaration',
+        'the XML declaration must start with version',
+      )
+    }
+
+    self.pos += 7
+    self._eq('bad_declaration', 'expected = after version')
+
+    var version_at = self.pos + 1
+    var version = self._quoted('bad_declaration', 'the version')
+
+    if version.match('/^1\\.[0-9]+$/') == false {
+      self._fail(
+        'bad_declaration',
+        'the version ${version} is not 1. followed by digits, such as 1.0',
+        version_at,
+      )
+    }
+
+    declaration.version = version
+
+    var spaced = self._space() > 0
+
+    if self._starts('encoding') {
+      if !spaced {
+        self._fail('bad_declaration', 'expected white space before encoding')
+      }
+
+      self.pos += 8
+      self._eq('bad_declaration', 'expected = after encoding')
+
+      var encoding_at = self.pos + 1
+      var encoding = self._quoted('bad_declaration', 'the encoding')
+
+      if encoding.match('/^[A-Za-z][A-Za-z0-9._-]*$/') == false {
+        self._fail(
+          'bad_declaration',
+          '${encoding} is not a valid encoding name',
+          encoding_at,
+        )
+      }
+
+      declaration.encoding = encoding
+      spaced = self._space() > 0
+    }
+
+    if self._starts('standalone') {
+      if !spaced {
+        self._fail('bad_declaration', 'expected white space before standalone')
+      }
+
+      self.pos += 10
+      self._eq('bad_declaration', 'expected = after standalone')
+
+      var standalone_at = self.pos + 1
+      var standalone = self._quoted('bad_declaration', 'the standalone value')
+
+      if standalone != 'yes' and standalone != 'no' {
+        self._fail(
+          'bad_declaration',
+          'standalone must be yes or no',
+          standalone_at,
+        )
+      }
+
+      declaration.standalone = standalone == 'yes'
+      self._space()
+    }
+
+    if !self._starts('?>') {
+      self._fail(
+        'bad_declaration',
+        'expected ?> to end the XML declaration, after version, encoding and standalone in that order',
+      )
+    }
+
+    self.pos += 2
+    return declaration
+  }
+
+  _root(document) {
+    var frame = self._start_tag(document, { xml: XML_NAMESPACE })
+
+    if frame != nil {
+      self.content(frame.container, frame.scope, [frame], true)
+    }
+
+    return document.document_element()
+  }
+
+  # -------------------------------------------------------------------------
+  # Markup that appears anywhere
+  # -------------------------------------------------------------------------
+
+  _comment() {
+    var start = self.pos
+    self.pos += 4
+
+    var from = self.pos
+
+    while true {
+      if self.pos >= self.length {
+        self._fail('bad_comment', 'the comment is not closed with -->', start)
+      }
+
+      if self.chars[self.pos] == '-' and self._peek_at(1) == '-' {
+        if self._peek_at(2) != '>' {
+          self._fail('bad_comment', 'a comment cannot contain --')
+        }
+
+        var data = self._slice(from, self.pos)
+        self.pos += 3
+
+        return node.Comment(data)
+      }
+
+      self.pos++
+    }
+  }
+
+  _instruction() {
+    var start = self.pos
+    self.pos += 2
+
+    var target = self._require_name(
+      'bad_processing_instruction',
+      'expected a target name after <?',
+    )
+
+    if target.lower() == 'xml' {
+      self._fail(
+        target == 'xml' ? 'bad_declaration' : 'bad_processing_instruction',
+        target == 'xml'
+            ? 'the XML declaration can only appear at the very start of the document'
+            : 'the processing instruction target ${target} is reserved',
+        start,
+      )
+    }
+
+    if target.contains(':') {
+      self._fail(
+        'bad_name',
+        'a processing instruction target cannot contain a colon',
+        start,
+      )
+    }
+
+    if self._starts('?>') {
+      self.pos += 2
+      return node.ProcessingInstruction(target, '')
+    }
+
+    if self._space() == 0 {
+      self._fail(
+        'bad_processing_instruction',
+        'expected white space or ?> after the target ${target}',
+      )
+    }
+
+    var from = self.pos
+
+    while true {
+      if self.pos >= self.length {
+        self._fail(
+          'bad_processing_instruction',
+          'the processing instruction is not closed with ?>',
+          start,
+        )
+      }
+
+      if self.chars[self.pos] == '?' and self._peek_at(1) == '>' {
+        var data = self._slice(from, self.pos)
+        self.pos += 2
+
+        return node.ProcessingInstruction(target, data)
+      }
+
+      self.pos++
+    }
+  }
+
+  _cdata() {
+    var start = self.pos
+    self.pos += 9
+
+    var from = self.pos
+
+    while true {
+      if self.pos >= self.length {
+        self._fail(
+          'bad_cdata',
+          'the CDATA section is not closed with ]]>',
+          start,
+        )
+      }
+
+      if self.chars[self.pos] == ']' and
+          self._peek_at(1) == ']' and
+          self._peek_at(2) == '>' {
+        var data = self._slice(from, self.pos)
+        self.pos += 3
+
+        return node.CDATASection(data)
+      }
+
+      self.pos++
+    }
+  }
+
+  # A reference at `&`: `['char', text]` for a character reference and
+  # `['entity', name]` for an entity reference.
+  _reference() {
+    var start = self.pos
+    self.pos++
+
+    if self._peek() != '#' {
+      var name = self._name()
+
+      if name == nil or self._peek() != ';' {
+        self._fail(
+          'bad_reference',
+          'expected an entity name and ; after &, or write & as &amp;',
+          start,
+        )
+      }
+
+      self.pos++
+      return ['entity', name]
+    }
+
+    self.pos++
+
+    var hex = self._peek() == 'x'
+    if hex {
+      self.pos++
+    }
+
+    var value = 0
+    var digits = 0
+    var too_large = false
+
+    while self.pos < self.length and self.chars[self.pos] != ';' {
+      var digit = _digit(self.chars[self.pos], hex)
+
+      if digit < 0 {
+        self._fail(
+          'bad_reference',
+          hex
+              ? 'a hexadecimal character reference can only contain 0 to 9 and a to f'
+              : 'a character reference can only contain digits',
+          start,
+        )
+      }
+
+      if !too_large {
+        value = value * (hex ? 16 : 10) + digit
+        too_large = value > 0x10ffff
+      }
+
+      digits++
+      self.pos++
+    }
+
+    if self.pos >= self.length or digits == 0 {
+      self._fail(
+        'bad_reference',
+        'a character reference needs digits and a closing ;',
+        start,
+      )
+    }
+
+    self.pos++
+
+    if too_large or !_is_char_code(value) {
+      self._fail(
+        'invalid_character',
+        'the character reference ${self._slice(start, self.pos)} is not a character XML allows',
+        start,
+      )
+    }
+
+    return ['char', value.chr()]
+  }
+
+  # -------------------------------------------------------------------------
+  # Content
+  # -------------------------------------------------------------------------
+
+  # Reads content into _host_: to the end of the input, or with
+  # _until_closed_ until the element at the bottom of _stack_ closes.
+  content(host, scope: dict, stack: list, until_closed: bool) {
+    var current = host
+    var current_scope = scope
+
+    while true {
+      if self.pos >= self.length {
+        if !stack.is_empty() {
+          var open = stack[stack.length() - 1]
+
+          self._fail(
+            'unclosed_element',
+            self.entity != nil
+                ? 'the element <${open.name}> has to be closed in the same entity it opens in'
+                : 'the element <${open.name}> is not closed',
+            open.at,
+          )
+        }
+
+        return
+      }
+
+      var c = self.chars[self.pos]
+
+      if c == '<' {
+        var next = self._peek_at(1)
+
+        if next == '/' {
+          var at = self.pos
+          self.pos += 2
+
+          var name = self._require_name(
+            'bad_tag',
+            'expected an element name after </',
+          )
+          self._space()
+
+          if self._peek() != '>' {
+            self._fail('bad_tag', 'expected > to end the end tag </${name}>')
+          }
+
+          self.pos++
+
+          if stack.is_empty() {
+            self._fail(
+              'mismatched_tag',
+              self.entity != nil
+                  ? 'the end tag </${name}> closes an element opened outside the entity'
+                  : 'the end tag </${name}> has no start tag',
+              at,
+            )
+          }
+
+          var frame = stack.pop()
+
+          if frame.name != name {
+            self._fail(
+              'mismatched_tag',
+              'the end tag </${name}> does not match the open element <${frame.name}>',
+              at,
+            )
+          }
+
+          if stack.is_empty() {
+            if until_closed {
+              return
+            }
+
+            current = host
+            current_scope = scope
+          } else {
+            var top = stack[stack.length() - 1]
+            current = top.container
+            current_scope = top.scope
+          }
+
+          continue
+        }
+
+        if next == '!' {
+          if self._starts('<!--') {
+            current.append_child(self._comment())
+            continue
+          }
+
+          if self._starts('<![CDATA[') {
+            current.append_child(self._cdata())
+            continue
+          }
+
+          self._fail(
+            'bad_tag',
+            'expected a comment or a CDATA section after <!',
+          )
+        }
+
+        if next == '?' {
+          current.append_child(self._instruction())
+          continue
+        }
+
+        var frame = self._start_tag(current, current_scope)
+
+        if frame != nil {
+          stack.append(frame)
+          current = frame.container
+          current_scope = frame.scope
+        }
+
+        continue
+      }
+
+      if c == '&' {
+        var at = self.pos
+        var found = self._reference()
+
+        if found[0] == 'char' {
+          _append_text(current, found[1])
+        } else {
+          self._entity_in_content(found[1], current, current_scope, at)
+        }
+
+        continue
+      }
+
+      self._text(current)
+    }
+  }
+
+  _text(host) {
+    var from = self.pos
+
+    while self.pos < self.length {
+      var c = self.chars[self.pos]
+
+      if c == '<' or c == '&' {
+        break
+      }
+
+      if c == ']' and self._peek_at(1) == ']' and self._peek_at(2) == '>' {
+        self._fail('bad_text', 'text cannot contain ]]>; write > as &gt; there')
+      }
+
+      self.pos++
+    }
+
+    if self.length == 0 or from == self.pos {
+      return
+    }
+
+    _append_text(host, self._slice(from, self.pos))
+  }
+
+  # The entity _name_, found where it's referenced. Returns `nil`, and
+  # records the reference as skipped, when the entity isn't declared and
+  # section 4.1 makes that a validity error.
+  _general_entity(name: string, at: number) {
+    var context = self.context
+    var entity = context.general.get(name, nil)
+
+    # A standalone document has to declare its entities in the internal
+    # subset, outside parameter entities, unless the reference is itself
+    # in a parameter entity.
+    var standalone = context.standalone and !self._in_parameter_entity()
+
+    if entity != nil {
+      if standalone and entity.in_parameter {
+        self._fail(
+          'undeclared_entity',
+          'the document is standalone, so the entity &${name}; cannot be declared inside a parameter entity',
+          at,
+        )
+      }
+
+      return entity
+    }
+
+    if context.must_declare {
+      self._fail(
+        'undeclared_entity',
+        'the entity &${name}; is not declared',
+        at,
+      )
+    }
+
+    if standalone {
+      self._fail(
+        'undeclared_entity',
+        'the document is standalone, so the entity &${name}; has to be declared in its internal subset',
+        at,
+      )
+    }
+
+    context.skipped.append(name)
+    return nil
+  }
+
+  # Whether the text being read comes from a parameter entity, directly
+  # or through the entities it refers to.
+  _in_parameter_entity() {
+    for key in self.context.open {
+      if key.starts_with('%') {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  # The HTML named character reference _name_, when the doctype makes
+  # them available, or `nil`.
+  _html_entity(name: string) {
+    if !self.context.html_entities or self.context.general.contains(name) {
+      return nil
+    }
+
+    return NAMED_REFERENCES.get(name + ';', nil)
+  }
+
+  _entity_in_content(name: string, host, scope: dict, at: number) {
+    var predefined = _PREDEFINED.get(name, nil)
+
+    if predefined != nil {
+      _append_text(host, predefined)
+      return
+    }
+
+    var html = self._html_entity(name)
+
+    if html != nil {
+      self._count(html.length(), at)
+      _append_text(host, html)
+      return
+    }
+
+    var entity = self._general_entity(name, at)
+
+    if entity == nil {
+      return
+    }
+
+    if entity.notation != nil {
+      self._fail(
+        'unparsed_entity',
+        'the entity &${name}; is unparsed data, which can only be named in an attribute of type ENTITY',
+        at,
+      )
+    }
+
+    # Section 4.4.3 lets a non-validating processor leave an external
+    # entity out, as long as it says which one.
+    if entity.external {
+      self.context.skipped.append(name)
+      return
+    }
+
+    self._enter(entity, at)
+
+    if !entity.value.contains('<') and !entity.value.contains('&') {
+      if entity.value.contains(']]>') {
+        self._fail('bad_text', 'the text of &${name}; contains ]]>', at)
+      }
+
+      _append_text(host, entity.value)
+    } else {
+      self._reader_for(entity, at).content(host, scope, [], false)
+    }
+
+    self._leave()
+  }
+
+  # Starts expanding _entity_, checking for recursion and the limits.
+  _enter(entity, at: number) {
+    var context = self.context
+    var key = entity.reference()
+
+    if context.open.contains(key) {
+      self._fail('recursive_entity', 'the entity ${key} refers to itself', at)
+    }
+
+    if context.open.length() >= context.max_depth {
+      self._fail(
+        'entity_depth',
+        'entity references are nested more than ${context.max_depth} deep',
+        at,
+      )
+    }
+
+    self._count(entity.value.length(), at)
+    context.open.append(key)
+  }
+
+  _leave() {
+    self.context.open.pop()
+  }
+
+  _count(size: number, at: number) {
+    var context = self.context
+    context.expanded += size
+
+    if context.expanded > context.budget {
+      self._fail(
+        'entity_expansion',
+        'entity references expand to more than ${context.budget} characters',
+        at,
+      )
+    }
+  }
+
+  _reader_for(entity, at: number) {
+    return _Reader(
+      self.context,
+      entity.value,
+      self._where(at),
+      entity.reference(),
+    )
+  }
+
+  # Reads a start tag and creates its element. Returns the frame to push
+  # for an element that has content, and `nil` for an empty one.
+  _start_tag(host, scope: dict) {
+    var at = self.pos
+    self.pos++
+
+    var name = self._require_name('bad_tag', 'expected an element name after <')
+    var values = {}
+    var empty = false
+
+    while true {
+      var spaced = self._space() > 0
+
+      if self.pos >= self.length {
+        self._fail('bad_tag', 'the start tag <${name}> is not closed', at)
+      }
+
+      var c = self.chars[self.pos]
+
+      if c == '>' {
+        self.pos++
+        break
+      }
+
+      if c == '/' {
+        if self._peek_at(1) != '>' {
+          self._fail('bad_tag', 'expected > after / in the start tag <${name}>')
+        }
+
+        self.pos += 2
+        empty = true
+        break
+      }
+
+      if !spaced {
+        self._fail(
+          'bad_tag',
+          'expected white space, > or /> in the start tag <${name}>',
+        )
+      }
+
+      var attribute_at = self.pos
+      var attribute = self._require_name(
+        'bad_tag',
+        'expected an attribute name, > or /> in the start tag <${name}>',
+      )
+
+      if values.contains(attribute) {
+        self._fail(
+          'duplicate_attribute',
+          'the attribute ${attribute} appears twice on <${name}>',
+          attribute_at,
+        )
+      }
+
+      self._eq('bad_tag', 'expected = after the attribute name ${attribute}')
+      values[attribute] = self._attribute_value(
+        self._attribute_type(name, attribute),
+      )
+    }
+
+    var declared = self.context.attributes.get(name, nil)
+
+    if declared != nil {
+      for attribute, definition in declared {
+        if !values.contains(attribute) and definition.value != nil {
+          values[attribute] = definition.value
+        }
+      }
+    }
+
+    return self._element(host, scope, name, values, at, empty)
+  }
+
+  _attribute_type(element: string, attribute: string) {
+    var declared = self.context.attributes.get(element, nil)
+
+    if declared == nil or !declared.contains(attribute) {
+      return 'CDATA'
+    }
+
+    return declared[attribute].type
+  }
+
+  # A quoted attribute value, normalized as section 3.3.3 says for an
+  # attribute of _type_.
+  _attribute_value(type: string) {
+    var quote = self._peek()
+
+    if quote != '"' and quote != "'" {
+      self._fail('bad_attribute_value', 'an attribute value must be in quotes')
+    }
+
+    var start = self.pos
+    var out = []
+    self.pos++
+
+    while true {
+      if self.pos >= self.length {
+        self._fail(
+          'bad_attribute_value',
+          'the attribute value is not closed',
+          start,
+        )
+      }
+
+      var c = self.chars[self.pos]
+
+      if c == quote {
+        self.pos++
+        break
+      }
+
+      self._attribute_character(c, out)
+    }
+
+    var value = ''.join(out)
+    return type == 'CDATA' ? value : _collapse(value)
+  }
+
+  # The rest of an entity's text, read as part of an attribute value.
+  attribute_text(out: list) {
+    while self.pos < self.length {
+      self._attribute_character(self.chars[self.pos], out)
+    }
+  }
+
+  _attribute_character(c: string, out: list) {
+    if c == '<' {
+      self._fail(
+        'bad_attribute_value',
+        'an attribute value cannot contain <, so write it as &lt;',
+      )
+    }
+
+    if c == '&' {
+      var at = self.pos
+      var found = self._reference()
+
+      if found[0] == 'char' {
+        out.append(found[1])
+      } else {
+        self._entity_in_attribute(found[1], out, at)
+      }
+
+      return
+    }
+
+    out.append(_is_space(c) ? ' ' : c)
+    self.pos++
+  }
+
+  _entity_in_attribute(name: string, out: list, at: number) {
+    var predefined = _PREDEFINED.get(name, nil)
+
+    if predefined != nil {
+      out.append(predefined)
+      return
+    }
+
+    var html = self._html_entity(name)
+
+    if html != nil {
+      self._count(html.length(), at)
+
+      for c in html {
+        out.append(_is_space(c) ? ' ' : c)
+      }
+
+      return
+    }
+
+    var entity = self._general_entity(name, at)
+
+    if entity == nil {
+      return
+    }
+
+    if entity.notation != nil {
+      self._fail(
+        'unparsed_entity',
+        'the entity &${name}; is unparsed data, which cannot be referenced in an attribute value',
+        at,
+      )
+    }
+
+    if entity.external {
+      self._fail(
+        'external_entity',
+        'an attribute value cannot refer to the external entity &${name};',
+        at,
+      )
+    }
+
+    self._enter(entity, at)
+    self._reader_for(entity, at).attribute_text(out)
+    self._leave()
+  }
+
+  # Applies namespaces to a start tag and adds the element it makes.
+  _element(
+    host,
+    scope: dict,
+    name: string,
+    values: dict,
+    at: number,
+    empty: bool,
+  ) {
+    self._check_qname(name, at)
+
+    var inner = scope
+
+    for attribute, value in values {
+      self._check_qname(attribute, at)
+
+      if attribute == 'xmlns' {
+        if value == XML_NAMESPACE or value == XMLNS_NAMESPACE {
+          self._fail(
+            'bad_namespace',
+            'the default namespace cannot be ${value}',
+            at,
+          )
+        }
+
+        inner = inner == scope ? scope.clone() : inner
+        inner[''] = value
+        continue
+      }
+
+      if !attribute.starts_with('xmlns:') {
+        continue
+      }
+
+      var prefix = attribute[6,]
+
+      if prefix == 'xmlns' {
+        self._fail('bad_namespace', 'the xmlns prefix cannot be declared', at)
+      }
+
+      if (prefix == 'xml') != (value == XML_NAMESPACE) {
+        self._fail(
+          'bad_namespace',
+          'only the xml prefix can be bound to ${XML_NAMESPACE}, and it cannot be bound to anything else',
+          at,
+        )
+      }
+
+      if value == XMLNS_NAMESPACE {
+        self._fail(
+          'bad_namespace',
+          'no prefix can be bound to ${XMLNS_NAMESPACE}',
+          at,
+        )
+      }
+
+      if value.is_empty() {
+        self._fail(
+          'bad_namespace',
+          'the prefix ${prefix} cannot be bound to an empty namespace name',
+          at,
+        )
+      }
+
+      inner = inner == scope ? scope.clone() : inner
+      inner[prefix] = value
+    }
+
+    var namespace = nil
+    var colon = name.index_of(':')
+
+    if colon > 0 {
+      var prefix = name[0, colon]
+
+      if prefix == 'xmlns' {
+        self._fail(
+          'bad_namespace',
+          'an element cannot have the xmlns prefix',
+          at,
+        )
+      }
+
+      if !inner.contains(prefix) {
+        self._fail(
+          'bad_namespace',
+          'the prefix ${prefix} of <${name}> is not bound to a namespace',
+          at,
+        )
+      }
+
+      namespace = inner[prefix]
+    } else {
+      var declared = inner.get('', '')
+      namespace = declared.is_empty() ? nil : declared
+    }
+
+    var attribute_namespaces = nil
+    var expanded = {}
+
+    for attribute, value in values {
+      var attribute_namespace = nil
+
+      if attribute == 'xmlns' or attribute.starts_with('xmlns:') {
+        attribute_namespace = XMLNS_NAMESPACE
+      } else {
+        var at_colon = attribute.index_of(':')
+
+        if at_colon < 0 {
+          continue
+        }
+
+        var prefix = attribute[0, at_colon]
+
+        if !inner.contains(prefix) {
+          self._fail(
+            'bad_namespace',
+            'the prefix ${prefix} of the attribute ${attribute} is not bound to a namespace',
+            at,
+          )
+        }
+
+        attribute_namespace = inner[prefix]
+
+        var key = attribute_namespace + ' ' + attribute[at_colon + 1,]
+
+        if expanded.contains(key) {
+          self._fail(
+            'duplicate_attribute',
+            'two attributes of <${name}> have the same local name and namespace: ${expanded[key]} and ${attribute}',
+            at,
+          )
+        }
+
+        expanded[key] = attribute
+      }
+
+      if attribute_namespaces == nil {
+        attribute_namespaces = {}
+      }
+
+      attribute_namespaces[attribute] = attribute_namespace
+    }
+
+    # An empty namespace keeps the constructor from treating the element
+    # as HTML, which is what `nil` means to it.
+    var element = node.Element(name, namespace == nil ? '' : namespace, values)
+    element.namespace = namespace
+    element.attribute_namespaces = attribute_namespaces
+
+    if namespace == HTML_NAMESPACE and
+        element.content == nil and
+        element.local_name() == 'template' {
+      element.content = node.DocumentFragment()
+    }
+
+    var where = self._where(at)
+    element.source_line = where[0]
+    element.source_column = where[1]
+
+    host.append_child(element)
+
+    if empty {
+      return nil
+    }
+
+    return {
+      name,
+      container: element.content != nil ? element.content : element,
+      scope: inner,
+      at,
+    }
+  }
+
+  # -------------------------------------------------------------------------
+  # The document type declaration
+  # -------------------------------------------------------------------------
+
+  _doctype() {
+    var context = self.context
+    var start = self.pos
+
+    if context.options.get('dtd', true) == false {
+      self._fail(
+        'dtd_not_allowed',
+        'the document has a doctype, and the options do not allow one',
+      )
+    }
+
+    self.pos += 9
+    self._require_space('bad_doctype', 'expected white space after <!DOCTYPE')
+
+    var name = self._require_name(
+      'bad_doctype',
+      'expected the root element name after <!DOCTYPE',
+    )
+    var ids = ['', '']
+    var spaced = self._space() > 0
+
+    if self._starts('SYSTEM') or self._starts('PUBLIC') {
+      if !spaced {
+        self._fail(
+          'bad_doctype',
+          'expected white space before ${self._starts("SYSTEM") ? "SYSTEM" : "PUBLIC"}',
+        )
+      }
+
+      ids = self._external_id(false)
+      self._space()
+      context.must_declare = false
+    }
+
+    var subset = ''
+
+    if self._peek() == '[' {
+      self.pos++
+
+      var from = self.pos
+      self.internal_subset()
+
+      subset = self._slice(from, self.pos)
+      self.pos++
+      self._space()
+    }
+
+    if self._peek() != '>' {
+      self._fail('bad_doctype', 'expected > to end the doctype')
+    }
+
+    self.pos++
+
+    if _HTML_ENTITY_DOCTYPES.contains(_normalized_public_id(ids[0])) {
+      context.html_entities = true
+    }
+
+    return node.DocumentType(name, ids[0], ids[1], subset)
+  }
+
+  # `ExternalID`, as `[public_id, system_id]`. A `PublicID` without a
+  # system identifier is only allowed in a notation declaration.
+  _external_id(public_only: bool) {
+    if self._starts('SYSTEM') {
+      self.pos += 6
+      self._require_space('bad_doctype', 'expected white space after SYSTEM')
+      return ['', self._quoted('bad_doctype', 'the system identifier')]
+    }
+
+    self.pos += 6
+    self._require_space('bad_doctype', 'expected white space after PUBLIC')
+
+    var start = self.pos
+    var public_id = self._quoted('bad_doctype', 'the public identifier')
+
+    for i, c in public_id {
+      if !_is_pubid_char(c) {
+        self._fail(
+          'bad_doctype',
+          'the public identifier cannot contain ${c}',
+          start + 1 + i,
+        )
+      }
+    }
+
+    var spaced = self._space() > 0
+    var next = self._peek()
+
+    if next != '"' and next != "'" {
+      if !public_only {
+        self._fail(
+          'bad_doctype',
+          'expected a system identifier after the public identifier',
+        )
+      }
+
+      return [public_id, '']
+    }
+
+    if !spaced {
+      self._fail(
+        'bad_doctype',
+        'expected white space between the public and system identifiers',
+      )
+    }
+
+    return [public_id, self._quoted('bad_doctype', 'the system identifier')]
+  }
+
+  # The internal subset, up to `]`, or the text of a parameter entity
+  # referenced between declarations.
+  internal_subset() {
+    while true {
+      self._space()
+
+      if self.pos >= self.length {
+        if self.entity == nil {
+          self._fail('bad_doctype', 'the internal subset is not closed with ]')
+        }
+
+        return
+      }
+
+      var c = self.chars[self.pos]
+
+      if c == ']' {
+        if self.entity != nil {
+          self._fail(
+            'bad_doctype',
+            'the text of a parameter entity cannot close the internal subset',
+          )
+        }
+
+        return
+      }
+
+      if c == '%' {
+        self._parameter_reference()
+      } else if self._starts('<!ELEMENT') {
+        self._element_declaration()
+      } else if self._starts('<!ATTLIST') {
+        self._attlist_declaration()
+      } else if self._starts('<!ENTITY') {
+        self._entity_declaration()
+      } else if self._starts('<!NOTATION') {
+        self._notation_declaration()
+      } else if self._starts('<!--') {
+        self._comment()
+      } else if self._starts('<?') {
+        self._instruction()
+      } else if self._starts('<![') {
+        self._fail(
+          'bad_doctype',
+          'a conditional section can only appear in the external subset',
+        )
+      } else {
+        self._fail(
+          'bad_doctype',
+          'expected a markup declaration in the internal subset',
+        )
+      }
+    }
+  }
+
+  _parameter_reference() {
+    var context = self.context
+    var at = self.pos
+    self.pos++
+
+    var name = self._name()
+
+    if name == nil or self._peek() != ';' {
+      self._fail(
+        'bad_reference',
+        'expected a parameter entity name and ; after %',
+        at,
+      )
+    }
+
+    self.pos++
+    context.must_declare = false
+
+    var entity = context.parameters.get(name, nil)
+
+    if entity == nil and context.standalone {
+      self._fail(
+        'undeclared_entity',
+        'the parameter entity %${name}; is not declared',
+        at,
+      )
+    }
+
+    # An entity that isn't read may hold declarations that would come
+    # first, so 5.1 says not to use the ones after it.
+    if entity == nil or entity.external {
+      context.skipped.append('%' + name)
+
+      if !context.standalone {
+        context.processing = false
+      }
+
+      return
+    }
+
+    self._enter(entity, at)
+    self._reader_for(entity, at).internal_subset()
+    self._leave()
+  }
+
+  _element_declaration() {
+    self.pos += 9
+    self._require_space('bad_doctype', 'expected white space after <!ELEMENT')
+    self._require_name('bad_doctype', 'expected an element name in <!ELEMENT')
+    self._require_space(
+      'bad_doctype',
+      'expected white space after the element name',
+    )
+
+    if self._starts('EMPTY') {
+      self.pos += 5
+    } else if self._starts('ANY') {
+      self.pos += 3
+    } else if self._peek() == '(' {
+      self._content_model()
+    } else {
+      self._fail(
+        'bad_doctype',
+        'expected EMPTY, ANY or a content model in <!ELEMENT',
+      )
+    }
+
+    self._space()
+    self._expect('>', 'bad_doctype', 'expected > to end <!ELEMENT')
+  }
+
+  _content_model() {
+    var start = self.pos
+    self.pos++
+    self._space()
+
+    if !self._starts('#PCDATA') {
+      self.pos = start
+      self._content_group()
+      return
+    }
+
+    self.pos += 7
+    self._space()
+
+    var names = 0
+
+    while self._peek() == '|' {
+      self.pos++
+      self._space()
+      self._require_name(
+        'bad_doctype',
+        'expected an element name after | in mixed content',
+      )
+      self._space()
+      names++
+    }
+
+    self._expect(
+      ')',
+      'bad_doctype',
+      'expected ) to end the mixed content model',
+    )
+
+    if self._peek() == '*' {
+      self.pos++
+    } else if names > 0 {
+      self._fail(
+        'bad_doctype',
+        'mixed content that names elements must end with )*',
+      )
+    }
+  }
+
+  _content_group() {
+    self.pos++
+    self._space()
+    self._content_particle()
+    self._space()
+
+    var separator = nil
+
+    while self._peek() == '|' or self._peek() == ',' {
+      var c = self._peek()
+
+      if separator != nil and c != separator {
+        self._fail('bad_doctype', 'a content model group cannot mix | and ,')
+      }
+
+      separator = c
+      self.pos++
+      self._space()
+      self._content_particle()
+      self._space()
+    }
+
+    self._expect(
+      ')',
+      'bad_doctype',
+      'expected ) to end the content model group',
+    )
+    self._occurrence()
+  }
+
+  _content_particle() {
+    if self._peek() == '(' {
+      self._content_group()
+      return
+    }
+
+    self._require_name(
+      'bad_doctype',
+      'expected an element name or ( in the content model',
+    )
+    self._occurrence()
+  }
+
+  _occurrence() {
+    var c = self._peek()
+
+    if c == '?' or c == '*' or c == '+' {
+      self.pos++
+    }
+  }
+
+  _attlist_declaration() {
+    var context = self.context
+    self.pos += 9
+    self._require_space('bad_doctype', 'expected white space after <!ATTLIST')
+
+    var element = self._require_name(
+      'bad_doctype',
+      'expected an element name in <!ATTLIST',
+    )
+    var definitions = []
+
+    while true {
+      var spaced = self._space() > 0
+
+      if self._peek() == '>' {
+        self.pos++
+        break
+      }
+
+      if self.pos >= self.length {
+        self._fail(
+          'bad_doctype',
+          'the attribute list declaration is not closed with >',
+        )
+      }
+
+      if !spaced {
+        self._fail(
+          'bad_doctype',
+          'expected white space before the attribute name in <!ATTLIST',
+        )
+      }
+
+      var attribute = self._require_name(
+        'bad_doctype',
+        'expected an attribute name or > in <!ATTLIST',
+      )
+
+      self._require_space(
+        'bad_doctype',
+        'expected white space after the attribute name ${attribute}',
+      )
+
+      var definition = { type: self._attribute_type_declaration(), value: nil }
+
+      self._require_space(
+        'bad_doctype',
+        'expected white space before the default of ${attribute}',
+      )
+
+      if self._starts('#REQUIRED') {
+        self.pos += 9
+      } else if self._starts('#IMPLIED') {
+        self.pos += 8
+      } else {
+        if self._starts('#FIXED') {
+          self.pos += 6
+          self._require_space(
+            'bad_doctype',
+            'expected white space after #FIXED',
+          )
+        }
+
+        if context.processing {
+          definition.value = self._attribute_value(definition.type)
+        } else {
+          self._skip_attribute_value()
+        }
+      }
+
+      definitions.append([attribute, definition])
+    }
+
+    if !context.processing {
+      return
+    }
+
+    if !context.attributes.contains(element) {
+      context.attributes[element] = {}
+    }
+
+    var declared = context.attributes[element]
+
+    for item in definitions {
+      if !declared.contains(item[0]) {
+        declared[item[0]] = item[1]
+      }
+    }
+  }
+
+  # Checks an attribute default that won't be used, without expanding
+  # the entities in it.
+  _skip_attribute_value() {
+    var quote = self._peek()
+
+    if quote != '"' and quote != "'" {
+      self._fail(
+        'bad_attribute_value',
+        'an attribute default must be in quotes',
+      )
+    }
+
+    var start = self.pos
+    self.pos++
+
+    while true {
+      if self.pos >= self.length {
+        self._fail(
+          'bad_attribute_value',
+          'the attribute default is not closed',
+          start,
+        )
+      }
+
+      var c = self.chars[self.pos]
+
+      if c == quote {
+        self.pos++
+        return
+      }
+
+      if c == '<' {
+        self._fail(
+          'bad_attribute_value',
+          'an attribute value cannot contain <, so write it as &lt;',
+        )
+      }
+
+      if c == '&' {
+        self._reference()
+      } else {
+        self.pos++
+      }
+    }
+  }
+
+  _attribute_type_declaration() {
+    if self._peek() == '(' {
+      self._enumeration(false)
+      return 'ENUMERATION'
+    }
+
+    var word = self._require_name('bad_doctype', 'expected an attribute type')
+
+    if word == 'NOTATION' {
+      self._require_space('bad_doctype', 'expected white space after NOTATION')
+      self._enumeration(true)
+      return 'NOTATION'
+    }
+
+    if !_ATTRIBUTE_TYPES.contains(word) {
+      self._fail('bad_doctype', '${word} is not an attribute type')
+    }
+
+    return word
+  }
+
+  _enumeration(names: bool) {
+    self._expect('(', 'bad_doctype', 'expected ( to start the list of values')
+
+    while true {
+      self._space()
+
+      var value = names ? self._name() : self._nmtoken()
+
+      if value == nil {
+        self._fail(
+          'bad_doctype',
+          names
+              ? 'expected a notation name'
+              : 'expected a value in the enumeration',
+        )
+      }
+
+      self._space()
+
+      if self._peek() == ')' {
+        self.pos++
+        return
+      }
+
+      self._expect('|', 'bad_doctype', 'expected | or ) in the list of values')
+    }
+  }
+
+  _entity_declaration() {
+    var context = self.context
+    self.pos += 8
+    self._require_space('bad_doctype', 'expected white space after <!ENTITY')
+
+    var parameter = false
+
+    if self._peek() == '%' {
+      parameter = true
+      self.pos++
+      self._require_space('bad_doctype', 'expected white space after %')
+    }
+
+    var at = self.pos
+    var name = self._require_name('bad_doctype', 'expected an entity name')
+
+    if name.contains(':') {
+      self._fail('bad_name', 'an entity name cannot contain a colon', at)
+    }
+
+    self._require_space(
+      'bad_doctype',
+      'expected white space after the entity name',
+    )
+
+    var entity = _Entity(name, parameter)
+    entity.in_parameter = self._in_parameter_entity()
+
+    var c = self._peek()
+
+    if c == '"' or c == "'" {
+      entity.value = self._entity_value()
+    } else if self._starts('SYSTEM') or self._starts('PUBLIC') {
+      var ids = self._external_id(false)
+
+      entity.external = true
+      entity.public_id = ids[0]
+      entity.system_id = ids[1]
+
+      var spaced = self._space() > 0
+
+      if self._starts('NDATA') {
+        if parameter {
+          self._fail(
+            'bad_doctype',
+            'a parameter entity cannot be unparsed data',
+          )
+        }
+
+        if !spaced {
+          self._fail('bad_doctype', 'expected white space before NDATA')
+        }
+
+        self.pos += 5
+        self._require_space('bad_doctype', 'expected white space after NDATA')
+
+        var notation_at = self.pos
+        var notation = self._require_name(
+          'bad_doctype',
+          'expected a notation name after NDATA',
+        )
+
+        if notation.contains(':') {
+          self._fail(
+            'bad_name',
+            'a notation name cannot contain a colon',
+            notation_at,
+          )
+        }
+
+        entity.notation = notation
+      }
+    } else {
+      self._fail(
+        'bad_doctype',
+        'expected a quoted value, SYSTEM or PUBLIC for the entity ${name}',
+      )
+    }
+
+    self._space()
+    self._expect('>', 'bad_doctype', 'expected > to end the entity declaration')
+
+    if !context.processing {
+      return
+    }
+
+    # The first declaration of a name is the one that counts, and the
+    # five predefined entities always mean what XML says they mean.
+    var table = parameter ? context.parameters : context.general
+
+    if !table.contains(name) and (parameter or !_PREDEFINED.contains(name)) {
+      table[name] = entity
+    }
+  }
+
+  # An `EntityValue`, as replacement text: character references are
+  # replaced now, and entity references stay for when it's used.
+  _entity_value() {
+    var quote = self._peek()
+    var start = self.pos
+    var out = []
+    self.pos++
+
+    while true {
+      if self.pos >= self.length {
+        self._fail('bad_doctype', 'the entity value is not closed', start)
+      }
+
+      var c = self.chars[self.pos]
+
+      if c == quote {
+        self.pos++
+        return ''.join(out)
+      }
+
+      if c == '%' {
+        self._fail(
+          'bad_doctype',
+          'a parameter entity reference cannot appear inside a declaration in the internal subset',
+        )
+      }
+
+      if c == '&' {
+        var found = self._reference()
+        out.append(found[0] == 'char' ? found[1] : '&${found[1]};')
+        continue
+      }
+
+      out.append(c)
+      self.pos++
+    }
+  }
+
+  _notation_declaration() {
+    self.pos += 10
+    self._require_space('bad_doctype', 'expected white space after <!NOTATION')
+
+    var at = self.pos
+    var name = self._require_name('bad_doctype', 'expected a notation name')
+
+    if name.contains(':') {
+      self._fail('bad_name', 'a notation name cannot contain a colon', at)
+    }
+
+    self._require_space(
+      'bad_doctype',
+      'expected white space after the notation name',
+    )
+
+    if !self._starts('SYSTEM') and !self._starts('PUBLIC') {
+      self._fail('bad_doctype', 'expected SYSTEM or PUBLIC in <!NOTATION')
+    }
+
+    self._external_id(true)
+    self._space()
+    self._expect('>', 'bad_doctype', 'expected > to end <!NOTATION')
+  }
+}
+
+# Adds _text_ to _host_, joining it to a text node already at the end.
+def _append_text(host, text: string) {
+  if text.is_empty() {
+    return
+  }
+
+  var last = host.last_child()
+
+  if last != nil and last.is_text() {
+    last.append_data(text)
+    return
+  }
+
+  host.append_child(node.Text(text))
+}
+
+def _digit(c: string, hex: bool) {
+  var n = c.ord()
+
+  if n >= 0x30 and n <= 0x39 {
+    return n - 0x30
+  }
+
+  if hex and n >= 0x61 and n <= 0x66 {
+    return n - 0x57
+  }
+
+  if hex and n >= 0x41 and n <= 0x46 {
+    return n - 0x37
+  }
+
+  return -1
+}
+
+def _hex(n: number) {
+  var digits = '0123456789ABCDEF'
+  var out = []
+
+  while n > 0 or out.length() < 4 {
+    out.append(digits[n % 16])
+    n = n // 16
+  }
+
+  out.reverse()
+  return ''.join(out)
+}
+
+# The prefixes in scope at _context_ for a fragment parsed there: the
+# context's own prefix and namespace, and the declarations on it and its
+# ancestors, the nearest winning.
+def _scope_of(context) {
+  var scope = { xml: XML_NAMESPACE }
+
+  if context == nil or is_string(context) {
+    return scope
+  }
+
+  var chain = []
+  var current = context
+
+  while current != nil {
+    if current.is_element() {
+      chain.append(current)
+    }
+
+    current = current.parent_node
+  }
+
+  var i = chain.length() - 1
+
+  while i >= 0 {
+    var element = chain[i]
+
+    for name, value in element.attributes {
+      if name == 'xmlns' {
+        scope[''] = value
+      } else if name.starts_with('xmlns:') {
+        scope[name[6,]] = value
+      }
+    }
+
+    var prefix = element.prefix()
+
+    if element.namespace != nil or prefix == nil {
+      scope[prefix == nil ? '' : prefix] = element.namespace == nil
+          ? ''
+          : element.namespace
+    }
+
+    i--
+  }
+
+  return scope
+}
+
+# ---------------------------------------------------------------------------
+# Writing
+# ---------------------------------------------------------------------------
+
+# The namespace prefixes in scope while writing: each namespace with the
+# prefixes bound to it, in the order they were bound, and each prefix
+# with the namespace it's bound to now.
+class _Prefixes {
+  var by_namespace = {}
+  var by_prefix = {}
+
+  @new() {
+    self.by_namespace = {}
+    self.by_namespace[XML_NAMESPACE] = ['xml']
+    self.by_prefix = { xml: XML_NAMESPACE }
+  }
+
+  copy() {
+    var copy = _Prefixes()
+    copy.by_namespace = {}
+
+    for namespace, prefixes in self.by_namespace {
+      copy.by_namespace[namespace] = prefixes.clone()
+    }
+
+    copy.by_prefix = self.by_prefix.clone()
+    return copy
+  }
+
+  add(prefix: string, namespace: string) {
+    if !self.by_namespace.contains(namespace) {
+      self.by_namespace[namespace] = []
+    }
+
+    self.by_namespace[namespace].append(prefix)
+    self.by_prefix[prefix] = namespace
+  }
+
+  bound(prefix: string, namespace: string) {
+    return self.by_prefix.get(prefix, nil) == namespace
+  }
+
+  # The prefix to write for _namespace_: _preferred_ when it's bound to
+  # that namespace, otherwise the one bound to it most recently, or
+  # `nil` when none is.
+  preferred(preferred, namespace) {
+    if namespace == nil or !self.by_namespace.contains(namespace) {
+      return nil
+    }
+
+    var found = nil
+
+    for prefix in self.by_namespace[namespace] {
+      if self.by_prefix.get(prefix, nil) != namespace {
+        continue
+      }
+
+      if prefix == preferred {
+        return prefix
+      }
+
+      found = prefix
+    }
+
+    return found
+  }
+
+  # A new prefix such as `ns1`, bound to _namespace_.
+  generate(namespace: string, index: list) {
+    var prefix = 'ns${index[0]}'
+    index[0]++
+
+    while self.by_prefix.contains(prefix) {
+      prefix = 'ns${index[0]}'
+      index[0]++
+    }
+
+    self.add(prefix, namespace)
+    return prefix
+  }
+}
+
+def _write(target, inherited, prefixes, index: list, out: list) {
+  if target.is_element() {
+    _write_element(target, inherited, prefixes, index, out)
+  } else if target.is_cdata_section() {
+    out.append('<![CDATA[')
+    out.append(target.data.replace(']]>', ']]]]><![CDATA[>'))
+    out.append(']]>')
+  } else if target.is_text() {
+    out.append(_escape_text(target.data))
+  } else if target.is_comment() {
+    out.append('<!--')
+    out.append(target.data)
+    out.append('-->')
+  } else if target.is_processing_instruction() {
+    out.append('<?')
+    out.append(target.target)
+
+    if !target.data.is_empty() {
+      out.append(' ')
+      out.append(target.data)
+    }
+
+    out.append('?>')
+  } else if target.is_doctype() {
+    _write_doctype(target, out)
+  } else if target.is_document() {
+    _write_document(target, out, '\n')
+  } else {
+    for child in target.children {
+      _write(child, inherited, prefixes, index, out)
+    }
+  }
+}
+
+def _write_document(document, out: list, separator: string) {
+  var parts = []
+  var declaration = document.xml_declaration
+
+  if declaration != nil {
+    var text = '<?xml version="${declaration.get("version", "1.0")}"'
+
+    if declaration.get('encoding', nil) != nil {
+      text += ' encoding="${declaration.encoding}"'
+    }
+
+    if declaration.get('standalone', nil) != nil {
+      text += ' standalone="${declaration.standalone ? "yes" : "no"}"'
+    }
+
+    parts.append(text + '?>')
+  }
+
+  for child in document.children {
+    var piece = []
+    _write(child, nil, _Prefixes(), [1], piece)
+    parts.append(''.join(piece))
+  }
+
+  out.append(separator.join(parts))
+}
+
+def _write_doctype(doctype, out: list) {
+  out.append('<!DOCTYPE ')
+  out.append(doctype.name)
+
+  if !doctype.public_id.is_empty() {
+    out.append(' PUBLIC ')
+    out.append(_literal(doctype.public_id))
+  } else if !doctype.system_id.is_empty() {
+    out.append(' SYSTEM')
+  }
+
+  if !doctype.system_id.is_empty() {
+    out.append(' ')
+    out.append(_literal(doctype.system_id))
+  }
+
+  if !doctype.internal_subset.is_empty() {
+    out.append(' [')
+    out.append(doctype.internal_subset)
+    out.append(']')
+  }
+
+  out.append('>')
+}
+
+# An identifier in whichever quotes it doesn't contain.
+def _literal(value: string) {
+  return value.contains('"') ? "'" + value + "'" : '"' + value + '"'
+}
+
+# Writes an element as the XML serialization algorithm of the DOM
+# Parsing specification does, declaring a namespace wherever the
+# element or one of its attributes needs one that isn't in scope.
+def _write_element(element, inherited, outer, index: list, out: list) {
+  var prefixes = outer.copy()
+  var local_prefixes = {}
+  var local_default = _record_namespaces(element, prefixes, local_prefixes)
+  var namespace = element.namespace
+  var local = element.local_name()
+  var prefix = element.prefix()
+  var skip_default = false
+  var qualified = local
+
+  out.append('<')
+
+  if inherited == namespace {
+    skip_default = local_default != nil
+
+    if namespace == XML_NAMESPACE {
+      qualified = 'xml:' + local
+    }
+
+    out.append(qualified)
+  } else {
+    var candidate = prefixes.preferred(prefix, namespace)
+
+    if candidate != nil {
+      qualified = candidate + ':' + local
+
+      if local_default != nil and local_default != XML_NAMESPACE {
+        inherited = local_default.is_empty() ? nil : local_default
+      }
+
+      out.append(qualified)
+    } else if prefix != nil and namespace != nil {
+      if local_prefixes.contains(prefix) or
+          prefixes.by_prefix.contains(prefix) {
+        prefix = prefixes.generate(namespace, index)
+      } else {
+        prefixes.add(prefix, namespace)
+      }
+
+      qualified = prefix + ':' + local
+      out.append(qualified)
+      out.append(' xmlns:${prefix}="${_escape_attribute(namespace)}"')
+
+      if local_default != nil {
+        inherited = local_default.is_empty() ? nil : local_default
+      }
+    } else if local_default == nil or
+        local_default != (namespace == nil ? '' : namespace) {
+      skip_default = true
+      inherited = namespace
+      out.append(qualified)
+      out.append(
+        ' xmlns="${_escape_attribute(namespace == nil ? "" : namespace)}"',
+      )
+    } else {
+      inherited = namespace
+      out.append(qualified)
+    }
+  }
+
+  _write_attributes(element, prefixes, local_prefixes, skip_default, index, out)
+
+  var template = namespace == HTML_NAMESPACE and element.content != nil
+
+  if element.children.is_empty() and !template {
+    if namespace == HTML_NAMESPACE and node.VOID_ELEMENTS.contains(local) {
+      out.append(' />')
+      return
+    }
+
+    if namespace != HTML_NAMESPACE {
+      out.append('/>')
+      return
+    }
+  }
+
+  out.append('>')
+
+  for child in (template ? element.content : element).children {
+    _write(child, inherited, prefixes, index, out)
+  }
+
+  out.append('</')
+  out.append(qualified)
+  out.append('>')
+}
+
+# Records the prefixes that _element_ declares, and returns the default
+# namespace it declares, or `nil` when it declares none.
+def _record_namespaces(element, prefixes, local_prefixes: dict) {
+  var declared = nil
+
+  for name, value in element.attributes {
+    if element.attribute_namespace(name) != XMLNS_NAMESPACE {
+      continue
+    }
+
+    if name == 'xmlns' {
+      declared = value
+      continue
+    }
+
+    if !name.starts_with('xmlns:') {
+      continue
+    }
+
+    var prefix = name[6,]
+
+    if value == XML_NAMESPACE or
+        value.is_empty() or
+        prefixes.bound(prefix, value) {
+      continue
+    }
+
+    prefixes.add(prefix, value)
+    local_prefixes[prefix] = value
+  }
+
+  return declared
+}
+
+def _write_attributes(
+  element,
+  prefixes,
+  local_prefixes: dict,
+  skip_default: bool,
+  index: list,
+  out: list,
+) {
+  for name, value in element.attributes {
+    var namespace = element.attribute_namespace(name)
+    var prefix = nil
+    var local = name
+
+    if namespace != nil {
+      var colon = name.index_of(':')
+
+      if colon > 0 {
+        prefix = name[0, colon]
+        local = name[colon + 1,]
+      }
+    }
+
+    var candidate = nil
+
+    if namespace == XMLNS_NAMESPACE {
+      if value == XML_NAMESPACE or
+          (prefix == nil and skip_default) or
+          (prefix != nil and local_prefixes.get(local, nil) != value) {
+        continue
+      }
+
+      candidate = prefix
+    } else if namespace != nil {
+      candidate = prefixes.preferred(prefix, namespace)
+
+      if candidate == nil {
+        candidate = prefixes.generate(namespace, index)
+        out.append(' xmlns:${candidate}="${_escape_attribute(namespace)}"')
+      }
+    }
+
+    out.append(' ')
+
+    if candidate != nil {
+      out.append(candidate)
+      out.append(':')
+    }
+
+    out.append(local)
+    out.append('="')
+    out.append(_escape_attribute(value))
+    out.append('"')
+  }
+}
+
+# Text escaped so that it reads back the same: `&`, `<` and `>`, and a
+# carriage return, which reading would otherwise turn into a line feed.
+def _escape_text(text: string) {
+  if !text.contains('&') and
+      !text.contains('<') and
+      !text.contains('>') and
+      !text.contains('\r') {
+    return text
+  }
+
+  return text
+      .replace('&', '&amp;')
+      .replace('<', '&lt;')
+      .replace('>', '&gt;')
+      .replace('\r', '&#13;')
+}
+
+# An attribute value escaped so that it reads back the same. Tabs and
+# line ends become character references, because reading an attribute
+# value turns them into spaces.
+def _escape_attribute(value: string) {
+  return value
+      .replace('&', '&amp;')
+      .replace('"', '&quot;')
+      .replace('<', '&lt;')
+      .replace('>', '&gt;')
+      .replace('\t', '&#9;')
+      .replace('\n', '&#10;')
+      .replace('\r', '&#13;')
+}

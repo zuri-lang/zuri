@@ -41,6 +41,14 @@
  * ASCII case, as HTML itself treats them. IDs, class names and
  * attribute *values* are compared exactly, as in standards-mode HTML.
  *
+ * ### XML documents
+ *
+ * In an XML document every name is compared exactly, as CSS requires
+ * outside HTML. A type selector matches the local name of an element in
+ * any namespace, so `item` matches `<item>`, `<x:item>` and an `<item>`
+ * in a default namespace alike. To match a prefixed attribute name,
+ * escape its colon, as in the selector string `'[xml\\:lang]'`.
+ *
  * @copyright 2026, Richard Ore and The Zuri Contributors
  */
 
@@ -85,6 +93,12 @@ class AttributeTest {
   var name = ''
 
   /**
+   * The attribute name as the selector wrote it, which is what an
+   * element of an XML document is matched against.
+   */
+  var written_name = ''
+
+  /**
    * The value the attribute must equal, or `nil` when the test is a
    * bare presence check.
    */
@@ -96,7 +110,8 @@ class AttributeTest {
    * @constructor
    */
   @new(name: string, value: ?string) {
-    self.name = name
+    self.name = name.lower()
+    self.written_name = name
     self.value = value
   }
 
@@ -107,11 +122,13 @@ class AttributeTest {
    * @returns bool
    */
   matches(element) {
+    var name = element.xml ? self.written_name : self.name
+
     if self.value == nil {
-      return element.has_attribute(self.name)
+      return element.has_attribute(name)
     }
 
-    return element.get_attribute(self.name) == self.value
+    return element.get_attribute(name) == self.value
   }
 }
 
@@ -255,6 +272,13 @@ class CompoundSelector {
   var tag_name = nil
 
   /**
+   * The type selector's tag name as the selector wrote it, which is
+   * what the local name of an element of an XML document is matched
+   * against.
+   */
+  var written_tag_name = nil
+
+  /**
    * The id the element must carry, or `nil`.
    */
   var id = nil
@@ -290,8 +314,14 @@ class CompoundSelector {
    * @returns bool
    */
   matches(element) {
-    if self.tag_name != nil and element.tag_name.lower() != self.tag_name {
-      return false
+    if self.tag_name != nil {
+      if element.xml {
+        if element.local_name() != self.written_tag_name {
+          return false
+        }
+      } else if element.tag_name.lower() != self.tag_name {
+        return false
+      }
     }
 
     if self.id != nil and element.get_attribute('id') != self.id {
@@ -634,7 +664,8 @@ def _parse_compound(state: dict) {
       state.pos++
       parts++
     } else if _is_name_start(c) {
-      compound.tag_name = _read_identifier(state).lower()
+      compound.written_tag_name = _read_identifier(state)
+      compound.tag_name = compound.written_tag_name.lower()
       parts++
     }
   }
@@ -682,7 +713,7 @@ def _parse_attribute(state: dict) {
   state.pos++
   _skip_whitespace(state)
 
-  var name = _read_identifier(state).lower()
+  var name = _read_identifier(state)
   _skip_whitespace(state)
 
   if _at_end(state) {

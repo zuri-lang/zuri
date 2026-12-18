@@ -22,6 +22,7 @@
 import .node
 import .tokenizer
 import .elements
+import .xml
 
 import .namespaces { HTML_NAMESPACE, SVG_NAMESPACE, MATHML_NAMESPACE }
 
@@ -4471,11 +4472,23 @@ def _same_formatting_shape(a, b) {
  *   if scripting were enabled. With the default, the content of
  *   `<noscript>` is parsed as markup, which suits a program that reads
  *   a page instead of rendering it. Nothing is ever run, either way.
+ * - `xml`, a bool that defaults to `false`: read _source_ as an XML
+ *   document instead, as described in `html.xml`. _source_ can then be
+ *   bytes, which are decoded from their byte order mark or encoding
+ *   declaration.
+ * - `dtd`, a bool that defaults to `true`: with `false`, an XML
+ *   document that has a `<!DOCTYPE>` raises an `XmlError`.
+ * - `max_entity_depth`, a number that defaults to 20: how deeply entity
+ *   references can nest in an XML document.
+ * - `max_entity_expansion`, a number that defaults to 100: how many
+ *   times the length of an XML document the text from its entity
+ *   references can add up to. Up to 1,048,576 characters are always
+ *   allowed.
  *
- * The source is treated as UTF-8 text that has already been decoded.
- * There's no character set detection, byte order mark handling or
- * `<meta charset>` processing, because a Zuri string is already Unicode
- * by the time it gets here.
+ * An HTML source is treated as UTF-8 text that has already been
+ * decoded. There's no character set detection, byte order mark handling
+ * or `<meta charset>` processing, because a Zuri string is already
+ * Unicode by the time it gets here.
  *
  * ```zuri-repl
  * %> import html
@@ -4486,14 +4499,36 @@ def _same_formatting_shape(a, b) {
  * '<body><p>Hello</p><p>World</p></body>'
  * ```
  *
- * @param string source
+ * An XML document has no error recovery. The first well-formedness
+ * error raises an `XmlError` with the position it was found at.
+ *
+ * ```zuri
+ * import html
+ *
+ * var doc = html.parse('<feed><entry id="1"/><entry id="2"/></feed>', { xml: true })
+ *
+ * echo doc.content_type()                         # application/xml
+ * echo doc.query_selector_all('entry').length()   # 2
+ * echo doc.outer_html()   # <feed><entry id="1"/><entry id="2"/></feed>
+ * ```
+ *
+ * @param string|bytes source
  * @param ?dict options
  * @returns Document
+ * @throws XmlError when `xml` is `true` and _source_ isn't well-formed
+ *   XML.
+ * @throws TypeError when _source_ is bytes and `xml` isn't `true`.
  */
-def parse(source: string, options: ?dict) {
+def parse(source: string|bytes, options: ?dict) {
   if options == nil {
     options = {}
   }
+
+  if options.get('xml', false) == true {
+    return xml.parse(source, options)
+  }
+
+  _require_text(source)
 
   var scripting = options.get('scripting', false)
 
@@ -4506,11 +4541,14 @@ def parse(source: string, options: ?dict) {
 }
 
 /**
- * Reads the file at _path_ and parses it as HTML.
+ * Reads the file at _path_ and parses it as HTML, or as XML with
+ * `{ xml: true }`.
  *
- * The file is read as UTF-8. Bytes that aren't valid UTF-8 are replaced
- * with U+FFFD, instead of causing an error, so a file with the wrong
- * encoding still produces something you can inspect.
+ * An HTML file is read as UTF-8. Bytes that aren't valid UTF-8 are
+ * replaced with U+FFFD, instead of causing an error, so a file with the
+ * wrong encoding still produces something you can inspect. An XML file
+ * is read as bytes, and decoded from its byte order mark or encoding
+ * declaration.
  *
  * ```zuri
  * import html
@@ -4523,8 +4561,14 @@ def parse(source: string, options: ?dict) {
  * @param ?dict options The same options as for `parse()`.
  * @returns Document
  * @throws Error if the file can't be read.
+ * @throws XmlError when `xml` is `true` and the file isn't well-formed
+ *   XML.
  */
 def parse_file(path: string, options: ?dict) {
+  if options != nil and options.get('xml', false) == true {
+    return xml.parse(file(path, 'rb').read(), options)
+  }
+
   var handle = file(path)
   var source = handle.read()
 
@@ -4547,6 +4591,10 @@ def parse_file(path: string, options: ?dict) {
  * children are detached from any document, ready to be inserted
  * wherever you want them.
  *
+ * With `{ xml: true }`, _source_ is read as XML content. The namespace
+ * prefixes in scope at _context_ are in scope for _source_ as well, and
+ * a string or `nil` for _context_ means none but `xml`.
+ *
  * ```zuri-repl
  * %> import html
  * %> html.parse_fragment('<td>x', 'tr').inner_html()
@@ -4555,15 +4603,24 @@ def parse_file(path: string, options: ?dict) {
  * 'x'
  * ```
  *
- * @param string source
+ * @param string|bytes source
  * @param {?Element|string} context
  * @param ?dict options The same options `parse()` takes.
  * @returns DocumentFragment
+ * @throws XmlError when `xml` is `true` and _source_ isn't well-formed
+ *   XML.
+ * @throws TypeError when _source_ is bytes and `xml` isn't `true`.
  */
-def parse_fragment(source: string, context, options: ?dict) {
+def parse_fragment(source: string|bytes, context, options: ?dict) {
   if options == nil {
     options = {}
   }
+
+  if options.get('xml', false) == true {
+    return xml.parse_fragment(source, context, options)
+  }
+
+  _require_text(source)
 
   var scripting = options.get('scripting', false)
   var element = _fragment_context_element(context)
@@ -4585,6 +4642,21 @@ def parse_fragment(source: string, context, options: ?dict) {
   }
 
   return fragment
+}
+
+/**
+ * Raises a `TypeError` when _source_ is bytes, since HTML is read from
+ * text that has already been decoded.
+ *
+ * @param string|bytes source
+ * @throws TypeError
+ */
+def _require_text(source) {
+  if !is_string(source) {
+    raise TypeError(
+      'HTML is read from a string. Decode the bytes first, or pass { xml: true } for an XML document',
+    )
+  }
 }
 
 /**

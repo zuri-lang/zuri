@@ -1,0 +1,1001 @@
+/**
+ * html_xml.zu
+ *
+ * Test suite for XML documents in the `html` module: reading with
+ * `{ xml: true }`, well-formedness errors and their positions, entities
+ * and their limits, the internal subset, skipped entities, namespaces,
+ * CDATA sections and processing instructions, encodings, selectors,
+ * serialization, `set_inner_html()`, `format()`, `minify()`, cloning and
+ * `parse_file()`.
+ */
+
+import html
+import os
+
+var _passed = 0
+
+def ok(label) {
+  _passed++
+  echo '  [PASS] ' + label
+}
+
+def xml(source) {
+  return html.parse(source, { xml: true })
+}
+
+def error_of(fn) {
+  var found = nil
+
+  catch {
+    fn()
+  } as e {
+    found = e
+  }
+
+  return found
+}
+
+# Parses _source_ and checks that it raises an XmlError with _code_ at
+# _line_ and _column_.
+def fails(source, code, line, column) {
+  var e = error_of(@() => xml(source))
+
+  assert e != nil, 'expected ${code} for ${source}, and it parsed'
+  assert instance_of(e, html.XmlError),
+      'expected an XmlError for ${source}, got ${e.type}: ${e.message}'
+  assert e.code == code and e.line == line and e.column == column,
+      'expected ${code} at ${line}:${column} for ${source}, got ${e.to_string()}'
+
+  return e
+}
+
+# Every node under _root_, _root_ included.
+def all_nodes(root) {
+  var found = []
+  var pending = [root]
+
+  while !pending.is_empty() {
+    var current = pending.pop()
+    found.append(current)
+
+    for child in current.children {
+      pending.append(child)
+    }
+  }
+
+  return found
+}
+
+# _text_ as UTF-16 bytes, with a byte order mark when _bom_ is true.
+def utf16(text, little, bom) {
+  var out = []
+
+  if bom {
+    out.extend(little ? [0xff, 0xfe] : [0xfe, 0xff])
+  }
+
+  for c in text {
+    var n = c.ord()
+    var units = [n]
+
+    if n > 0xffff {
+      n -= 0x10000
+      units = [0xd800 + (n >> 10), 0xdc00 + (n & 0x3ff)]
+    }
+
+    for unit in units {
+      var high = unit >> 8
+      var low = unit & 0xff
+
+      out.extend(little ? [low, high] : [high, low])
+    }
+  }
+
+  return bytes(out)
+}
+
+echo '═══════════════════════════════════════════════════════'
+echo '  html.xml: test suite'
+echo '═══════════════════════════════════════════════════════'
+
+# ---------------------------------------------------------------------------
+# Reading a document
+# ---------------------------------------------------------------------------
+var doc = xml(
+  '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      '<!-- feed -->\n' +
+      '<Feed Lang="en"><Entry ID="1">First</Entry><Entry ID="2"/></Feed>\n' +
+      '<?done now?>\n',
+)
+
+assert doc.is_document() and doc.xml, 'an XML document must be marked as XML'
+assert doc.content_type() == 'application/xml',
+    'an XML document must report application/xml'
+assert html.parse('<p>x</p>').content_type() == 'text/html',
+    'an HTML document must report text/html'
+assert !html.parse('<p>x</p>').xml, 'an HTML document must not be marked as XML'
+ok('parse() with { xml: true } returns an XML document')
+
+assert doc.xml_declaration.version == '1.0' and
+    doc.xml_declaration.encoding == 'UTF-8' and
+    doc.xml_declaration.standalone == nil,
+    'the XML declaration must be kept with its values'
+assert xml('<a/>').xml_declaration == nil,
+    'a document without a declaration must have nil'
+assert xml('<?xml version="1.0" standalone="no"?><a/>')
+        .xml_declaration
+        .standalone ==
+    false,
+    'standalone="no" must be false'
+ok('the XML declaration')
+
+var root = doc.document_element()
+
+assert root.tag_name == 'Feed', 'element names must keep their case'
+assert root.namespace == nil, 'an element in no namespace must have nil'
+assert root.get_attribute('Lang') == 'en',
+    'attribute names must keep their case'
+assert root.get_attribute('lang') == nil,
+    'attribute names must be matched exactly'
+assert root.children.length() == 2 and root.children[1].children.is_empty(),
+    '<Entry ID="2"/> must be an empty element'
+assert root.children[0].text_content() == 'First', 'text must be read'
+assert doc.children.length() == 3, 'white space outside the root is not kept'
+assert doc.children[0].is_comment() and doc.children[0].data == ' feed ',
+    'a comment before the root must be kept'
+assert doc.children[2].is_processing_instruction(),
+    'a processing instruction after the root must be kept'
+
+for each in all_nodes(doc) {
+  assert each.xml, 'every node of an XML document must be marked as XML'
+}
+
+ok('elements, attributes, text and the prolog')
+
+assert xml('<a>  <b/>\n  </a>').document_element().children.length() == 3,
+    'white space inside the root is text, as in any XML parser'
+assert xml('<a>x\r\ny\rz</a>').document_element().text_content() == 'x\ny\nz',
+    'line ends must be normalized to \\n'
+assert xml('\ufeff<a/>').document_element().tag_name == 'a',
+    'a byte order mark at the start of a string must be ignored'
+ok('white space and line ends')
+
+# ---------------------------------------------------------------------------
+# Well-formedness errors
+# ---------------------------------------------------------------------------
+var mismatch = fails('<a><b></a>', 'mismatched_tag', 1, 7)
+
+assert mismatch.message ==
+    'the end tag </a> does not match the open element <b>',
+    'the message must name both tags'
+assert mismatch.to_string() ==
+    '<XmlError: mismatched_tag at 1:7: the end tag </a> does not match the open element <b>>',
+    'to_string() must give the code, the position and the message'
+ok('XmlError carries a code, a line, a column and a message')
+
+fails('<a>\n  <b>\n</a>', 'mismatched_tag', 3, 1)
+fails('<a>\r\n</b>', 'mismatched_tag', 2, 1)
+fails('<a></b>', 'mismatched_tag', 1, 4)
+fails('<a>', 'unclosed_element', 1, 1)
+fails('<a><b>', 'unclosed_element', 1, 4)
+ok('tags must nest and close')
+
+fails('', 'no_root', 1, 1)
+fails('<!-- only a comment -->', 'no_root', 1, 24)
+fails('<a/><b/>', 'content_after_root', 1, 5)
+fails('<a/>text', 'content_after_root', 1, 5)
+fails('<a/><!DOCTYPE a>', 'content_after_root', 1, 5)
+fails('text<a/>', 'bad_text', 1, 1)
+fails('<a>]]></a>', 'bad_text', 1, 4)
+ok('one root element, and nothing but markup around it')
+
+fails('<a x="1" x="2"/>', 'duplicate_attribute', 1, 10)
+fails('<a x=1/>', 'bad_attribute_value', 1, 6)
+fails('<a x="<"/>', 'bad_attribute_value', 1, 7)
+fails('<a x/>', 'bad_tag', 1, 5)
+fails('<a x="1"y="2"/>', 'bad_tag', 1, 9)
+fails('<a><1/></a>', 'bad_tag', 1, 5)
+fails('<a></a >x</a>', 'content_after_root', 1, 9)
+ok('attributes and tags')
+
+fails('<a>&#0;</a>', 'invalid_character', 1, 4)
+fails('<a>&#xD800;</a>', 'invalid_character', 1, 4)
+fails('<a>&#x110000;</a>', 'invalid_character', 1, 4)
+fails('<a>\u0001</a>', 'invalid_character', 1, 4)
+fails('<a>\ufffe</a>', 'invalid_character', 1, 4)
+fails('<a>&x</a>', 'bad_reference', 1, 4)
+fails('<a>&#xZ;</a>', 'bad_reference', 1, 4)
+ok('characters and references XML does not allow')
+
+fails('<a><!-- a -- b --></a>', 'bad_comment', 1, 11)
+fails('<a><!-- open</a>', 'bad_comment', 1, 4)
+fails('<a><![CDATA[x</a>', 'bad_cdata', 1, 4)
+fails('<a><?pi</a>', 'bad_processing_instruction', 1, 8)
+fails('<a><?xml x?></a>', 'bad_declaration', 1, 4)
+fails('<a><?a:b x?></a>', 'bad_name', 1, 4)
+ok('comments, CDATA sections and processing instructions')
+
+fails(' <?xml version="1.0"?><a/>', 'bad_declaration', 1, 2)
+fails('<?xml version="2.0"?><a/>', 'bad_declaration', 1, 16)
+fails('<?xml encoding="UTF-8"?><a/>', 'bad_declaration', 1, 7)
+fails('<?xml version="1.0" standalone="maybe"?><a/>', 'bad_declaration', 1, 33)
+fails(
+  '<?xml version="1.0" standalone="yes" encoding="UTF-8"?><a/>',
+  'bad_declaration',
+  1,
+  38,
+)
+assert xml('<?xml version="1.9"?><a/>').xml_declaration.version == '1.9',
+    'a 1.x version must be read as XML 1.0, as the fifth edition says'
+ok('the XML declaration must be well-formed and come first')
+
+fails('<a:b:c/>', 'bad_name', 1, 1)
+fails('<!DOCTYPE a [<!ELEMENT a (b|c,d)>]><a/>', 'bad_doctype', 1, 30)
+fails('<!DOCTYPE a><!DOCTYPE a><a/>', 'bad_doctype', 1, 13)
+ok('names and the doctype')
+
+var refused = error_of(
+  @() => html.parse('<!DOCTYPE a><a/>', { xml: true, dtd: false }),
+)
+
+assert refused != nil and refused.code == 'dtd_not_allowed',
+    '{ dtd: false } must raise for a doctype'
+assert html.parse('<a/>', { xml: true, dtd: false }).document_element() != nil,
+    '{ dtd: false } must still read a document without one'
+ok('{ dtd: false }')
+
+# ---------------------------------------------------------------------------
+# Entities and character references
+# ---------------------------------------------------------------------------
+var predefined = xml(
+  '<a t="&lt;&amp;&gt;&quot;&apos;">&lt;&amp;&gt;&quot;&apos;</a>',
+).document_element()
+
+assert predefined.get_attribute('t') == '<&>"\'',
+    'the five predefined entities must work in attributes'
+assert predefined.text_content() == '<&>"\'',
+    'the five predefined entities must work in text'
+assert xml('<a>&#65;&#x42;&#x1F600;</a>').document_element().text_content() ==
+    'AB\U0001f600',
+    'decimal and hexadecimal character references must work'
+ok('predefined entities and character references')
+
+var markup = xml('<!DOCTYPE a [<!ENTITY e "<b>bold</b> text">]><a>&e;</a>')
+    .document_element()
+
+assert markup.children[0].is_element() and markup.children[0].tag_name == 'b',
+    'markup in an entity must become elements'
+assert markup.outer_html() == '<a><b>bold</b> text</a>',
+    'the text of an entity must be read in place of the reference'
+assert xml(
+      '<!DOCTYPE a [<!ENTITY inner "x"><!ENTITY outer "[&inner;]">]><a>&outer;</a>',
+    )
+        .document_element()
+        .text_content() ==
+    '[x]',
+    'an entity can refer to another entity'
+ok('internal general entities')
+
+# Appendix D of the specification: character references in an entity
+# value are expanded when it's declared, entity references when it's
+# used.
+var appendix = xml(
+  '<!DOCTYPE a [<!ENTITY example "<p>An ampersand (&#38;#38;) may be escaped ' +
+      'numerically (&#38;#38;#38;) or with a general entity (&amp;amp;).</p>">]>' +
+      '<a>&example;</a>',
+)
+
+assert appendix.query_selector('p').text_content() ==
+    'An ampersand (&) may be escaped numerically (&#38;) or with a general entity (&amp;).',
+    'the example in Appendix D must expand as the specification shows'
+ok('character references in entity values, as in Appendix D')
+
+var spaces = xml(
+  '<!DOCTYPE a [<!ENTITY tab "x&#9;y">]><a plain=" x\ty\nz " kept="a&#10;b" deep="&tab;"/>',
+)
+    .document_element()
+
+assert spaces.get_attribute('plain') == ' x y z ',
+    'white space in an attribute value must become spaces'
+assert spaces.get_attribute('kept') == 'a\nb',
+    'a character reference to a line feed must be kept'
+assert spaces.get_attribute('deep') == 'x y',
+    'white space from an entity in an attribute must become a space'
+ok('attribute value normalization')
+
+var typed = xml(
+  '<!DOCTYPE a [<!ATTLIST a ids NMTOKENS #IMPLIED kind CDATA "plain" ' +
+      'fixed CDATA #FIXED "yes" note CDATA #IMPLIED>]>' +
+      '<a ids="  x   y " note="  n  "/>',
+)
+    .document_element()
+
+assert typed.get_attribute('ids') == 'x y',
+    'a tokenized attribute must have its spaces collapsed'
+assert typed.get_attribute('note') == '  n  ', 'CDATA must not be collapsed'
+assert typed.get_attribute('kind') == 'plain', 'a default value must be applied'
+assert typed.get_attribute('fixed') == 'yes', 'a #FIXED value must be applied'
+assert xml('<!DOCTYPE a [<!ATTLIST a kind CDATA "plain">]><a kind="other"/>')
+        .document_element()
+        .get_attribute('kind') ==
+    'other',
+    'a value in the tag must win over the default'
+ok('attribute list declarations: types, defaults and #FIXED')
+
+assert xml('<!DOCTYPE a [<!ENTITY e "first"><!ENTITY e "second">]><a>&e;</a>')
+        .document_element()
+        .text_content() ==
+    'first',
+    'the first declaration of an entity must win'
+assert xml(
+      '<!DOCTYPE a [<!ATTLIST a k CDATA "first"><!ATTLIST a k CDATA "second">]><a/>',
+    )
+        .document_element()
+        .get_attribute('k') ==
+    'first',
+    'the first declaration of an attribute must win'
+assert xml('<!DOCTYPE a [<!ENTITY lt "&#38;#60;">]><a>&lt;</a>')
+        .document_element()
+        .text_content() ==
+    '<',
+    'a predefined entity must keep its meaning'
+ok('the first declaration wins')
+
+fails('<a>&x;</a>', 'undeclared_entity', 1, 4)
+fails('<!DOCTYPE a [<!ENTITY y "1">]><a>&x;</a>', 'undeclared_entity', 1, 34)
+fails('<!DOCTYPE a [<!ENTITY e "&e;">]><a>&e;</a>', 'recursive_entity', 1, 36)
+fails(
+  '<!DOCTYPE a [<!ENTITY a1 "&a2;"><!ENTITY a2 "&a1;">]><a>&a1;</a>',
+  'recursive_entity',
+  1,
+  57,
+)
+fails(
+  '<!DOCTYPE a [<!NOTATION n SYSTEM "n"><!ENTITY e SYSTEM "e" NDATA n>]><a>&e;</a>',
+  'unparsed_entity',
+  1,
+  73,
+)
+fails(
+  '<!DOCTYPE a [<!ENTITY e SYSTEM "e.xml">]><a b="&e;"/>',
+  'external_entity',
+  1,
+  48,
+)
+fails('<a b="&x;"/>', 'undeclared_entity', 1, 7)
+ok('entities that cannot be used')
+
+var inside = fails(
+  '<!DOCTYPE a [<!ENTITY e "<b>">]><a>&e;</a>',
+  'unclosed_element',
+  1,
+  36,
+)
+
+assert inside.message.ends_with(' (in the text of &e;)'),
+    'an error in the text of an entity must say which entity'
+ok('an error inside an entity points to the reference')
+
+var laughs = '<!DOCTYPE lolz [<!ENTITY lol0 "lol">'
+
+for level in 1..10 {
+  laughs += '<!ENTITY lol${level} "' + '&lol${level - 1};' * 10 + '">'
+}
+
+laughs += ']><lolz>&lol9;</lolz>'
+fails(laughs, 'entity_expansion', 1, laughs.length() - 12)
+
+var chain = '<!DOCTYPE a [<!ENTITY e0 "end">'
+
+for level in 1..6 {
+  chain += '<!ENTITY e${level} "&e${level - 1};">'
+}
+
+chain += ']><a>&e5;</a>'
+
+assert xml(chain).document_element().text_content() == 'end',
+    'entities nested within the limit must expand'
+
+var deep = error_of(
+  @() => html.parse(chain, { xml: true, max_entity_depth: 3 }),
+)
+
+assert deep != nil and deep.code == 'entity_depth',
+    'max_entity_depth must limit nesting'
+
+var big = '<!DOCTYPE a [<!ENTITY e "' +
+    'x' * 1000 +
+    '">]><a>' +
+    '&e;' * 2000 +
+    '</a>'
+var too_big = error_of(@() => xml(big))
+
+assert too_big != nil and too_big.code == 'entity_expansion',
+    'two million characters from a small document must raise'
+assert html
+        .parse(big, { xml: true, max_entity_expansion: 1000 })
+        .document_element()
+        .text_content()
+        .length() ==
+    2000000,
+    'max_entity_expansion must raise the limit'
+ok('entity limits stop a billion laughs, and the options set them')
+
+# ---------------------------------------------------------------------------
+# The internal subset
+# ---------------------------------------------------------------------------
+var typed_doc = xml(
+  '<!DOCTYPE note PUBLIC "-//Example//DTD Note//EN" "note.dtd" [<!ENTITY who "Ada">]><note/>',
+)
+var doctype = typed_doc.doctype()
+
+assert doctype.name == 'note' and
+    doctype.public_id == '-//Example//DTD Note//EN' and
+    doctype.system_id == 'note.dtd',
+    'the doctype must keep its name and identifiers'
+assert doctype.internal_subset == '<!ENTITY who "Ada">',
+    'the doctype must keep its internal subset as written'
+ok('the doctype')
+
+assert xml(
+      '<!DOCTYPE a [<!ENTITY % decl "<!ENTITY inner \'from pe\'>"> %decl;]><a>&inner;</a>',
+    )
+        .document_element()
+        .text_content() ==
+    'from pe',
+    'a parameter entity in the internal subset must be read'
+assert xml(
+      '<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)*><!ELEMENT b EMPTY>' +
+          '<!NOTATION gif PUBLIC "image/gif"><!-- c --><?pi x?>]><a/>',
+    )
+        .document_element()
+        .tag_name ==
+    'a',
+    'element and notation declarations, comments and instructions must be read'
+fails('<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>', 'bad_doctype', 1, 37)
+fails(
+  '<!DOCTYPE a [<!ENTITY % p "x"><!ENTITY e "%p;">]><a/>',
+  'bad_doctype',
+  1,
+  43,
+)
+ok('parameter entities and declarations in the internal subset')
+
+# Section 5.1: after a parameter entity that isn't read, later entity and
+# attribute list declarations are not used, unless the document is
+# standalone. Their syntax is still checked.
+var stopped = xml(
+  '<!DOCTYPE a [<!ENTITY before "1"><!ENTITY % ext SYSTEM "ext.dtd">%ext;' +
+      '<!ENTITY after "2"><!ATTLIST a x CDATA "d">]><a>&before;&after;</a>',
+)
+
+assert stopped.document_element().text_content() == '1',
+    'declarations after an unread parameter entity must not be used'
+assert !stopped.document_element().has_attribute('x'),
+    'attribute defaults after an unread parameter entity must not be used'
+
+var standalone = xml(
+  '<?xml version="1.0" standalone="yes"?><!DOCTYPE a [<!ENTITY % ext SYSTEM "ext.dtd">' +
+      '%ext;<!ENTITY after "2">]><a>&after;</a>',
+)
+
+assert standalone.document_element().text_content() == '2',
+    'a standalone document must keep using its declarations'
+fails(
+  '<!DOCTYPE a [<!ENTITY % ext SYSTEM "x">%ext;<!ENTITY bad>]><a/>',
+  'bad_doctype',
+  1,
+  57,
+)
+ok('section 5.1: declarations after an unread parameter entity')
+
+# ---------------------------------------------------------------------------
+# Skipped entities
+# ---------------------------------------------------------------------------
+var external_dtd = xml('<!DOCTYPE a SYSTEM "a.dtd"><a>x&maybe;y</a>')
+
+assert external_dtd.document_element().outer_html() == '<a>xy</a>',
+    'an entity that may be declared in the external DTD must be left out'
+assert external_dtd.skipped_entities == ['maybe'],
+    'the entity that was left out must be listed'
+assert xml('<a/>').skipped_entities == [], 'nothing must be listed by default'
+assert html.parse('<p>&x;</p>').skipped_entities == [],
+    'an HTML document must list nothing'
+
+var after_pe = xml(
+  '<!DOCTYPE a [<!ENTITY % pe "<!ENTITY ent1 \'text\'>"> %pe;]><a>&ent1;&ent2;</a>',
+)
+
+assert after_pe.document_element().text_content() == 'text' and
+    after_pe.skipped_entities == ['ent2'],
+    'any parameter entity reference makes an undeclared entity a validity error'
+
+var external = xml(
+  '<!DOCTYPE a [<!ENTITY chapter SYSTEM "chapter.xml">]><a>1&chapter;2</a>',
+)
+
+assert external.document_element().text_content() == '12' and
+    external.skipped_entities == ['chapter'],
+    'an external entity in content must be left out and listed'
+assert stopped.skipped_entities == ['%ext', 'after'],
+    'an unread parameter entity must be listed with %'
+assert xml('<!DOCTYPE a SYSTEM "a.dtd"><a b="1&x;2"/>')
+        .document_element()
+        .get_attribute('b') ==
+    '12',
+    'an undeclared entity in an attribute must be left out when allowed'
+ok('references XML lets a non-validating processor skip')
+
+fails(
+  '<?xml version="1.0" standalone="yes"?><!DOCTYPE a SYSTEM "a.dtd"><a>&x;</a>',
+  'undeclared_entity',
+  1,
+  69,
+)
+fails(
+  '<?xml version="1.0" standalone="yes"?><!DOCTYPE a [<!ENTITY % pe ' +
+      '"<!ENTITY ent1 \'text\'>"> %pe;]><a>&ent1;</a>',
+  'undeclared_entity',
+  1,
+  100,
+)
+ok('a standalone document must declare its entities in the internal subset')
+
+# ---------------------------------------------------------------------------
+# Namespaces
+# ---------------------------------------------------------------------------
+var feed = xml(
+  '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:m="urn:media" xml:lang="en">' +
+      '<m:thumb m:size="small" plain="1"/><entry xmlns=""><title/></entry></feed>',
+)
+var feed_root = feed.document_element()
+var thumb = feed_root.children[0]
+var entry = feed_root.children[1]
+
+assert feed_root.namespace == 'http://www.w3.org/2005/Atom',
+    'the default namespace must apply to the element that declares it'
+assert thumb.namespace == 'urn:media' and
+    thumb.tag_name == 'm:thumb' and
+    thumb.prefix() == 'm' and
+    thumb.local_name() == 'thumb',
+    'a prefixed element must be in its prefix\'s namespace'
+assert feed_root.prefix() == nil and feed_root.local_name() == 'feed',
+    'an element without a prefix has none'
+assert thumb.attribute_namespace('m:size') == 'urn:media',
+    'a prefixed attribute must be in its prefix\'s namespace'
+assert thumb.attribute_namespace('plain') == nil,
+    'an attribute without a prefix is in no namespace'
+assert feed_root.attribute_namespace('xml:lang') == html.XML_NAMESPACE,
+    'the xml prefix is always bound'
+assert feed_root.attribute_namespace('xmlns:m') == html.XMLNS_NAMESPACE,
+    'a namespace declaration is in the xmlns namespace'
+assert entry.namespace == nil and entry.children[0].namespace == nil,
+    'xmlns="" must take the default namespace away'
+ok('namespaces of elements and attributes')
+
+var xhtml = xml('<html xmlns="http://www.w3.org/1999/xhtml"><body/></html>')
+
+assert xhtml.document_element().is_html(),
+    'an element in the XHTML namespace is an HTML element'
+assert html.parse('<a:b/>').query_selector('a\\:b').prefix() == nil,
+    'an element of an HTML document has no prefix'
+assert feed.get_elements_by_tag_name('m:thumb').length() == 1,
+    'get_elements_by_tag_name() must match the qualified name'
+assert feed.get_elements_by_tag_name('M:THUMB').is_empty(),
+    'get_elements_by_tag_name() must match case in an XML document'
+assert feed.get_elements_by_tag_name('*').length() == 4,
+    'the * name must match every element'
+ok('XHTML elements and lookups by name')
+
+fails('<p:a/>', 'bad_namespace', 1, 1)
+fails('<a p:x="1"/>', 'bad_namespace', 1, 1)
+fails('<a xmlns:p=""/>', 'bad_namespace', 1, 1)
+fails('<a xmlns:xml="urn:x"/>', 'bad_namespace', 1, 1)
+fails(
+  '<a xmlns:p="http://www.w3.org/XML/1998/namespace"/>',
+  'bad_namespace',
+  1,
+  1,
+)
+fails('<a xmlns:xmlns="urn:x"/>', 'bad_namespace', 1, 1)
+fails('<xmlns:a/>', 'bad_namespace', 1, 1)
+fails(
+  '<a xmlns:p="urn:u" xmlns:q="urn:u" p:x="1" q:x="2"/>',
+  'duplicate_attribute',
+  1,
+  1,
+)
+fails('<a:/>', 'bad_name', 1, 1)
+ok('namespace errors')
+
+# ---------------------------------------------------------------------------
+# CDATA sections and processing instructions
+# ---------------------------------------------------------------------------
+var mixed = xml('<a>x<![CDATA[<b> & ]]>y<?render fast?><?go?></a>')
+    .document_element()
+var cdata = mixed.children[1]
+var instruction = mixed.children[3]
+
+assert cdata.node_type == html.NODE_CDATA_SECTION and cdata.is_cdata_section(),
+    'a CDATA section must be its own kind of node'
+assert cdata.data == '<b> & ', 'a CDATA section must keep its text as written'
+assert mixed.text_content() == 'x<b> & y',
+    'text_content() must include CDATA sections'
+assert instruction.node_type == html.NODE_PROCESSING_INSTRUCTION and
+    instruction.is_processing_instruction(),
+    'a processing instruction must be its own kind of node'
+assert instruction.target == 'render' and instruction.data == 'fast',
+    'a processing instruction must keep its target and data'
+assert mixed.children[4].data == '',
+    'a processing instruction without data must have empty data'
+assert mixed.outer_html() == '<a>x<![CDATA[<b> & ]]>y<?render fast?><?go?></a>',
+    'CDATA sections and processing instructions must be written back'
+ok('CDATA sections and processing instructions')
+
+var holder = xml('<a/>').document_element()
+holder.append_child(html.CDATASection('a]]>b'))
+
+assert holder.outer_html() == '<a><![CDATA[a]]]]><![CDATA[>b]]></a>',
+    ']]> in a CDATA section must be split across two sections'
+
+var html_page = html.parse('<p>x</p>')
+html_page.body().append_child(html.ProcessingInstruction('t', 'd'))
+
+assert html_page.body().inner_html() == '<p>x</p><?t d>',
+    'an HTML document writes a processing instruction the HTML way'
+ok('CDATA sections and processing instructions made in code')
+
+# ---------------------------------------------------------------------------
+# Encodings
+# ---------------------------------------------------------------------------
+var with_bom = xml(bytes([0xef, 0xbb, 0xbf]) + '<a>é</a>'.to_bytes())
+
+assert with_bom.document_element().text_content() == 'é',
+    'UTF-8 with a byte order mark must be read'
+assert xml('<a>é</a>'.to_bytes()).document_element().text_content() == 'é',
+    'bytes without a declaration must be read as UTF-8'
+assert xml(utf16('<a>é\U0001f600</a>', true, true))
+        .document_element()
+        .text_content() ==
+    'é\U0001f600',
+    'UTF-16 little endian with a byte order mark must be read'
+assert xml(utf16('<a>é</a>', false, true)).document_element().text_content() ==
+    'é',
+    'UTF-16 big endian with a byte order mark must be read'
+assert xml(
+      utf16('<?xml version="1.0" encoding="UTF-16BE"?><a>é</a>', false, false),
+    ).document_element().text_content() ==
+    'é',
+    'UTF-16BE without a byte order mark must be found from <?xml'
+assert xml(
+      utf16('<?xml version="1.0" encoding="UTF-16LE"?><a>é</a>', true, false),
+    ).document_element().text_content() ==
+    'é',
+    'UTF-16LE without a byte order mark must be found from <?xml'
+
+var unmarked = error_of(
+  @() => xml(
+    utf16('<?xml version="1.0" encoding="UTF-16"?><a/>', false, false),
+  ),
+)
+
+assert unmarked != nil and unmarked.code == 'encoding_mismatch',
+    'a document declared as UTF-16 must start with a byte order mark'
+ok('UTF-8 and UTF-16')
+
+var latin = xml(
+  '<?xml version="1.0" encoding="ISO-8859-1"?><a>'.to_bytes() +
+      bytes([0xe9]) +
+      '</a>'.to_bytes(),
+)
+
+assert latin.document_element().text_content() == 'é',
+    'ISO 8859-1 must be read from the declaration'
+assert latin.xml_declaration.encoding == 'ISO-8859-1',
+    'the declared encoding must be kept'
+assert xml(
+      '<?xml version="1.0" encoding="windows-1252"?><a>'.to_bytes() +
+          bytes([0x93, 0x41, 0x94]) +
+          '</a>'.to_bytes(),
+    )
+        .document_element()
+        .text_content() ==
+    '“A”',
+    'windows-1252 must be read from the declaration'
+assert xml('<?xml version="1.0" encoding="Shift_JIS"?><a>é</a>')
+        .document_element()
+        .text_content() ==
+    'é',
+    'a string is already text, so its declared encoding is not used'
+ok('single byte encodings and strings')
+
+var invalid = error_of(
+  @() => xml(bytes([0x3c, 0x61, 0x3e, 0xc3, 0x28, 0x3c, 0x2f, 0x61, 0x3e])),
+)
+
+assert invalid != nil and invalid.code == 'bad_encoding',
+    'bytes that are not valid UTF-8 must raise'
+
+var unsupported = error_of(
+  @() => xml('<?xml version="1.0" encoding="Shift_JIS"?><a/>'.to_bytes()),
+)
+
+assert unsupported != nil and unsupported.code == 'unsupported_encoding',
+    'an encoding that cannot be read must raise'
+
+var contradiction = error_of(
+  @() => xml(
+    bytes([0xef, 0xbb, 0xbf]) +
+        '<?xml version="1.0" encoding="UTF-16"?><a/>'.to_bytes(),
+  ),
+)
+
+assert contradiction != nil and contradiction.code == 'encoding_mismatch',
+    'a byte order mark that contradicts the declaration must raise'
+
+var type_error = error_of(@() => html.parse('<p>'.to_bytes()))
+
+assert type_error != nil and type_error.type == 'TypeError',
+    'an HTML document must be given a string'
+ok('encodings that cannot be read')
+
+# ---------------------------------------------------------------------------
+# Selectors
+# ---------------------------------------------------------------------------
+var catalog = xml(
+  '<Catalog xmlns:dc="urn:dc"><Book Lang="en" xml:lang="en"><dc:title>T</dc:title>' +
+      '</Book><book/></Catalog>',
+)
+
+assert catalog.query_selector_all('Book').length() == 1 and
+    catalog.query_selector_all('book').length() == 1 and
+    catalog.query_selector_all('BOOK').is_empty(),
+    'type selectors must match case in an XML document'
+assert catalog.query_selector_all('[Lang]').length() == 1 and
+    catalog.query_selector_all('[lang]').is_empty(),
+    'attribute selectors must match case in an XML document'
+assert catalog.query_selector_all('[xml\\:lang="en"]').length() == 1,
+    'a prefixed attribute must be matched by its escaped name'
+assert catalog.query_selector('title').tag_name == 'dc:title',
+    'a type selector must match the local name in any namespace'
+assert catalog.query_selector('Catalog > Book > title') != nil,
+    'combinators must work in an XML document'
+assert html.parse('<div Class="x"></div>').query_selector('DIV[CLASS]') != nil,
+    'an HTML document must still match without case'
+ok('selectors')
+
+# ---------------------------------------------------------------------------
+# Writing XML
+# ---------------------------------------------------------------------------
+var source = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
+    '<!DOCTYPE note SYSTEM "note.dtd" [<!ENTITY who "Ada">]>\n' +
+    '<!-- head -->\n' +
+    '<n:note xmlns:n="urn:notes" n:id="1"><to>&who;</to>' +
+    '<body><![CDATA[a < b]]></body><?pi data?><empty></empty></n:note>'
+var expected = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
+    '<!DOCTYPE note SYSTEM "note.dtd" [<!ENTITY who "Ada">]>\n' +
+    '<!-- head -->\n' +
+    '<n:note xmlns:n="urn:notes" n:id="1"><to>Ada</to>' +
+    '<body><![CDATA[a < b]]></body><?pi data?><empty/></n:note>'
+var written = xml(source)
+
+assert written.outer_html() == expected,
+    'a document must be written back as XML'
+assert written.to_string() == expected, 'to_string() must be the same'
+assert xml(expected).outer_html() == expected,
+    'what was written must read back the same'
+assert written.document_element().inner_html() ==
+    '<to>Ada</to><body><![CDATA[a < b]]></body><?pi data?><empty/>',
+    'inner_html() must write the children'
+assert html.xml.serialize(written.document_element().children[0]) ==
+    '<to>Ada</to>',
+    'serialize() must write any node'
+ok('documents round-trip')
+
+var escaped = xml('<a/>').document_element()
+escaped.set_text_content('a & b < c > d\r')
+escaped.set_attribute('t', 'say "hi"\t<&>\n\r')
+
+assert escaped.outer_html() ==
+    '<a t="say &quot;hi&quot;&#9;&lt;&amp;&gt;&#10;&#13;">a &amp; b &lt; c &gt; d&#13;</a>',
+    'text and attributes must be escaped'
+ok('escaping')
+
+var listing = xml('<list xmlns="urn:x"><old/></list>')
+var list_root = listing.document_element()
+var item = html.Element('item', 'urn:x')
+var other = html.Element('other', 'urn:y')
+var plain = html.Element('plain')
+plain.namespace = nil
+other.set_attribute('p:size', '1')
+other.set_attribute_namespace('p:size', 'urn:p')
+list_root.append_child(item)
+list_root.append_child(other)
+list_root.append_child(plain)
+
+assert list_root.outer_html() ==
+    '<list xmlns="urn:x"><old/><item/><other xmlns="urn:y" xmlns:ns1="urn:p" ns1:size="1"/>' +
+        '<plain xmlns=""/></list>',
+    'namespaces must be declared where the tree needs them, with a generated prefix for an attribute'
+ok('namespace declarations for elements made in code')
+
+var void_like = xml('<root><br></br><script/></root>').document_element()
+
+assert void_like.inner_html() == '<br/><script/>',
+    'XML has no void or raw text elements'
+ok('HTML element rules do not apply')
+
+# ---------------------------------------------------------------------------
+# set_inner_html(), set_outer_html() and moving nodes
+# ---------------------------------------------------------------------------
+var page = xml('<root xmlns:x="urn:x"><slot/></root>')
+var slot = page.query_selector('slot')
+
+slot.set_inner_html('<x:item a="1"/>text<![CDATA[c]]>')
+
+assert slot.children[0].namespace == 'urn:x' and slot.children[0].xml,
+    'set_inner_html() must read XML with the prefixes in scope'
+assert slot.inner_html() == '<x:item xmlns:x="urn:x" a="1"/>text<![CDATA[c]]>',
+    'inner_html() must declare the prefixes it uses, so it can be read on its own'
+assert page.document_element().outer_html() ==
+    '<root xmlns:x="urn:x"><slot><x:item a="1"/>text<![CDATA[c]]></slot></root>',
+    'a prefix declared on an ancestor must not be declared again'
+
+var unclosed = error_of(@() => slot.set_inner_html('<open>'))
+
+assert unclosed != nil and unclosed.code == 'unclosed_element',
+    'set_inner_html() must raise for content that is not well-formed'
+
+slot.set_outer_html('<Slot/>')
+
+assert page.document_element().children[0].tag_name == 'Slot',
+    'set_outer_html() must read XML'
+ok('set_inner_html() and set_outer_html() in an XML document')
+
+var moved = html.parse('<div Title="t"><p>x</p></div>').query_selector('div')
+
+page.document_element().append_child(moved)
+
+assert moved.xml and moved.children[0].xml,
+    'nodes moved into an XML document must become XML nodes'
+assert moved.outer_html() ==
+    '<div xmlns="http://www.w3.org/1999/xhtml" title="t"><p>x</p></div>',
+    'an HTML element in an XML document must be written with its namespace'
+
+var back = html.parse('<body></body>').body()
+var leaving = xml('<a><B/></a>').document_element()
+
+back.append_child(leaving)
+
+assert !leaving.xml and !leaving.children[0].xml,
+    'nodes moved into an HTML document must become HTML nodes'
+ok('nodes take on the kind of the document they move into')
+
+# ---------------------------------------------------------------------------
+# format() and minify()
+# ---------------------------------------------------------------------------
+assert html.minify('<list>\n  <item> a </item>\n  <!-- c -->\n</list>', {
+      xml: true,
+    }) ==
+    '<list><item> a </item></list>',
+    'minify() must remove comments and white space between elements'
+assert html.minify('<a xml:space="preserve">\n  <b/>\n</a>', { xml: true }) ==
+    '<a xml:space="preserve">\n  <b/>\n</a>',
+    'minify() must keep white space under xml:space="preserve"'
+assert html.minify('<a> <b/> </a>'.to_bytes(), { xml: true }) == '<a><b/></a>',
+    'minify() must take bytes in XML mode'
+ok('minify()')
+
+assert html.format('<list><item>a</item><item><sub/></item></list>', {
+      xml: true,
+    }) ==
+    '<list>\n  <item>a</item>\n  <item>\n    <sub/>\n  </item>\n</list>',
+    'format() must indent elements that hold only elements'
+assert html.format('<p>Some <b>bold</b> text</p>', { xml: true }) ==
+    '<p>Some <b>bold</b> text</p>',
+    'format() must leave mixed content alone'
+ok('format()')
+
+# ---------------------------------------------------------------------------
+# Cloning
+# ---------------------------------------------------------------------------
+var original = xml(
+  '<?xml version="1.0"?><!DOCTYPE a SYSTEM "a.dtd"><a xmlns:p="urn:p">' +
+      '<p:b/><c/><![CDATA[x]]><?go?>&gone;</a>',
+)
+var copy = original.clone_node(true)
+
+assert copy.xml and copy.content_type() == 'application/xml',
+    'a copy of an XML document must be an XML document'
+assert copy.xml_declaration.version == '1.0',
+    'a copy must keep the XML declaration'
+assert copy.skipped_entities == ['gone'],
+    'a copy must keep the list of skipped entities'
+assert copy.outer_html() == original.outer_html(),
+    'a deep copy must write the same XML'
+
+var copy_root = copy.document_element()
+
+assert copy_root.children[1].namespace == nil,
+    'a copy of an element in no namespace must stay in no namespace'
+assert copy_root.children[2].is_cdata_section() and
+    copy_root.children[3].is_processing_instruction(),
+    'copies of CDATA sections and processing instructions keep their kind'
+
+var one = original.document_element().children[1].clone_node(false)
+
+assert one.xml and one.namespace == nil,
+    'a shallow copy of an XML element must keep its kind and namespace'
+ok('clone_node()')
+
+# ---------------------------------------------------------------------------
+# HTML entities in XHTML documents
+# ---------------------------------------------------------------------------
+var xhtml_page = xml(
+  '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" ' +
+      '"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">' +
+      '<html xmlns="http://www.w3.org/1999/xhtml"><body>a&nbsp;b &copy;</body></html>',
+)
+
+assert xhtml_page.query_selector('body').text_content() == 'a\u00a0b ©',
+    'the XHTML doctypes must make the HTML named references available'
+assert xml(
+      '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "x" [<!ENTITY copy "(c)">]>' +
+          '<html>&copy;</html>',
+    )
+        .document_element()
+        .text_content() ==
+    '(c)',
+    'a declaration in the internal subset must win over the HTML one'
+fails('<p>&nbsp;</p>', 'undeclared_entity', 1, 4)
+ok('XHTML doctypes and the HTML named references')
+
+# ---------------------------------------------------------------------------
+# parse_fragment()
+# ---------------------------------------------------------------------------
+var context = xml('<r xmlns:p="urn:p" xmlns="urn:d"/>').document_element()
+var fragment = html.parse_fragment('<p:a/><b/>text', context, { xml: true })
+
+assert fragment.xml and fragment.children.length() == 3,
+    'a fragment can hold several elements and text'
+assert fragment.children[0].namespace == 'urn:p' and
+    fragment.children[1].namespace == 'urn:d',
+    'the prefixes in scope at the context must be in scope'
+assert html
+        .parse_fragment('<a/>', 'div', { xml: true })
+        .children[0]
+        .namespace ==
+    nil,
+    'a string context means no namespaces'
+
+var fragment_error = error_of(
+  @() => html.parse_fragment('<a>', nil, { xml: true }),
+)
+
+assert fragment_error != nil and fragment_error.code == 'unclosed_element',
+    'a fragment must be well-formed'
+ok('parse_fragment()')
+
+# ---------------------------------------------------------------------------
+# parse_file()
+# ---------------------------------------------------------------------------
+var workspace = os.create_temp_dir('zuri-html-xml-')
+var path = os.join_paths(workspace, 'feed.xml')
+var handle = file(path, 'wb')
+
+handle.write(
+  utf16('<?xml version="1.0" encoding="UTF-16"?><feed>é</feed>', true, true),
+)
+handle.close()
+
+var from_file = html.parse_file(path, { xml: true })
+
+assert from_file.xml and from_file.document_element().text_content() == 'é',
+    'parse_file() must read the bytes and find the encoding'
+os.remove_dir(workspace, true)
+ok('parse_file()')
+
+echo ''
+echo '═══════════════════════════════════════════════════════'
+echo '  All ${_passed} XML checks passed.'
+echo '═══════════════════════════════════════════════════════'

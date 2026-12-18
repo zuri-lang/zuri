@@ -25,7 +25,7 @@ its edge cases.
 
 | Module | What it's for | Book |
 | --- | --- | --- |
-| `html` | A WHATWG-conformant parser, a DOM and CSS selectors | [13](ch13-00-stdlib-tour.md) |
+| `html` | A WHATWG-conformant HTML parser, an XML reader, a DOM and CSS selectors | [13](ch13-00-stdlib-tour.md) |
 | `markdown` | CommonMark and GitHub Flavored Markdown to HTML, with Pandoc-style extensions | None |
 | `wire` | Templating, with directives as HTML attributes | [14](ch14-00-wire.md) |
 | `url` | Parse, build and percent-encode URLs | [13](ch13-00-stdlib-tour.md) |
@@ -177,9 +177,10 @@ class.
 | `html.node` | The document tree and everything you can do to it |
 | `html.selector` | Finding nodes with CSS selectors |
 | `html.serialize` | Writing a document back out, minified or pretty |
+| `html.xml` | Reading and writing XML documents, and `XmlError` |
 | `html.entities` | Named character references, both directions |
 | `html.elements` | The element tables tree construction consults |
-| `html.namespaces` | The five namespace URIs the parser deals in |
+| `html.namespaces` | The six namespace URIs the parsers deal in |
 
 ### `http`
 

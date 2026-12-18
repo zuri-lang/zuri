@@ -175,6 +175,21 @@ one
 The DOM supports traversal, changes and serialization, so you can use this
 one module for scraping, as a template backend or to sanitize HTML.
 
+Pass `{ xml: true }` to read an XML document into the same tree, with names
+kept as written, namespaces resolved and errors raised as `XmlError`:
+
+```zuri
+import html
+
+var pom = html.parse('<project><artifactId>tools</artifactId></project>', { xml: true })
+
+echo pom.query_selector('artifactId').text_content()
+```
+
+```console
+tools
+```
+
 ### `wire`
 
 Templates, with directives written as HTML attributes instead of a second

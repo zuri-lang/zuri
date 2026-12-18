@@ -25,6 +25,8 @@
 import .node
 import .parser
 import .entities
+import .xml
+import .namespaces { HTML_NAMESPACE }
 
 /**
  * Elements that sit inside a line of text, instead of starting a new
@@ -105,13 +107,21 @@ var PRESERVE_WHITESPACE = [
 /**
  * Turns _source_ into a tree, whatever form it arrived in.
  *
- * @param {Node|string} source
- * @param bool fragment
+ * @param {Node|string|bytes} source
+ * @param dict options
  * @returns Node
  */
-def _to_tree(source, fragment: bool) {
-  if !is_string(source) {
+def _to_tree(source, options: dict) {
+  if !is_string(source) and !is_bytes(source) {
     return source
+  }
+
+  var fragment = options.get('fragment', false)
+
+  if options.get('xml', false) == true {
+    return fragment
+        ? xml.parse_fragment(source, nil, options)
+        : xml.parse(source, options)
   }
 
   if fragment {
@@ -160,6 +170,14 @@ def _to_tree(source, fragment: bool) {
  * - `collapse_whitespace`, a bool that defaults to `true`: whether to
  *   change whitespace at all. With `false`, the only thing this does is
  *   remove comments.
+ * - `xml`, a bool that defaults to `false`: read a string, or bytes, as
+ *   XML. A node of an XML document is always written as XML.
+ *
+ * For XML, text is data, so it's never collapsed. This removes comments,
+ * and the white space between elements of an element that holds only
+ * elements. An element that holds text as well keeps all of it, and so
+ * does everything under `xml:space="preserve"`. The nodes at the top of
+ * a document are written without line breaks between them.
  *
  * The tree you pass in is never changed, because the work is done on a
  * copy.
@@ -170,11 +188,15 @@ def _to_tree(source, fragment: bool) {
  * '<div><p>a b</p></div>'
  * %> html.minify('<p>a <b> b </b> c</p>', { fragment: true })
  * '<p>a <b> b </b> c</p>'
+ * %> html.minify('<list>\n  <item> a </item>\n  <!-- x -->\n</list>', { xml: true })
+ * '<list><item> a </item></list>'
  * ```
  *
- * @param {Node|string} source
+ * @param {Node|string|bytes} source
  * @param ?dict options
  * @returns string
+ * @throws XmlError when `xml` is `true` and _source_ isn't well-formed
+ *   XML.
  */
 def minify(source, options: ?dict) {
   if options == nil {
@@ -184,16 +206,121 @@ def minify(source, options: ?dict) {
   var keep_comments = options.get('comments', false)
   var collapse = options.get('collapse_whitespace', true)
 
-  var tree = _to_tree(source, options.get('fragment', false))
+  var tree = _to_tree(source, options)
 
   # A node handed in belongs to the caller, and minifying is a
   # rewrite; the copy is what keeps this from quietly destroying
   # their document.
   var working = tree.clone_node(true)
 
+  if working.xml {
+    _strip_xml(working, keep_comments, collapse, false)
+
+    var out = []
+    xml.serialize_into(working, out, '')
+    return ''.join(out)
+  }
+
   _strip(working, keep_comments, collapse)
 
   return working.outer_html()
+}
+
+/**
+ * Rewrites _host_'s subtree of an XML document in place according to the
+ * minify options.
+ *
+ * @param Node host
+ * @param bool keep_comments
+ * @param bool collapse
+ * @param bool preserve
+ */
+def _strip_xml(host, keep_comments: bool, collapse: bool, preserve: bool) {
+  preserve = _xml_space(host, preserve)
+
+  var container = _xml_container(host)
+  var element_only = collapse and !preserve and _element_only(container)
+
+  for child in container.children.clone() {
+    if child.is_comment() and !keep_comments {
+      child.detach()
+    } else if child.is_element() {
+      _strip_xml(child, keep_comments, collapse, preserve)
+    } else if element_only and child.is_text() {
+      child.detach()
+    }
+  }
+}
+
+/**
+ * Whether _host_'s content keeps its white space: what its
+ * `xml:space` attribute says, or what _inherited_ says when it has
+ * none.
+ *
+ * @param Node host
+ * @param bool inherited
+ * @returns bool
+ */
+def _xml_space(host, inherited: bool) {
+  if !host.is_element() {
+    return inherited
+  }
+
+  var space = host.get_attribute('xml:space')
+
+  if space == 'preserve' {
+    return true
+  }
+
+  if space == 'default' {
+    return false
+  }
+
+  return inherited
+}
+
+/**
+ * The node that holds _host_'s content: the content fragment of an
+ * XHTML `<template>`, and _host_ itself otherwise.
+ *
+ * @param Node host
+ * @returns Node
+ */
+def _xml_container(host) {
+  return host.is_element() and host.content != nil ? host.content : host
+}
+
+/**
+ * True when _host_ holds elements and no text but white space, so the
+ * white space between them is only layout. An XHTML element that sits
+ * in a line of text, such as `<b>`, counts as text.
+ *
+ * @param Node host
+ * @returns bool
+ */
+def _element_only(host) {
+  var elements = 0
+
+  for child in host.children {
+    if child.is_cdata_section() {
+      return false
+    }
+
+    if child.is_text() and !child.data.trim(' \t\n\r').is_empty() {
+      return false
+    }
+
+    if child.is_element() {
+      if child.namespace == HTML_NAMESPACE and
+          INLINE_ELEMENTS.contains(child.local_name()) {
+        return false
+      }
+
+      elements++
+    }
+  }
+
+  return elements > 0
 }
 
 /**
@@ -389,6 +516,14 @@ def _is_whitespace(c: string) {
  * - `fragment`, a bool that defaults to `false`: parse a string as a
  *   fragment instead of a whole document.
  * - `comments`, a bool that defaults to `true`: keep comments.
+ * - `xml`, a bool that defaults to `false`: read a string, or bytes, as
+ *   XML. A node of an XML document is always written as XML.
+ *
+ * For XML, an element that holds only elements gets each of them on a
+ * line of its own, indented one level deeper. An element that holds
+ * text is written as it is, and so is everything under
+ * `xml:space="preserve"`, because white space in text is data. The XML
+ * declaration, the doctype and the root element each start a line.
  *
  * ```zuri-repl
  * %> import html
@@ -400,11 +535,18 @@ def _is_whitespace(c: string) {
  * <div>
  * 	<p>x</p>
  * </div>
+ * %> echo html.format('<list><item>a</item><item/></list>', { xml: true })
+ * <list>
+ *   <item>a</item>
+ *   <item/>
+ * </list>
  * ```
  *
- * @param {Node|string} source
+ * @param {Node|string|bytes} source
  * @param ?dict options
  * @returns string
+ * @throws XmlError when `xml` is `true` and _source_ isn't well-formed
+ *   XML.
  */
 def format(source, options: ?dict) {
   if options == nil {
@@ -414,7 +556,12 @@ def format(source, options: ?dict) {
   var unit = _indent_unit(options.get('indent', 2))
   var keep_comments = options.get('comments', true)
 
-  var tree = _to_tree(source, options.get('fragment', false))
+  var tree = _to_tree(source, options)
+
+  if tree.xml {
+    return _format_xml(tree, unit, keep_comments)
+  }
+
   var lines = []
 
   if tree.is_element() {
@@ -426,6 +573,84 @@ def format(source, options: ?dict) {
   }
 
   return '\n'.join(lines)
+}
+
+/**
+ * Renders a node of an XML document as indented XML.
+ *
+ * @param Node tree
+ * @param string unit
+ * @param bool keep_comments
+ * @returns string
+ */
+def _format_xml(tree, unit: string, keep_comments: bool) {
+  var working = tree.clone_node(true)
+  _indent_xml(working, 0, unit, keep_comments, false)
+
+  if !working.is_fragment() {
+    return working.outer_html()
+  }
+
+  if !_element_only(working) {
+    return working.inner_html()
+  }
+
+  var parts = []
+
+  for child in working.children {
+    if !child.is_text() {
+      parts.append(child.outer_html())
+    }
+  }
+
+  return '\n'.join(parts)
+}
+
+/**
+ * Puts each child of an element that holds only elements on a line of
+ * its own, at _depth_ levels of _unit_, and does the same under it.
+ *
+ * @param Node host
+ * @param number depth
+ * @param string unit
+ * @param bool keep_comments
+ * @param bool preserve
+ */
+def _indent_xml(
+  host,
+  depth: number,
+  unit: string,
+  keep_comments: bool,
+  preserve: bool,
+) {
+  preserve = _xml_space(host, preserve)
+
+  var container = _xml_container(host)
+  var nested = host.is_element() ? depth + 1 : depth
+
+  for child in container.children.clone() {
+    if child.is_comment() and !keep_comments {
+      child.detach()
+    } else if child.is_element() {
+      _indent_xml(child, nested, unit, keep_comments, preserve)
+    }
+  }
+
+  if !host.is_element() or preserve or !_element_only(container) {
+    return
+  }
+
+  for child in container.children.clone() {
+    if child.is_text() {
+      child.detach()
+    }
+  }
+
+  for child in container.children.clone() {
+    container.insert_before(node.Text('\n' + unit * nested), child)
+  }
+
+  container.append_child(node.Text('\n' + unit * depth))
 }
 
 /**
