@@ -19,15 +19,15 @@ import compress.zip
 import os
 import os.process { spawn }
 import semver
+import zuri.package.archive
+import zuri.package.manifest as manifest_module
+import zuri.package.names
 
-import .._shared.archive
 import .._shared.cli
 import .._shared.errors { CommandError, UsageError, run }
 import .._shared.files
 import .._shared.fsx
 import .._shared.lockfile
-import .._shared.manifest as manifest_module
-import .._shared.names
 import .._shared.paths
 import .._shared.releases
 import .._shared.store
@@ -328,7 +328,7 @@ def main() {
   var parsed = plan.parser().parse()
   var given = parsed.options
   var project = cli.require_project('bundle')
-  var found = manifest_module.load(project.manifest)
+  var found = manifest_module.load_manifest(project.manifest)
   var settings = found.bundle()
   var format = given.format
   var force = given.get('force', false) == true

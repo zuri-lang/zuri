@@ -1,0 +1,62 @@
+/**
+ * @module package
+ *
+ * The rules for Zuri packages: how an archive is packed and checked,
+ * what a package can be called, and how `project.toml` is read. The
+ * `zuri` commands and Nyssa use this module, so a program that uses it
+ * accepts and refuses the same packages they do.
+ *
+ * ```zuri
+ * import zuri.package
+ *
+ * echo package.normalized('HTTP-Extra')        # http_extra
+ * echo package.is_valid('json')                # false
+ * echo package.unsafe_reason('app/index.zu')   # nil
+ * ```
+ *
+ * ## Archives
+ *
+ * A package is published as a gzip-compressed tar file. `pack()` writes
+ * one from a list of files, always with the same bytes for the same
+ * files, and `checksum()` gives the `sha256:` checksum that registries
+ * and lock files record. `read()` checks every entry without writing
+ * anything, and `extract()` unpacks an archive once all of it has been
+ * checked.
+ *
+ * ## Names
+ *
+ * A name uses lowercase letters, digits, hyphens and underscores, starts
+ * with a letter and ends with a letter or digit, and is at most
+ * `NAME_LIMIT` characters long. It can't be one of the `RESERVED` names
+ * or the name of a standard library module. `check_name()` raises a
+ * `PackageNameError` that says which rule a name breaks, and `is_valid()`
+ * only answers yes or no. `normalized()` gives the form names are
+ * compared in.
+ *
+ * ## Manifests
+ *
+ * `parse_manifest()` and `load_manifest()` return a `Manifest`, which
+ * reads the fields of `[project]`, the declared dependencies as
+ * `Dependency` objects, and the other tables. It can also add and remove
+ * dependencies and save the file without changing the rest of it.
+ *
+ * ## Checking an upload
+ *
+ * `inspect()` makes the checks that Nyssa makes before it publishes a
+ * version, and returns the name, version, README and files of the
+ * package. A registry that calls it accepts the same archives Nyssa
+ * does, and can send the error's `code` back to the client.
+ *
+ * ## Errors
+ *
+ * Every error this module raises extends `PackageError`:
+ * `ArchiveError`, `ManifestError` and `PackageNameError`.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import @.errors { * }
+import @.names { * }
+import @.archive { * }
+import @.manifest { * }
+import @.inspect { * }

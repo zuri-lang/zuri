@@ -9,10 +9,10 @@
 import args
 import json
 import os
+import zuri.package.manifest as manifest_module
 
 import .config
 import .errors { UsageError }
-import .manifest as manifest_module
 import .paths
 import .registry { Registry }
 import .sync
@@ -74,7 +74,7 @@ def require_project(command: string) {
 def local_manifest() {
   var found = paths.project()
 
-  return found == nil ? nil : manifest_module.load(found.manifest)
+  return found == nil ? nil : manifest_module.load_manifest(found.manifest)
 }
 
 /**

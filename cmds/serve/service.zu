@@ -16,11 +16,13 @@ import os
 import semver
 import toml
 import url
+import zuri.package.archive
+import zuri.package.errors { PackageError }
+import zuri.package.inspect { inspect }
+import zuri.package.manifest as manifest_module
+import zuri.package.names
 
-import .._shared.archive
 import .._shared.fsx
-import .._shared.manifest as manifest_module
-import .._shared.names
 import .._shared.paths
 import ..doc.build as doc_build
 import ..doc.config as doc_config
@@ -28,9 +30,6 @@ import ..doc.reference
 import .auth
 import .context { iso, latest_of }
 import .markup
-
-/** The longest README kept with a version: 512 KiB. */
-var MAX_README = 524288
 
 /** How long a password reset or email confirmation link lasts. */
 var CODE_LIFETIME = 3600
@@ -95,15 +94,6 @@ def _published_dependencies(nyssa, found) {
   var aliases = found.registries()
 
   for dependency in found.dependencies(false, nyssa.stdlib) {
-    if dependency.kind != 'registry' {
-      raise ServiceError(
-        422,
-        'unpublishable_dependency',
-        '${dependency.name} is a ${dependency.kind} dependency; a published package can only ' +
-            'depend on packages from a registry',
-      )
-    }
-
     var address = nil
 
     if dependency.registry != nil {
@@ -171,116 +161,34 @@ def publish(nyssa, token: dict, data: bytes, metadata: dict, address: string) {
     )
   }
 
-  var checksum = archive.checksum(data)
-
-  if metadata.get('checksum', nil) != checksum {
-    raise ServiceError(
-      400,
-      'checksum_mismatch',
-      'the archive does not match the checksum it was sent with; it was damaged on the way',
-    )
-  }
-
-  # The archive is read from disk by the same code that installs it,
-  # so anything that would not unpack safely is refused here too.
-  var scratch = os.join_paths(nyssa.settings.storage, 'tmp')
-
-  fsx.ensure_dir(scratch)
-
-  var staged = os.join_paths(scratch, fsx.unique() + '.tar.gz')
-  var manifest_text = nil
-  var files = {}
-
-  fsx.atomic_write(staged, data)
+  # The archive is checked by the same module the zuri commands use, so
+  # anything that wouldn't install safely is refused here too.
+  var inspected
 
   catch {
-    archive.read(staged, @(entry, contents) {
-      if entry.kind == 'file' {
-        files.set(entry.path, contents)
-      }
+    inspected = inspect(data, {
+      checksum: metadata.get('checksum', nil),
+      name: metadata.get('name', nil),
+      version: metadata.get('version', nil),
+      stdlib: nyssa.stdlib,
     })
   } as error {
-    fsx.remove(staged)
+    if !instance_of(error, PackageError) {
+      raise error
+    }
 
-    raise ServiceError(422, 'bad_archive', error.message)
+    var status = error.code == 'checksum_mismatch' ? 400 : 422
+
+    raise ServiceError(status, error.code, error.message)
   }
 
-  fsx.remove(staged)
-
-  if !files.contains('project.toml') {
-    raise ServiceError(
-      422,
-      'bad_archive',
-      'the archive doesn\'t have a project.toml at its root',
-    )
-  }
-
-  var found
-
-  catch {
-    found = manifest_module.parse(
-      files.get('project.toml').to_string(),
-      'project.toml',
-    )
-  } as error {
-    raise ServiceError(422, 'bad_manifest', error.message)
-  }
-
-  var name = found.name()
-  var version = found.version()
-
-  if name == nil or version == nil {
-    raise ServiceError(
-      422,
-      'bad_manifest',
-      'project.toml must state a name and a version',
-    )
-  }
-
-  catch {
-    names.check_name(name, nyssa.stdlib)
-  } as error {
-    raise ServiceError(422, 'bad_name', error.message)
-  }
-
-  if !semver.is_valid(version) {
-    raise ServiceError(
-      422,
-      'bad_version',
-      "'${version}' is not a valid version",
-    )
-  }
-
-  version = semver.parse(version).to_string()
-
-  if metadata.get('name', nil) != name or
-      metadata.get('version', nil) != version {
-    raise ServiceError(
-      422,
-      'metadata_mismatch',
-      'the upload says ${metadata.get("name", "?")} ${metadata.get("version", "?")}, and ' +
-          'its project.toml says ${name} ${version}',
-    )
-  }
-
-  var description = found.text('description')
-
-  if description == nil or description.trim().is_empty() {
-    raise ServiceError(
-      422,
-      'missing_description',
-      'project.toml must describe the package',
-    )
-  }
-
-  var zuri_range = nil
-
-  catch {
-    zuri_range = found.zuri_range()
-  } as error {
-    raise ServiceError(422, 'bad_manifest', error.message)
-  }
-
+  var checksum = inspected.checksum
+  var files = inspected.files
+  var found = inspected.manifest
+  var name = inspected.name
+  var version = inspected.version
+  var zuri_range = inspected.zuri
+  var readme = inspected.readme
   var dependencies
 
   catch {
@@ -291,20 +199,6 @@ def publish(nyssa, token: dict, data: bytes, metadata: dict, address: string) {
     }
 
     raise ServiceError(422, 'bad_manifest', error.message)
-  }
-
-  var readme_name = found.text('readme') == nil
-      ? 'README.md'
-      : found.text('readme')
-  var readme = nil
-
-  if files.contains(readme_name) and
-      files.get(readme_name).length() <= MAX_README {
-    catch {
-      readme = files.get(readme_name).to_string()
-    } as error {
-      readme = nil
-    }
   }
 
   var key = names.normalized(name)
@@ -401,7 +295,10 @@ def _refresh_package(nyssa, package_id: number, found) {
   if latest != nil {
     for row in rows {
       if row.version == latest {
-        source = manifest_module.parse(_manifest_text(row), 'project.toml')
+        source = manifest_module.parse_manifest(
+          _manifest_text(row),
+          'project.toml',
+        )
       }
     }
   }

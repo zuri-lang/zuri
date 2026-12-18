@@ -1,30 +1,29 @@
 /**
- * Package archives: gzip-compressed tar files packed the same way
- * every time, and unpacked only after every entry has proved it is
- * safe to write.
+ * Package archives: gzip-compressed tar files that are packed the same
+ * way every time, and unpacked only after every entry has been checked.
  *
- * Packing sorts the files, writes directories ahead of what they
- * hold, and strips everything that would make two packings of the
- * same tree differ: owners are 0, times are 0, and permissions are
- * `644`, or `755` for a file that is executable. The same files
- * therefore always produce the same bytes, and the same checksum.
+ * Packing sorts the files, writes each directory before what it holds,
+ * and leaves out everything that would make two packings of the same
+ * tree differ. Owners and times are 0, and permissions are `644`, or
+ * `755` for an executable file. The same files therefore always give
+ * the same bytes and the same checksum.
  *
- * Unpacking accepts regular files and directories and nothing else.
- * An archive is refused outright, and nothing it holds is left behind,
+ * Reading and unpacking accept regular files and directories only. An
+ * archive raises an `ArchiveError`, and nothing from it is written,
  * when any entry
  *
- * - is absolute, or climbs out through `..`, or has an empty or `.`
- *   part;
- * - is a link, a device or anything but a file or a directory;
- * - uses `\`, a control character, or `<>:"|?*`, or has a part that
- *   ends in a dot or a space, or is a name Windows reserves (`CON`,
- *   `NUL`, `COM1` and the rest), any of which would unpack
- *   differently or not at all on some machine;
+ * - is absolute, goes up with `..`, or has an empty or `.` part;
+ * - is a link, a device or anything else that isn't a file or a
+ *   directory;
+ * - uses `\`, a control character, or `<>:"|?*`, has a part that ends
+ *   in a dot or a space, or uses a name that Windows reserves (`CON`,
+ *   `NUL`, `COM1` and the others), any of which would unpack
+ *   differently or not at all on some systems;
  * - repeats another entry, or differs from one only in letter case;
- * - has a path longer than 240 characters;
+ * - has a path longer than `MAX_PATH` characters;
  *
- * or when the archive holds more than `MAX_ENTRIES` entries or
- * unpacks to more than `MAX_UNPACKED_SIZE` bytes.
+ * or when the archive holds more than `MAX_ENTRIES` entries or unpacks
+ * to more than `MAX_UNPACKED_SIZE` bytes.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
@@ -33,9 +32,8 @@ import compress.gzip
 import hash
 import os
 
-import .errors { CommandError }
-import .fsx
-import .ui
+import ._files { ensure_dir, read_bytes, write_atomically }
+import .errors { ArchiveError }
 
 /** The most entries one archive may hold. */
 var MAX_ENTRIES = 20000
@@ -74,30 +72,43 @@ var _RESERVED = [
 ]
 
 /**
- * Raised for an archive that cannot be packed or will not be unpacked.
- */
-class ArchiveError < CommandError {}
-
-/**
- * The checksum of `data`, or of the file at `data` when it is a path,
- * as `sha256:` and 64 hexadecimal digits.
+ * The checksum of `data`, or of the file at `data` when it's a path,
+ * written as `sha256:` and 64 hexadecimal digits. This is the form
+ * registries and lock files use.
+ *
+ * ```zuri
+ * import zuri.package
+ *
+ * echo package.checksum('hello'.to_bytes())
+ * # sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+ * ```
  *
  * @param string|bytes data
- * @param ?bool is_path: treat `data` as a path. Default `false`.
+ * @param ?bool is_path: Whether `data` is the path of a file. `false`
+ *    by default.
  * @returns string
  */
 def checksum(data, is_path: ?bool) {
   if is_path == true {
-    data = fsx.read_bytes(data)
+    data = read_bytes(data)
   }
 
   return 'sha256:' + hash.sha256(data)
 }
 
 /**
- * Why `path` cannot be an archive entry, or `nil` when it can.
+ * Why `path` can't be the path of an entry in a package archive, or
+ * `nil` when it can.
  *
- * @param string path: `/`-separated, relative.
+ * ```zuri
+ * import zuri.package
+ *
+ * echo package.unsafe_reason('app/index.zu')   # nil
+ * echo package.unsafe_reason('../etc/passwd')
+ * # '../etc/passwd' has an empty, '.' or '..' part
+ * ```
+ *
+ * @param string path: A relative path with `/` between its parts.
  * @returns ?string
  */
 def unsafe_reason(path: string) {
@@ -267,6 +278,7 @@ def _check_totals(
     if os.is_symlink(full) {
       raise ArchiveError(
         "'${path}' is a symbolic link, which a package cannot hold",
+        { entry: path },
       )
     }
 
@@ -282,32 +294,59 @@ def _check_totals(
 
   sized.sort(@(a, b) => b.size - a.size)
 
-  var largest = sized[0, sized.length().min(3)].map(@(item) {
-    return '${item.path} (${ui.size(item.size)})'
-  })
+  var largest = sized[0, sized.length().min(3)]
+  var named = largest.map(@(item) => '${item.path} (${item.size} bytes)')
 
   raise ArchiveError(
-    'the files come to ${ui.size(total)}, more than the ${ui.size(limit)} allowed; the largest ' +
-        'are ${", ".join(largest)}. Leave them out with exclude in [project]',
+    'the files come to ${total} bytes, more than the ${limit} allowed; the largest ' +
+        'are ${", ".join(named)}. Leave them out with exclude in [project]',
+    { size: total, limit, largest },
   )
 }
 
 /**
- * Packs `files` from under `root` into a gzip-compressed tar at
+ * Packs `files` from under `root` into a gzip-compressed tar file at
  * `destination`.
  *
+ * The archive is written to a temporary file beside `destination`
+ * first and then renamed, so `destination` never holds a partly
+ * written archive.
+ *
+ * ```zuri
+ * import os
+ * import zuri.package
+ *
+ * var root = os.create_temp_dir('web-tools-')
+ *
+ * file(os.join_paths(root, 'project.toml'), 'w').write('[project]\nname = "web-tools"\n')
+ * file(os.join_paths(root, 'index.zu'), 'w').write('echo "ready"\n')
+ *
+ * var packed = package.pack(
+ *   root,
+ *   ['project.toml', 'index.zu'],
+ *   os.join_paths(root, 'web-tools.tar.gz'),
+ * )
+ *
+ * echo packed.entries   # 2
+ *
+ * os.remove_dir(root, true)
+ * ```
+ *
  * @param string root
- * @param list files: paths relative to `root`, `/`-separated. Only
- *    files; the directories they sit in are added as needed.
+ * @param list files: Paths relative to `root`, with `/` between their
+ *    parts. List files only. The directories they're in are added as
+ *    needed.
  * @param string destination
- * @param ?number limit: the most bytes the files may come to.
- *    `MAX_UNPACKED_SIZE` by default, which is what a package is held
- *    to; an archive that is not a package, a bundle say, can ask for
- *    more.
- * @returns dict: `{ checksum, size, entries, unpacked_size }`, `size`
- *    being the archive's own size in bytes.
- * @raises ArchiveError when a path is unsafe, or the total goes over
- *    the limit.
+ * @param ?number limit: The most bytes the files can add up to.
+ *    `MAX_UNPACKED_SIZE` by default, which is the limit for a package.
+ *    An archive that isn't a package, such as a bundle, can use a
+ *    higher one.
+ * @returns dict: `{ checksum, size, entries, unpacked_size }`, where
+ *    `size` is the size of the archive itself in bytes.
+ * @throws ArchiveError when a path isn't safe, a file is a symbolic
+ *    link, or the files add up to more than `limit`. For the last, the
+ *    error's `size` and `limit` are set, and `largest` lists the three
+ *    largest files as `{ path, size }`.
  */
 def pack(root: string, files: list, destination: string, limit: ?number) {
   if limit == nil {
@@ -325,7 +364,7 @@ def pack(root: string, files: list, destination: string, limit: ?number) {
     var reason = unsafe_reason(path)
 
     if reason != nil {
-      raise ArchiveError(reason)
+      raise ArchiveError(reason, { entry: path })
     }
 
     var parts = path.split('/')
@@ -370,10 +409,11 @@ def pack(root: string, files: list, destination: string, limit: ?number) {
     if os.is_symlink(full) {
       raise ArchiveError(
         "'${entry.path}' is a symbolic link, which a package cannot hold",
+        { entry: entry.path },
       )
     }
 
-    var data = fsx.read_bytes(full)
+    var data = read_bytes(full)
     var executable = (file(full).stats().mode & 0c111) != 0
 
     unpacked += data.length()
@@ -383,8 +423,9 @@ def pack(root: string, files: list, destination: string, limit: ?number) {
     # read is still caught.
     if unpacked > limit {
       raise ArchiveError(
-        '${entry.path} grew while it was packed, past the ${ui.size(limit)} ' +
+        '${entry.path} grew while it was packed, past the ${limit} bytes ' +
             'the files may come to',
+        { entry: entry.path, size: unpacked, limit },
       )
     }
 
@@ -400,7 +441,7 @@ def pack(root: string, files: list, destination: string, limit: ?number) {
 
   var compressed = encoder.finish()
 
-  fsx.atomic_write(destination, compressed)
+  write_atomically(destination, compressed)
 
   return {
     checksum: checksum(compressed),
@@ -489,27 +530,53 @@ def _is_blank(block: bytes) {
 }
 
 /**
- * Reads the archive at `path` without writing anything, checking
- * every entry.
+ * Reads an archive and checks every entry, without writing anything.
  *
- * @param string path
- * @param ?function each: called as `each(entry, data)` for every
- *    entry, `data` being the file's bytes, or `nil` for a directory.
+ * ```zuri
+ * import os
+ * import zuri.package
+ *
+ * var root = os.create_temp_dir('web-tools-')
+ * var archive = os.join_paths(root, 'web-tools.tar.gz')
+ *
+ * file(os.join_paths(root, 'index.zu'), 'w').write('echo "ready"\n')
+ * package.pack(root, ['index.zu'], archive)
+ *
+ * package.read(archive, @(entry, data) {
+ *   echo '${entry.path}: ${entry.size} bytes'   # index.zu: 13 bytes
+ * })
+ *
+ * os.remove_dir(root, true)
+ * ```
+ *
+ * @param string|bytes source: The path of the archive, or the archive
+ *    itself.
+ * @param ?function each: Called as `each(entry, data)` for each entry,
+ *    where `data` is the file's bytes, or `nil` for a directory. An
+ *    entry is passed on only after it has been checked, but a later
+ *    entry can still make the archive fail.
  * @returns list[dict]: `{ path, kind, size, mode }` for each entry,
- *    `kind` being `'file'` or `'dir'`.
- * @raises ArchiveError at the first entry that is not safe, or when
- *    the archive is damaged or over a limit.
+ *    where `kind` is `'file'` or `'dir'`.
+ * @throws ArchiveError at the first entry that isn't safe, or when the
+ *    archive is damaged or over a limit.
  */
-def read(path: string, each: ?function) {
-  var raw = fsx.read_bytes(path)
+def read(source, each: ?function) {
+  var raw = source
+  var label = 'the archive'
+
+  if is_string(source) {
+    raw = read_bytes(source)
+    label = "'${os.base_name(source)}'"
+  } else if !is_bytes(source) {
+    raise TypeError('read() takes the path of an archive or its bytes')
+  }
+
   var blocks
 
   catch {
     blocks = _Blocks(raw)
   } as error {
-    raise ArchiveError(
-      "'${os.base_name(path)}' is not a gzip-compressed archive",
-    )
+    raise ArchiveError('${label} is not a gzip-compressed archive')
   }
 
   var entries = []
@@ -527,7 +594,7 @@ def read(path: string, each: ?function) {
         raise error
       }
 
-      raise ArchiveError("'${os.base_name(path)}' is damaged: ${error.message}")
+      raise ArchiveError('${label} is damaged: ${error.message}')
     }
 
     if header == nil or _is_blank(header) {
@@ -580,19 +647,22 @@ def read(path: string, each: ?function) {
     if type != '0' and type != '' and !is_dir {
       raise ArchiveError(
         "'${full}' is not a plain file or directory, which a package cannot hold",
+        { entry: full },
       )
     }
 
     var reason = unsafe_reason(full)
 
     if reason != nil {
-      raise ArchiveError(reason)
+      raise ArchiveError(reason, { entry: full })
     }
 
     var folded = full.lower()
 
     if seen.contains(folded) {
-      raise ArchiveError("'${full}' appears in the archive more than once")
+      raise ArchiveError("'${full}' appears in the archive more than once", {
+        entry: full,
+      })
     }
 
     seen.set(folded, true)
@@ -640,37 +710,58 @@ def read(path: string, each: ?function) {
 }
 
 /**
- * Unpacks the archive at `path` into `destination`, which must not
- * exist yet. On any failure `destination` is removed again, so a
- * refused archive leaves nothing behind.
+ * Unpacks an archive into `destination`, which must not exist yet.
  *
- * @param string path
+ * The whole archive is checked before anything is written. If
+ * unpacking fails after that, `destination` is removed again, so a
+ * failed call leaves nothing behind.
+ *
+ * ```zuri
+ * import os
+ * import zuri.package
+ *
+ * var root = os.create_temp_dir('web-tools-')
+ * var archive = os.join_paths(root, 'web-tools.tar.gz')
+ *
+ * file(os.join_paths(root, 'index.zu'), 'w').write('echo "ready"\n')
+ * package.pack(root, ['index.zu'], archive)
+ * package.extract(archive, os.join_paths(root, 'unpacked'))
+ *
+ * echo file(os.join_paths(root, 'unpacked', 'index.zu')).read()   # echo "ready"
+ *
+ * os.remove_dir(root, true)
+ * ```
+ *
+ * @param string|bytes source: The path of the archive, or the archive
+ *    itself.
  * @param string destination
- * @returns list[dict]: the entries, as `read()` reports them.
- * @raises ArchiveError
+ * @returns list[dict]: The entries, as `read()` returns them.
+ * @throws ArchiveError when `destination` exists, or the archive isn't
+ *    safe to unpack.
  */
-def extract(path: string, destination: string) {
+def extract(source, destination: string) {
   if os.dir_exists(destination) or file(destination).exists() {
     raise ArchiveError("'${destination}' already exists")
   }
 
-  # Everything is checked before a byte is written.
-  read(path)
+  var data = is_string(source) ? read_bytes(source) : source
 
-  fsx.ensure_dir(destination)
+  read(data)
+
+  ensure_dir(destination)
 
   catch {
-    return read(path, @(entry, data) {
+    return read(data, @(entry, contents) {
       var target = os.join_paths(destination, entry.path)
 
       if entry.kind == 'dir' {
-        fsx.ensure_dir(target)
+        ensure_dir(target)
       } else {
-        fsx.ensure_dir(os.dir_name(target))
+        ensure_dir(os.dir_name(target))
 
         var handle = file(target, 'wb')
 
-        handle.write(data)
+        handle.write(contents)
         handle.close()
 
         if (entry.mode & 0c111) != 0 {
@@ -679,7 +770,9 @@ def extract(path: string, destination: string) {
       }
     })
   } as error {
-    fsx.remove(destination)
+    if os.dir_exists(destination) {
+      os.remove_dir(destination, true)
+    }
 
     raise error
   }

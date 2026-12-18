@@ -14,8 +14,8 @@ import date
 import mail
 import os
 import semver
+import zuri.package.names
 
-import .._shared.names
 import .auth
 import .blobs { Blobs }
 import .db { Database }

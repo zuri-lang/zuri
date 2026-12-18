@@ -1,0 +1,136 @@
+/**
+ * The errors this module raises. They all extend `PackageError`, so one
+ * `catch` handles any of them, and each has a `code` that a program can
+ * act on without reading the message.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+/**
+ * Raised when an archive, a package name or a `project.toml` doesn't
+ * meet the rules for a published package.
+ *
+ * `code` names the kind of problem and doesn't change between versions
+ * of Zuri, while the message can. A registry can send it back to the
+ * client as it is, which is what Nyssa does:
+ *
+ * | Code | Meaning |
+ * | --- | --- |
+ * | `bad_archive` | The archive is damaged, over a limit, or holds an entry that isn't safe to unpack |
+ * | `too_large` | The archive is larger than the registry accepts |
+ * | `checksum_mismatch` | The archive doesn't match the checksum it was sent with |
+ * | `bad_manifest` | `project.toml` is missing, isn't valid TOML, or says something invalid |
+ * | `bad_name` | The package name breaks the naming rules |
+ * | `bad_version` | The version isn't a valid semantic version |
+ * | `missing_description` | `project.toml` doesn't describe the package |
+ * | `metadata_mismatch` | The name or version sent with an upload differs from `project.toml` |
+ */
+class PackageError < Error {
+  /**
+   * The kind of problem, from the table above.
+   * @type string
+   */
+  var code = 'bad_package'
+
+  /**
+   * @param string message
+   * @param ?string code: The kind of problem. Each subclass has its own
+   *    default.
+   * @constructor
+   */
+  @new(message: string, code: ?string) {
+    parent(message)
+
+    if code != nil {
+      self.code = code
+    }
+  }
+}
+
+/**
+ * Raised for an archive that can't be packed or won't be unpacked.
+ */
+class ArchiveError < PackageError {
+  /**
+   * For an error about size, the size in bytes that went over the limit,
+   * and `nil` otherwise.
+   * @type ?number
+   */
+  var size = nil
+
+  /**
+   * For an error about size, the limit in bytes, and `nil` otherwise.
+   * @type ?number
+   */
+  var limit = nil
+
+  /**
+   * For an error about one entry, its path in the archive, and `nil`
+   * otherwise.
+   * @type ?string
+   */
+  var entry = nil
+
+  /**
+   * When the files given to `pack()` add up to more than its limit, the
+   * three largest as `{ path, size }`, and `nil` otherwise.
+   * @type ?list
+   */
+  var largest = nil
+
+  /**
+   * @param string message
+   * @param ?dict details: Any of `code` (`bad_archive` by default),
+   *    `size`, `limit`, `entry` and `largest`.
+   * @constructor
+   */
+  @new(message: string, details: ?dict) {
+    if details == nil {
+      details = {}
+    }
+
+    parent(message, details.get('code', 'bad_archive'))
+
+    self.size = details.get('size', nil)
+    self.limit = details.get('limit', nil)
+    self.entry = details.get('entry', nil)
+    self.largest = details.get('largest', nil)
+  }
+}
+
+/**
+ * Raised for a `project.toml` that can't be read, or that says
+ * something a project can't say.
+ */
+class ManifestError < PackageError {
+  /**
+   * @param string message
+   * @param ?string code: `bad_manifest` by default.
+   * @constructor
+   */
+  @new(message: string, code: ?string) {
+    parent(message, code == nil ? 'bad_manifest' : code)
+  }
+}
+
+/**
+ * Raised for a name that a package can't have.
+ */
+class PackageNameError < PackageError {
+  /**
+   * The name as it was given.
+   * @type string
+   */
+  var name = ''
+
+  /**
+   * @param string message
+   * @param string name
+   * @constructor
+   */
+  @new(message: string, name: string) {
+    parent(message, 'bad_name')
+
+    self.name = name
+  }
+}

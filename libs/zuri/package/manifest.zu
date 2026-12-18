@@ -1,6 +1,7 @@
 /**
- * `project.toml`: what a project is, what it depends on, and how it is
- * installed, published and bundled.
+ * Reading and changing `project.toml`, the file that says what a
+ * project is, what it depends on, and how it's installed, published and
+ * bundled.
  *
  * ```toml
  * [project]
@@ -38,20 +39,39 @@
  * identifier = "com.example.webtools"
  * ```
  *
- * Reading keeps the document the file came from, so writing it back
+ * A `Manifest` keeps the TOML document it was read from, so saving it
  * after `add_dependency()` or `remove_dependency()` changes only the
- * lines those touched. Every comment and blank line the author wrote
- * survives.
+ * lines those calls touched. Comments and blank lines stay where they
+ * were.
+ *
+ * ```zuri
+ * import zuri.package
+ *
+ * var manifest = package.parse_manifest('[project]
+ * name = "web-tools"
+ * version = "1.4.0"
+ * description = "Helpers for building web services."
+ *
+ * [dependencies]
+ * http-extra = "^1.2"
+ * ')
+ *
+ * echo manifest.name()      # web-tools
+ * echo manifest.version()   # 1.4.0
+ *
+ * for dependency in manifest.dependencies() {
+ *   echo dependency.describe()   # http-extra ^1.2
+ * }
+ * ```
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
-import os
 import semver
 import toml
 
-import .errors { UsageError }
-import .fsx
+import ._files { write_atomically }
+import .errors { ManifestError }
 import .names
 
 /** The section runtime dependencies are declared in. */
@@ -62,12 +82,6 @@ var DEV_DEPENDENCIES = 'dev-dependencies'
 
 /** The registry a dependency comes from when it names none. */
 var DEFAULT_REGISTRY = 'https://pub.zurilang.org'
-
-/**
- * Raised for a manifest that cannot be read or does not describe a
- * project.
- */
-class ManifestError < UsageError {}
 
 /**
  * One declared dependency.
@@ -703,7 +717,7 @@ class Manifest {
       )
     }
 
-    fsx.atomic_write(target, self.document.to_string())
+    write_atomically(target, self.document.to_string())
     self.path = target
   }
 }
@@ -712,11 +726,12 @@ class Manifest {
  * Reads a manifest from text.
  *
  * @param string text
- * @param ?string path: where it came from, for errors and `save()`.
+ * @param ?string path: Where the text came from, for error messages and
+ *    `save()`.
  * @returns Manifest
- * @raises ManifestError when it is not valid TOML.
+ * @throws ManifestError when the text isn't valid TOML.
  */
-def parse(text: string, path: ?string) {
+def parse_manifest(text: string, path: ?string) {
   catch {
     return Manifest(toml.edit(text), path)
   } as error {
@@ -731,33 +746,20 @@ def parse(text: string, path: ?string) {
  *
  * @param string path
  * @returns Manifest
- * @raises ManifestError when it is missing or not valid TOML.
+ * @throws ManifestError when the file doesn't exist or isn't valid
+ *    TOML.
  */
-def load(path: string) {
+def load_manifest(path: string) {
   if !file(path).exists() {
     raise ManifestError("there is no manifest at '${path}'")
   }
 
-  return parse(fsx.read_text(path), path)
-}
+  var handle = file(path, 'r')
+  var text = handle.read()
 
-/**
- * The manifest at `path`, or an empty one that will be written there,
- * for the global installation, which has no manifest until something
- * is installed.
- *
- * @param string path
- * @returns Manifest
- */
-def load_or_create(path: string) {
-  if file(path).exists() {
-    return load(path)
-  }
+  handle.close()
 
-  var text = '# The packages installed globally for this user.\n\n' +
-      '[dependencies]\n'
-
-  return parse(text, path)
+  return parse_manifest(text, path)
 }
 
 /**

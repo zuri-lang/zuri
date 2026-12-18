@@ -2,11 +2,55 @@
 # would unpack somewhere, or into something, it should not.
 
 import compress.tar
+import hash
 import os
 import test { * }
+import zuri.package.archive { * }
+import zuri.package.errors { ArchiveError }
 
-import ..archive { * }
-import ..fsx
+# Removes `path` and everything under it, if it exists.
+def remove(path: string) {
+  if os.dir_exists(path) {
+    os.remove_dir(path, true)
+  } else if file(path).exists() {
+    file(path).delete()
+  }
+}
+
+# Creates `path` and the directories above it that are missing.
+def ensure_dir(path: string) {
+  if !os.dir_exists(path) {
+    os.create_dir(path, 0c755, true)
+  }
+}
+
+# A digest of every path under `root`, whether each is a directory or
+# an executable file, and the contents of every file. Two trees with
+# the same digest hold the same files.
+def tree_digest(root: string) {
+  var lines = []
+
+  for path in os.read_dir(root, true) {
+    if path == '.' or path == '..' {
+      continue
+    }
+
+    var full = os.join_paths(root, path)
+
+    if os.dir_exists(full) {
+      lines.append('d ${path}')
+    } else {
+      var executable = (file(full).stats().mode & 0c111) != 0
+      var handle = file(full, 'rb')
+      var data = handle.read()
+
+      handle.close()
+      lines.append('${executable ? "x" : "f"} ${path} ${hash.sha256(data)}')
+    }
+  }
+
+  return hash.sha256('\n'.join(lines))
+}
 
 # A scratch directory of this run's own, outside any checkout.
 var SCRATCH = os.create_temp_dir('zuri-archive-')
@@ -14,8 +58,8 @@ var SCRATCH = os.create_temp_dir('zuri-archive-')
 # A small tree to pack: nested, with an executable, and a file whose
 # path is long enough to need the ustar prefix field.
 def make_tree(root: string) {
-  fsx.remove(root)
-  fsx.ensure_dir(os.join_paths(root, 'app', 'deep'))
+  remove(root)
+  ensure_dir(os.join_paths(root, 'app', 'deep'))
 
   file(os.join_paths(root, 'index.zu'), 'w').write('import @.app { * }\n')
   file(os.join_paths(root, 'app', 'index.zu'), 'w').write('def main() {\n}\n')
@@ -31,7 +75,7 @@ def make_tree(root: string) {
 
   var long_dir = os.join_paths(root, 'a' * 60, 'b' * 60)
 
-  fsx.ensure_dir(long_dir)
+  ensure_dir(long_dir)
   file(os.join_paths(long_dir, 'c' * 40 + '.zu'), 'w').write('echo 2\n')
 
   return [
@@ -73,12 +117,12 @@ def hostile(name: string, entries: list) {
 
 describe('pack', @{
   before_each(@{
-    fsx.remove(SCRATCH)
-    fsx.ensure_dir(SCRATCH)
+    remove(SCRATCH)
+    ensure_dir(SCRATCH)
   })
 
   after_all(@{
-    fsx.remove(SCRATCH)
+    remove(SCRATCH)
   })
 
   it('packs the same files into the same bytes every time', @{
@@ -117,7 +161,7 @@ describe('pack', @{
 
     extract(archive, out)
 
-    expect(fsx.tree_digest(out)).to_equal(fsx.tree_digest(root))
+    expect(tree_digest(out)).to_equal(tree_digest(root))
 
     # Windows files carry no execute bits to restore.
     if os.platform != 'windows' {
@@ -147,24 +191,29 @@ describe('pack', @{
   it('names the largest files when they come to too much', @{
     var root = os.join_paths(SCRATCH, 'tree')
     var files = make_tree(root)
-    var message = nil
+    var caught = nil
 
     catch {
       pack(root, files, os.join_paths(SCRATCH, 'big.tar.gz'), 5)
     } as error {
-      expect(error).to_be_instance_of(ArchiveError)
-      message = error.message
+      caught = error
     }
 
-    expect(message).to_contain('more than the 5 B allowed')
-    expect(message).to_contain('the largest are index.zu (19 B)')
+    expect(caught).to_be_instance_of(ArchiveError)
+    expect(caught.code).to_equal('bad_archive')
+    expect(caught.message).to_contain('more than the 5 allowed')
+    expect(caught.message).to_contain('the largest are index.zu (19 bytes)')
+    expect(caught.limit).to_equal(5)
+    expect(caught.size).to_be_greater_than(5)
+    expect(caught.largest[0]).to_equal({ path: 'index.zu', size: 19 })
+    expect(caught.largest.length()).to_equal(3)
     expect(file(os.join_paths(SCRATCH, 'big.tar.gz')).exists()).to_be_false()
   })
 
   it('refuses a symbolic link', @{
     var root = os.join_paths(SCRATCH, 'linked')
 
-    fsx.ensure_dir(root)
+    ensure_dir(root)
     file(os.join_paths(root, 'real.zu'), 'w').write('echo 1\n')
     file(os.join_paths(root, 'real.zu')).symlink(os.join_paths(root, 'link.zu'))
 
@@ -176,12 +225,12 @@ describe('pack', @{
 
 describe('extract', @{
   before_each(@{
-    fsx.remove(SCRATCH)
-    fsx.ensure_dir(SCRATCH)
+    remove(SCRATCH)
+    ensure_dir(SCRATCH)
   })
 
   after_all(@{
-    fsx.remove(SCRATCH)
+    remove(SCRATCH)
   })
 
   it('refuses entries that leave the destination, and writes nothing', @{
@@ -269,7 +318,7 @@ describe('extract', @{
     ])
     var out = os.join_paths(SCRATCH, 'taken')
 
-    fsx.ensure_dir(out)
+    ensure_dir(out)
 
     expect(@{
       extract(archive, out)

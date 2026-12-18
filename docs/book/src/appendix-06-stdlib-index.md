@@ -114,7 +114,7 @@ its edge cases.
 
 | Module | What it's for | Book |
 | --- | --- | --- |
-| `zuri` | Lexing, parsing, compiling and runtime reflection | [21](ch21-00-metaprogramming.md) |
+| `zuri` | Lexing, parsing, compiling, runtime reflection and package rules | [21](ch21-00-metaprogramming.md) |
 
 ## Packages and Their Submodules
 
@@ -406,6 +406,12 @@ class.
 | `zuri.compile` | `compile()`, and the `Instr` type it returns |
 | `zuri.reflect` | Inspecting a live function, class, module or instance |
 | `zuri.watch` | Telling `zuri run --watch` about the files a program depends on |
+| `zuri.package` | The rules for packages: archives, names and `project.toml` |
+| `zuri.package.archive` | Packing, reading and unpacking package archives |
+| `zuri.package.names` | What a package can be called, and the name it's imported by |
+| `zuri.package.manifest` | Reading and changing `project.toml` |
+| `zuri.package.inspect` | Checking an upload the way a registry does |
+| `zuri.package.errors` | `PackageError` and the errors that extend it |
 
 ## Shadowing a Module
 

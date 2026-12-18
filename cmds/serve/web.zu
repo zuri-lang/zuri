@@ -21,10 +21,10 @@ import os
 import semver
 import url
 import wire
+import zuri.package.manifest { DEFAULT_REGISTRY }
+import zuri.package.names
 
 import .._shared.fsx
-import .._shared.manifest { DEFAULT_REGISTRY }
-import .._shared.names
 import .context { fail, iso }
 import .highlight
 import .markup

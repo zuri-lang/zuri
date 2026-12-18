@@ -1,0 +1,59 @@
+# Which errors a command reports, and how it words them.
+
+import semver { SemverError }
+import test { * }
+import zuri.package.errors { ArchiveError, ManifestError, PackageNameError }
+
+import ..errors { CommandError, UsageError, is_reported, message_of }
+
+describe('is_reported', @{
+  it('reports the errors a person can act on', @{
+    expect(is_reported(UsageError('a'))).to_be_true()
+    expect(is_reported(CommandError('a'))).to_be_true()
+    expect(is_reported(SemverError('a'))).to_be_true()
+    expect(is_reported(ArchiveError('a'))).to_be_true()
+    expect(is_reported(ManifestError('a'))).to_be_true()
+    expect(is_reported(PackageNameError('a', 'A'))).to_be_true()
+  })
+
+  it('leaves anything else to surface as a bug', @{
+    expect(is_reported(ValueError('a'))).to_be_false()
+    expect(is_reported(Error('a'))).to_be_false()
+  })
+})
+
+describe('message_of', @{
+  it('gives sizes over the limit of a package in KiB and MiB', @{
+    var error = ArchiveError('the files come to 3145728 bytes', {
+      size: 3145728,
+      limit: 1048576,
+      largest: [
+        { path: 'data/big.bin', size: 2097152 },
+        { path: 'index.zu', size: 2048 },
+      ],
+    })
+
+    expect(message_of(error)).to_equal(
+      'the files come to 3 MiB, more than the 1 MiB allowed; the largest are ' +
+          'data/big.bin (2 MiB), index.zu (2 KiB). Leave them out with exclude in [project]',
+    )
+  })
+
+  it('names a file that grew past the limit while it was packed', @{
+    var error = ArchiveError('app.zu grew', {
+      entry: 'app.zu',
+      size: 2048,
+      limit: 1024,
+    })
+
+    expect(message_of(error)).to_equal(
+      'app.zu grew while it was packed, past the 1 KiB the files may come to',
+    )
+  })
+
+  it('keeps the message of every other error', @{
+    expect(message_of(ArchiveError('damaged', { entry: 'a.zu' })))
+        .to_equal('damaged')
+    expect(message_of(UsageError('try --help'))).to_equal('try --help')
+  })
+})

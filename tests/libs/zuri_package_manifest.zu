@@ -1,12 +1,11 @@
 # Reading and editing project.toml.
 
 import test { * }
-
-import ..manifest {
+import zuri.package.errors { ManifestError }
+import zuri.package.manifest {
   DEFAULT_REGISTRY,
-  ManifestError,
-  parse,
   parse_dependency,
+  parse_manifest,
   resolve_registry,
 }
 
@@ -35,7 +34,7 @@ company = "https://packages.example.test"
 
 describe('reading', @{
   it('reads the project fields', @{
-    var m = parse(SOURCE)
+    var m = parse_manifest(SOURCE)
 
     expect(m.name()).to_equal('shop')
     expect(m.version()).to_equal('1.2.0')
@@ -44,7 +43,7 @@ describe('reading', @{
   })
 
   it('reads every kind of dependency', @{
-    var deps = parse(SOURCE).dependencies(true, {})
+    var deps = parse_manifest(SOURCE).dependencies(true, {})
     var by_name = {}
 
     for dep in deps {
@@ -62,11 +61,11 @@ describe('reading', @{
   })
 
   it('leaves development dependencies out when asked', @{
-    expect(parse(SOURCE).dependencies(false, {}).length()).to_equal(4)
+    expect(parse_manifest(SOURCE).dependencies(false, {}).length()).to_equal(4)
   })
 
   it('reads the hook allow list, normalised', @{
-    expect(parse(SOURCE).allowed_hooks()).to_equal(['native_sqlite'])
+    expect(parse_manifest(SOURCE).allowed_hooks()).to_equal(['native_sqlite'])
   })
 })
 
@@ -105,7 +104,7 @@ describe('refusing', @{
   })
 
   it('refuses the same package declared twice under two spellings', @{
-    var m = parse(
+    var m = parse_manifest(
       '[dependencies]\na-b = "1"\n\n[dev-dependencies]\na_b = "1"\n',
     )
 
@@ -116,14 +115,14 @@ describe('refusing', @{
 
   it('refuses text that is not TOML', @{
     expect(@{
-      parse('[project\nname = ')
+      parse_manifest('[project\nname = ')
     }).to_raise_instance_of(ManifestError)
   })
 })
 
 describe('editing', @{
   it('adds a dependency and keeps every comment', @{
-    var m = parse(SOURCE)
+    var m = parse_manifest(SOURCE)
 
     m.add_dependency(parse_dependency('json-schema', '^0.4', false, nil, {}))
 
@@ -135,7 +134,7 @@ describe('editing', @{
   })
 
   it('moves a dependency between sections rather than declaring it twice', @{
-    var m = parse(SOURCE)
+    var m = parse_manifest(SOURCE)
 
     m.add_dependency(parse_dependency('fixtures', '^1.0', false, nil, {}))
 
@@ -146,7 +145,7 @@ describe('editing', @{
   })
 
   it('removes a dependency under either spelling', @{
-    var m = parse(SOURCE)
+    var m = parse_manifest(SOURCE)
 
     expect(m.remove_dependency('http_extra')).to_be_true()
     expect(m.dependency('http-extra')).to_be_nil()

@@ -1,0 +1,232 @@
+/**
+ * What a package can be called, and the name it's imported by.
+ *
+ * A package is published under its name and imported by the same name
+ * with every hyphen turned into an underscore, because `import a-b`
+ * reads as `import a`. `http-extra` therefore installs into
+ * `.zuri/libs/http_extra` and is imported as `import http_extra`. Two
+ * names that differ only in `-` and `_`, or in letter case, are the
+ * same package.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import os
+
+import ..token { tokenize }
+import .errors { PackageNameError }
+
+/** The longest a package name can be. */
+var NAME_LIMIT = 64
+
+# Lowercase letters, digits, hyphens and underscores, starting with a
+# letter and ending with a letter or digit.
+var _NAME_PATTERN = '/^[a-z]([a-z0-9_-]*[a-z0-9])?$/'
+
+/**
+ * Names that no package can take, whatever the standard library holds.
+ */
+var RESERVED = ['zuri', 'nyssa', 'std', 'stdlib', 'libs', 'cmds']
+
+# The standard library this module belongs to: libs/zuri/package/ is
+# two levels below it.
+var _OWN_LIBS = os.dir_name(os.dir_name(os.dir_name(__file__)))
+
+/**
+ * The name a package is imported by, which is also the directory it
+ * installs into: `name` with every `-` changed to `_`.
+ *
+ * ```zuri
+ * import zuri.package
+ *
+ * echo package.import_name('http-extra')   # http_extra
+ * ```
+ *
+ * @param string name
+ * @returns string
+ */
+def import_name(name: string) {
+  return name.replace('-', '_', false)
+}
+
+/**
+ * The form in which two names are compared. Two packages whose names
+ * normalize to the same text are the same package.
+ *
+ * ```zuri
+ * import zuri.package
+ *
+ * echo package.normalized('HTTP-Extra')   # http_extra
+ * ```
+ *
+ * @param string name
+ * @returns string
+ */
+def normalized(name: string) {
+  return import_name(name.lower())
+}
+
+/**
+ * Whether `text` is a single identifier, which is what `import` needs
+ * after it. Keywords and anything that starts with a digit aren't.
+ *
+ * @param string text
+ * @returns bool
+ */
+def is_identifier(text: string) {
+  catch {
+    var kinds = []
+
+    for token in tokenize(text) {
+      if token.kind != 'Eof' and token.kind != 'Newline' {
+        kinds.append(token.kind)
+      }
+    }
+
+    return kinds.length() == 1 and kinds[0] == 'Identifier'
+  } as error {
+    return false
+  }
+}
+
+/**
+ * The names of the standard library modules in `libs`, which a package
+ * can't take. An installed package is imported ahead of the standard
+ * library, so a package with such a name would change what every other
+ * package's `import` means.
+ *
+ * @param ?string libs: The standard library directory. When it's left
+ *    out, this is the standard library this module was loaded from.
+ * @returns dict: The normalized names, as keys.
+ */
+def stdlib_names(libs: ?string) {
+  if libs == nil {
+    libs = _OWN_LIBS
+  }
+
+  var names = {}
+
+  if !os.dir_exists(libs) {
+    return names
+  }
+
+  for entry in os.read_dir(libs) {
+    if entry == '.' or entry == '..' {
+      continue
+    }
+
+    var name = entry
+
+    if name.ends_with('.stub.zu') {
+      name = name[0, name.length() - 8]
+    } else if name.ends_with('.zu') {
+      name = name[0, name.length() - 3]
+    } else if !os.dir_exists(os.join_paths(libs, entry)) {
+      continue
+    }
+
+    names.set(normalized(name), true)
+  }
+
+  return names
+}
+
+/**
+ * Checks `raw` as a package name and returns it without surrounding
+ * whitespace.
+ *
+ * ```zuri
+ * import zuri.package
+ *
+ * echo package.check_name(' http-extra ')   # http-extra
+ *
+ * catch {
+ *   package.check_name('JSON')
+ * } as error {
+ *   echo error.code   # bad_name
+ * }
+ * ```
+ *
+ * @param string raw
+ * @param ?dict stdlib: What `stdlib_names()` returned, when the caller
+ *    has already read it.
+ * @returns string
+ * @throws PackageNameError when the name is empty, longer than
+ *    `NAME_LIMIT`, uses anything but lowercase letters, digits, hyphens
+ *    and underscores between a letter and a letter or digit, can't be
+ *    imported, is reserved, or is the name of a standard library module.
+ */
+def check_name(raw: string, stdlib: ?dict) {
+  var name = raw.trim()
+
+  if name.is_empty() {
+    raise PackageNameError('a package needs a name', raw)
+  }
+
+  if name.length() > NAME_LIMIT {
+    raise PackageNameError(
+      "'${name}' is ${name.length()} characters long, but a package name can be " +
+          'at most ${NAME_LIMIT}',
+      raw,
+    )
+  }
+
+  if !is_dict(name.match(_NAME_PATTERN)) {
+    raise PackageNameError(
+      "'${name}' cannot be a package name; use lowercase letters, digits, hyphens " +
+          'and underscores, begin with a letter, and end with a letter or a digit',
+      raw,
+    )
+  }
+
+  if !is_identifier(import_name(name)) {
+    raise PackageNameError(
+      "'${name}' cannot be a package name; '${import_name(name)}' is not something " +
+          '`import` can name',
+      raw,
+    )
+  }
+
+  if RESERVED.contains(normalized(name)) {
+    raise PackageNameError(
+      "'${name}' is reserved and cannot be a package name",
+      raw,
+    )
+  }
+
+  if stdlib == nil {
+    stdlib = stdlib_names()
+  }
+
+  if stdlib.contains(normalized(name)) {
+    raise PackageNameError(
+      "'${name}' is the name of a standard library module; a package by that name " +
+          'would take its place in every import',
+      raw,
+    )
+  }
+
+  return name
+}
+
+/**
+ * Whether `raw` is a name a package can have, without saying why not.
+ *
+ * @param string raw
+ * @param ?dict stdlib: What `stdlib_names()` returned, when the caller
+ *    has already read it.
+ * @returns bool
+ */
+def is_valid(raw: string, stdlib: ?dict) {
+  catch {
+    check_name(raw, stdlib)
+
+    return true
+  } as error {
+    if instance_of(error, PackageNameError) {
+      return false
+    }
+
+    raise error
+  }
+}

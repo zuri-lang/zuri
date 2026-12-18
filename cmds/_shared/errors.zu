@@ -10,6 +10,7 @@
 
 import os.process { exit }
 import semver { SemverError }
+import zuri.package.errors { ArchiveError, PackageError }
 
 import .ui
 
@@ -37,7 +38,38 @@ class CommandError < Error {}
 def is_reported(error) {
   return instance_of(error, UsageError) or
       instance_of(error, CommandError) or
-      instance_of(error, SemverError)
+      instance_of(error, SemverError) or
+      instance_of(error, PackageError)
+}
+
+/**
+ * What to tell the person about `error`. Archive size limits are given
+ * in KiB and MiB, which the package module leaves to its callers.
+ *
+ * @param error
+ * @returns string
+ */
+def message_of(error) {
+  if !instance_of(error, ArchiveError) or error.limit == nil {
+    return error.message
+  }
+
+  if error.largest != nil {
+    var named = error.largest.map(
+      @(item) => '${item.path} (${ui.size(item.size)})',
+    )
+
+    return 'the files come to ${ui.size(error.size)}, more than the ' +
+        '${ui.size(error.limit)} allowed; the largest are ${", ".join(named)}. ' +
+        'Leave them out with exclude in [project]'
+  }
+
+  if error.entry != nil {
+    return '${error.entry} grew while it was packed, past the ${ui.size(error.limit)} ' +
+        'the files may come to'
+  }
+
+  return error.message
 }
 
 /**
@@ -66,7 +98,7 @@ def run(name: string, main: function, others: ?list) {
       raise error
     }
 
-    for index, line in error.message.split('\n') {
+    for index, line in message_of(error).split('\n') {
       if index == 0 {
         ui.complain('${ui.failure(name + ":")} ${line}')
       } else {

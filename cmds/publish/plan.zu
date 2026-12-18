@@ -9,13 +9,13 @@ import args
 import os
 import os.process { spawn }
 import semver
+import zuri.package.manifest as manifest_module
+import zuri.package.names
 
 import .._shared.cli
 import .._shared.errors { UsageError }
 import .._shared.files
-import .._shared.manifest as manifest_module
 import .._shared.fsx
-import .._shared.names
 import ..doc.reference
 
 # A license written as an SPDX expression: identifiers joined by AND,
@@ -134,7 +134,7 @@ def prepare(root: string, options: ?dict) {
     options = {}
   }
 
-  var found = manifest_module.load(os.join_paths(root, 'project.toml'))
+  var found = manifest_module.load_manifest(os.join_paths(root, 'project.toml'))
   var problems = []
   var warnings = []
 

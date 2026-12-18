@@ -25,10 +25,10 @@
 import date
 import os
 import os.process { spawn }
+import zuri.package.names
 
 import .errors { CommandError }
 import .fsx
-import .names
 import .paths
 
 /** How long a hook may run, in seconds. */

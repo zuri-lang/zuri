@@ -231,6 +231,67 @@ that's already running is allowed to finish first.
   error, including the stack trace, goes to standard error for whoever runs
   the registry.
 
+## Checking Packages in Another Registry
+
+Other programs can serve the registry API too, such as a code hosting
+service that keeps packages next to repositories. To accept the same
+packages that Nyssa accepts, such a registry checks each upload with the
+`zuri.package` module, which is the code that Nyssa and the package
+commands use.
+
+`inspect()` takes an uploaded archive and the checksum, name and version
+that the client sent with it. It returns the package's name, version,
+description, README and files, or raises a `PackageError`:
+
+```zuri
+import os
+import zuri.package
+
+# A package as `zuri publish` would upload it.
+var root = os.create_temp_dir('web-tools-')
+var archive = os.join_paths(root, 'web-tools.tar.gz')
+
+file(os.join_paths(root, 'project.toml'), 'w').write('[project]
+name = "web-tools"
+version = "1.4.0"
+description = "Helpers for building web services."
+')
+file(os.join_paths(root, 'index.zu'), 'w').write('echo "ready"\n')
+
+var packed = package.pack(root, ['project.toml', 'index.zu'], archive)
+var upload = file(archive, 'rb').read()
+
+var found = package.inspect(upload, {
+  checksum: packed.checksum,
+  name: 'web-tools',
+  version: '1.4.0',
+})
+
+echo '${found.name} ${found.version}: ${found.description}'
+
+catch {
+  package.inspect(upload, {
+    checksum: packed.checksum,
+    name: 'web-tools',
+    version: '2.0.0',
+  })
+} as error {
+  echo '${error.code}: ${error.message}'
+}
+
+os.remove_dir(root, true)
+```
+
+```console
+web-tools 1.4.0: Helpers for building web services.
+metadata_mismatch: the upload says web-tools 2.0.0, and its project.toml says web-tools 1.4.0
+```
+
+The error's `code` is one of the codes that Nyssa's API answers with, so
+a registry can send it back to the client unchanged. Everything else,
+such as who can publish under a name and whether a version already
+exists, is up to the registry.
+
 ## The API
 
 The package commands use version 1 of a JSON API, which any client can use.

@@ -15,12 +15,12 @@
  */
 
 import os
+import zuri.package.manifest as manifest_module
+import zuri.package.names
 
 import .._shared.cli
 import .._shared.errors { UsageError, run }
 import .._shared.git
-import .._shared.manifest as manifest_module
-import .._shared.names
 import .._shared.paths
 import .._shared.sync
 
@@ -44,7 +44,7 @@ def _discover_name(dependency, workspace) {
       raise UsageError('there is no project.toml at ${dependency.path}')
     }
 
-    dependency.name = manifest_module.load(manifest_path).name()
+    dependency.name = manifest_module.load_manifest(manifest_path).name()
   } else {
     var commit = git.resolve(dependency.git, dependency.ref)
 

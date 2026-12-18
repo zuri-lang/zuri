@@ -1,0 +1,362 @@
+# Checking an upload the way a registry does, and reading archives
+# that are already in memory.
+
+import compress.tar
+import os
+import test { * }
+import zuri.package
+
+var SCRATCH = os.create_temp_dir('zuri-inspect-')
+
+var MANIFEST = '[project]
+name = "web-tools"
+version = "v1.4.0"
+description = "Helpers for building web services."
+zuri = ">=0.1"
+
+[dependencies]
+http-extra = "^1.2"
+
+[dev-dependencies]
+fixtures = "^0.3"
+'
+
+# The bytes of a gzip-compressed tar file holding `entries`, each
+# `{ path, data }` with text or bytes, written by the standard
+# library's own tar writer so that nothing depends on `pack()`.
+def archive_of(entries: list) {
+  var path = os.join_paths(SCRATCH, 'upload.tar.gz')
+
+  if file(path).exists() {
+    file(path).delete()
+  }
+
+  var writer = tar.Tar()
+
+  writer.create(path)
+
+  for entry in entries {
+    var data = entry.get('data', '')
+
+    if !is_bytes(data) {
+      data = data.to_bytes()
+    }
+
+    writer.add_data(data, {
+      filename: entry.path,
+      perm: 0c644,
+      uid: 0,
+      gid: 0,
+      size: data.length(),
+      mtime: 0,
+      typeflag: entry.get('type', 0),
+      link: '',
+      uname: '',
+      gname: '',
+    })
+  }
+
+  writer.close()
+
+  var handle = file(path, 'rb')
+  var bytes_read = handle.read()
+
+  handle.close()
+
+  return bytes_read
+}
+
+# An archive of a package with `manifest` as its project.toml.
+def package_with(manifest: string, others: ?list) {
+  var entries = [
+    { path: 'project.toml', data: manifest },
+    { path: 'index.zu', data: 'echo 1\n' },
+  ]
+
+  if others != nil {
+    entries.extend(others)
+  }
+
+  return archive_of(entries)
+}
+
+# The error `body` raises, or `nil`.
+def error_of(body: function) {
+  catch {
+    body()
+  } as error {
+    return error
+  }
+
+  return nil
+}
+
+# The code of the `PackageError` that inspecting `data` raises.
+def code_of(data: bytes, options: ?dict) {
+  var error = error_of(@{
+    package.inspect(data, options)
+  })
+
+  expect(error).to_be_instance_of(package.PackageError)
+
+  return error.code
+}
+
+describe('inspect', @{
+  it('returns what the package holds', @{
+    var data = package_with(MANIFEST, [
+      { path: 'README.md', data: '# Web tools\n' },
+    ])
+    var found = package.inspect(data)
+
+    expect(found.name).to_equal('web-tools')
+    expect(found.version).to_equal('1.4.0')
+    expect(found.description).to_equal('Helpers for building web services.')
+    expect(found.zuri).to_equal('>=0.1')
+    expect(found.readme).to_equal('# Web tools\n')
+    expect(found.checksum).to_equal(package.checksum(data))
+    expect(found.size).to_equal(data.length())
+    var paths = found.files.keys()
+
+    paths.sort()
+
+    expect(paths).to_equal(['README.md', 'index.zu', 'project.toml'])
+    expect(found.files.get('index.zu')).to_equal('echo 1\n'.to_bytes())
+    expect(found.dependencies.map(@(d) => d.describe()))
+        .to_equal(['http-extra ^1.2'])
+    expect(found.manifest.name()).to_equal('web-tools')
+  })
+
+  it('reads the README that project.toml names', @{
+    expect(package.inspect(package_with(MANIFEST)).readme).to_be_nil()
+
+    var data = package_with(
+      MANIFEST.replace(
+        'zuri = ">=0.1"',
+        'zuri = ">=0.1"\nreadme = "docs/intro.md"',
+        false,
+      ),
+      [
+        { path: 'docs/intro.md', data: 'Intro\n' },
+      ],
+    )
+
+    expect(package.inspect(data).readme).to_equal('Intro\n')
+  })
+
+  it('leaves out a README that is too large or is not UTF-8', @{
+    var large = 'a' * (package.MAX_README + 1)
+
+    expect(
+      package
+          .inspect(
+            package_with(MANIFEST, [
+              { path: 'README.md', data: large },
+            ]),
+          )
+          .readme,
+    ).to_be_nil()
+    expect(
+      package
+          .inspect(
+            package_with(MANIFEST, [
+              {
+                path: 'README.md',
+                data: bytes([0xff, 0xfe, 0x41]),
+              },
+            ]),
+          )
+          .readme,
+    ).to_be_nil()
+  })
+
+  it('accepts what the upload says when it matches', @{
+    var data = package_with(MANIFEST)
+    var found = package.inspect(data, {
+      checksum: package.checksum(data),
+      name: 'web-tools',
+      version: '1.4.0',
+      max_size: data.length(),
+    })
+
+    expect(found.name).to_equal('web-tools')
+  })
+
+  it('refuses an archive larger than max_size', @{
+    var data = package_with(MANIFEST)
+    var error = error_of(@{
+      package.inspect(data, { max_size: 10 })
+    })
+
+    expect(error.code).to_equal('too_large')
+    expect(error.size).to_equal(data.length())
+    expect(error.limit).to_equal(10)
+  })
+
+  it('refuses an archive that does not match its checksum', @{
+    var data = package_with(MANIFEST)
+
+    expect(code_of(data, { checksum: 'sha256:00' }))
+        .to_equal('checksum_mismatch')
+    expect(code_of(data, { checksum: nil })).to_equal('checksum_mismatch')
+  })
+
+  it('refuses an archive that is damaged or unsafe', @{
+    expect(code_of('not an archive'.to_bytes())).to_equal('bad_archive')
+    expect(
+      code_of(
+        archive_of([
+          { path: 'project.toml', data: MANIFEST },
+          { path: '../escape.zu', data: 'echo 1\n' },
+        ]),
+      ),
+    ).to_equal('bad_archive')
+  })
+
+  it('refuses an archive without a project.toml it can read', @{
+    expect(
+      code_of(
+        archive_of([
+          { path: 'index.zu', data: '' },
+        ]),
+      ),
+    ).to_equal('bad_archive')
+    expect(code_of(package_with('[project\nname = '))).to_equal('bad_manifest')
+    expect(
+      code_of(
+        archive_of([
+          {
+            path: 'project.toml',
+            data: bytes([0xff]),
+          },
+        ]),
+      ),
+    ).to_equal('bad_manifest')
+    expect(code_of(package_with('[project]\nname = "web-tools"\n')))
+        .to_equal('bad_manifest')
+  })
+
+  it('refuses a name a package cannot have', @{
+    for name in ['Web-Tools', 'json', 'zuri', 'class'] {
+      var data = package_with(
+        MANIFEST.replace('name = "web-tools"', 'name = "${name}"', false),
+      )
+
+      expect(code_of(data)).to_equal('bad_name')
+    }
+  })
+
+  it('refuses a version that is not a semantic version', @{
+    var data = package_with(
+      MANIFEST.replace('version = "v1.4.0"', 'version = "1.4"', false),
+    )
+
+    expect(code_of(data)).to_equal('bad_version')
+  })
+
+  it('refuses an upload that says it is something else', @{
+    var data = package_with(MANIFEST)
+
+    expect(code_of(data, { name: 'web-kit' })).to_equal('metadata_mismatch')
+    expect(code_of(data, { version: '1.4.1' })).to_equal('metadata_mismatch')
+
+    var error = error_of(@{
+      package.inspect(data, { name: nil, version: '1.4.0' })
+    })
+
+    expect(error.message).to_equal(
+      'the upload says ? 1.4.0, and its project.toml says web-tools 1.4.0',
+    )
+  })
+
+  it('refuses a package without a description', @{
+    var data = package_with(
+      MANIFEST.replace(
+        'description = "Helpers for building web services."',
+        'description = "  "',
+        false,
+      ),
+    )
+
+    expect(code_of(data)).to_equal('missing_description')
+  })
+
+  it('refuses dependencies a published package cannot have', @{
+    var git = MANIFEST.replace(
+      'http-extra = "^1.2"',
+      'http-extra = { git = "https://example.test/http-extra.git" }',
+      false,
+    )
+    var path = MANIFEST.replace(
+      'http-extra = "^1.2"',
+      'http-extra = { path = "../http-extra" }',
+      false,
+    )
+    var broken = MANIFEST.replace(
+      'http-extra = "^1.2"',
+      'http-extra = "soon"',
+      false,
+    )
+
+    expect(code_of(package_with(git))).to_equal('unpublishable_dependency')
+    expect(code_of(package_with(path))).to_equal('unpublishable_dependency')
+    expect(code_of(package_with(broken))).to_equal('bad_manifest')
+  })
+
+  it('checks only the runtime dependencies', @{
+    var data = package_with(
+      MANIFEST.replace(
+        'fixtures = "^0.3"',
+        'fixtures = { path = "../fixtures" }',
+        false,
+      ),
+    )
+
+    expect(package.inspect(data).name).to_equal('web-tools')
+  })
+})
+
+describe('read and extract', @{
+  after_all(@{
+    os.remove_dir(SCRATCH, true)
+  })
+
+  it('take an archive as bytes', @{
+    var data = package_with(MANIFEST)
+    var seen = []
+
+    package.read(data, @(entry, contents) {
+      seen.append(entry.path)
+    })
+
+    seen.sort()
+
+    expect(seen).to_equal(['index.zu', 'project.toml'])
+
+    var out = os.join_paths(SCRATCH, 'from-bytes')
+
+    package.extract(data, out)
+
+    expect(file(os.join_paths(out, 'index.zu')).read()).to_equal('echo 1\n')
+  })
+
+  it('refuse anything but a path or bytes', @{
+    expect(@{
+      package.read(42)
+    }).to_raise_instance_of(TypeError)
+  })
+})
+
+describe('stdlib_names', @{
+  it('reads the standard library this module was loaded from', @{
+    var names = package.stdlib_names()
+
+    for name in ['json', 'http', 'zuri', 'compress'] {
+      expect(names.contains(name)).to_be_true()
+    }
+  })
+
+  it('is empty for a directory that does not exist', @{
+    expect(package.stdlib_names(os.join_paths(SCRATCH, 'missing'))).to_equal({})
+  })
+})

@@ -1,0 +1,231 @@
+/**
+ * Checking an archive the way a registry checks an upload.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import semver
+
+import .archive { checksum, read }
+import .errors { ArchiveError, ManifestError }
+import .manifest { parse_manifest }
+import .names { check_name, stdlib_names }
+
+/** The largest README, in bytes, that `inspect()` returns. */
+var MAX_README = 524288
+
+# The text of `data` read as UTF-8, or `nil` when it isn't valid UTF-8.
+# Invalid bytes decode to U+FFFD, so they don't encode back the same.
+def _utf8(data: bytes) {
+  var text = data.to_string()
+
+  return text.to_bytes() == data ? text : nil
+}
+
+# What the upload says for `key`, or `fallback` when it says nothing.
+def _stated(options: dict, key: string, fallback: string) {
+  return options.contains(key) ? options.get(key) : fallback
+}
+
+/**
+ * Checks a package archive the way a registry checks an upload, and
+ * returns what it holds.
+ *
+ * The checks are the ones Nyssa makes before it publishes a version, in
+ * this order:
+ *
+ * 1. The archive is no larger than `max_size`, and matches `checksum`.
+ * 2. Every entry is safe to unpack, as `read()` checks, and
+ *    `project.toml` is at the root.
+ * 3. `project.toml` is valid UTF-8 and valid TOML.
+ * 4. It states a name that passes `check_name()` and a valid semantic
+ *    version, and they match `name` and `version` if those were given.
+ * 5. It has a description, and its `zuri` range and dependencies are
+ *    valid. A published package can only depend on packages from a
+ *    registry, so git and path dependencies are refused.
+ *
+ * What a registry decides for itself, such as who can publish a name or
+ * whether a version already exists, is left to the registry.
+ *
+ * ```zuri
+ * import os
+ * import zuri.package
+ *
+ * # A package as a client would upload it.
+ * var root = os.create_temp_dir('web-tools-')
+ * var archive = os.join_paths(root, 'web-tools.tar.gz')
+ *
+ * file(os.join_paths(root, 'project.toml'), 'w').write('[project]
+ * name = "web-tools"
+ * version = "1.4.0"
+ * description = "Helpers for building web services."
+ * ')
+ * file(os.join_paths(root, 'index.zu'), 'w').write('echo "ready"\n')
+ *
+ * var packed = package.pack(root, ['project.toml', 'index.zu'], archive)
+ * var upload = file(archive, 'rb').read()
+ *
+ * var found = package.inspect(upload, {
+ *   checksum: packed.checksum,
+ *   name: 'web-tools',
+ *   version: '1.4.0',
+ * })
+ *
+ * echo '${found.name} ${found.version}, ${found.files.length()} files'
+ * # web-tools 1.4.0, 2 files
+ *
+ * catch {
+ *   package.inspect(upload, { name: 'web-tools', version: '2.0.0' })
+ * } as error {
+ *   echo error.code   # metadata_mismatch
+ * }
+ *
+ * os.remove_dir(root, true)
+ * ```
+ *
+ * @param bytes data: The archive.
+ * @param ?dict options: Any of these:
+ *    `checksum`, the checksum the archive was sent with;
+ *    `name` and `version`, what the upload says it is;
+ *    `max_size`, the largest archive accepted, in bytes;
+ *    `stdlib`, what `stdlib_names()` returned, when the caller has
+ *    already read it.
+ *    When `checksum`, `name` or `version` is in `options`, the archive
+ *    has to match it, even when its value is `nil`.
+ * @returns dict: `checksum`, `size`, `name`, `version` (normalized, so
+ *    `v1.0.0` becomes `1.0.0`), `description`, `zuri` (the range from
+ *    `project.toml`, or `nil`), `dependencies` (a list of `Dependency`,
+ *    runtime ones only), `readme` (the text of the file that `readme`
+ *    names, `README.md` by default, or `nil` when it's missing, larger
+ *    than `MAX_README` or not UTF-8), `manifest` (the `Manifest`), and
+ *    `files` (a dict from each file's path to its bytes).
+ * @throws PackageError for the first check that fails. Its `code` says
+ *    which: `too_large`, `checksum_mismatch`, `bad_archive`,
+ *    `bad_manifest`, `bad_name`, `bad_version`, `metadata_mismatch`,
+ *    `missing_description` or `unpublishable_dependency`.
+ */
+def inspect(data: bytes, options: ?dict) {
+  if options == nil {
+    options = {}
+  }
+
+  var max_size = options.get('max_size', nil)
+
+  if max_size != nil and data.length() > max_size {
+    raise ArchiveError(
+      'the archive is ${data.length()} bytes, and at most ${max_size} are accepted',
+      { code: 'too_large', size: data.length(), limit: max_size },
+    )
+  }
+
+  var sum = checksum(data)
+
+  if options.contains('checksum') and options.get('checksum') != sum {
+    raise ArchiveError(
+      'the archive does not match the checksum it was sent with; it was damaged on the way',
+      { code: 'checksum_mismatch' },
+    )
+  }
+
+  var files = {}
+
+  read(data, @(entry, contents) {
+    if entry.kind == 'file' {
+      files.set(entry.path, contents)
+    }
+  })
+
+  if !files.contains('project.toml') {
+    raise ArchiveError('the archive doesn\'t have a project.toml at its root')
+  }
+
+  var text = _utf8(files.get('project.toml'))
+
+  if text == nil {
+    raise ManifestError('project.toml is not UTF-8 text')
+  }
+
+  var manifest = parse_manifest(text, 'project.toml')
+  var name = manifest.name()
+  var version = manifest.version()
+
+  if name == nil or version == nil {
+    raise ManifestError('project.toml must state a name and a version')
+  }
+
+  var stdlib = options.get('stdlib', nil)
+
+  if stdlib == nil {
+    stdlib = stdlib_names()
+  }
+
+  check_name(name, stdlib)
+
+  if !semver.is_valid(version) {
+    raise ManifestError("'${version}' is not a valid version", 'bad_version')
+  }
+
+  version = semver.parse(version).to_string()
+
+  var stated_name = _stated(options, 'name', name)
+  var stated_version = _stated(options, 'version', version)
+
+  if stated_name != name or stated_version != version {
+    var said_name = stated_name == nil ? '?' : stated_name
+    var said_version = stated_version == nil ? '?' : stated_version
+
+    raise ManifestError(
+      'the upload says ${said_name} ${said_version}, and its project.toml says ' +
+          '${name} ${version}',
+      'metadata_mismatch',
+    )
+  }
+
+  var description = manifest.text('description')
+
+  if description == nil or description.trim().is_empty() {
+    raise ManifestError(
+      'project.toml must describe the package',
+      'missing_description',
+    )
+  }
+
+  var zuri_range = manifest.zuri_range()
+  var dependencies = manifest.dependencies(false, stdlib)
+
+  for dependency in dependencies {
+    if dependency.kind != 'registry' {
+      raise ManifestError(
+        '${dependency.name} is a ${dependency.kind} dependency; a published package can only ' +
+            'depend on packages from a registry',
+        'unpublishable_dependency',
+      )
+    }
+  }
+
+  var readme_name = manifest.text('readme')
+
+  if readme_name == nil {
+    readme_name = 'README.md'
+  }
+
+  var readme = nil
+  var readme_data = files.get(readme_name, nil)
+
+  if readme_data != nil and readme_data.length() <= MAX_README {
+    readme = _utf8(readme_data)
+  }
+
+  return {
+    checksum: sum,
+    size: data.length(),
+    name,
+    version,
+    description,
+    zuri: zuri_range,
+    dependencies,
+    readme,
+    manifest,
+    files,
+  }
+}

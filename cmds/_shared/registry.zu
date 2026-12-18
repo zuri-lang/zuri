@@ -31,8 +31,8 @@ import http.errors as http_errors
 import json
 import os
 import url
+import zuri.package.archive
 
-import .archive
 import .errors { CommandError }
 import .fsx
 import .paths

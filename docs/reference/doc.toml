@@ -122,5 +122,5 @@ modules = ["types", "enum", "convert"]
 
 [[reference.groups]]
 title = "Metaprogramming"
-description = "Lexing, parsing and compiling Zuri source, and reflecting on live functions, classes and modules."
+description = "Lexing, parsing and compiling Zuri source, reflecting on live functions, classes and modules, and the rules for packages."
 modules = ["zuri"]

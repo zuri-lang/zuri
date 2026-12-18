@@ -590,11 +590,13 @@ def _resolve(module, prefix: string, root: string) {
     var base = child.name.split('.').last()
 
     # Not re-exported at all, or hidden behind a private alias: the
-    # only way in is a direct `import package.child`.
+    # only way in is a direct `import package.child`. That import is
+    # then what reaches the child's own children.
     if exposure.style == 'none' or
         (exposure.style == 'namespace' and _is_private(exposure.binding)) {
       child.exposure = 'direct'
-      _resolve(child, '.'.join([prefix, base]), root)
+      _resolve(child, '.'.join([prefix, base]), child.name)
+      child.root = root
       continue
     }
 

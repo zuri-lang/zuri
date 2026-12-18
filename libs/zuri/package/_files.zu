@@ -1,0 +1,54 @@
+/**
+ * Reading and writing files for the rest of the module.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import convert
+import crypto
+import os
+
+# The bytes of the file at `path`.
+def read_bytes(path: string) {
+  var handle = file(path, 'rb')
+  var data = handle.read()
+
+  handle.close()
+
+  return data
+}
+
+# Creates `path` and the directories above it that are missing.
+def ensure_dir(path: string) {
+  if !os.dir_exists(path) {
+    os.create_dir(path, 0c755, true)
+  }
+}
+
+# Writes `data` to a file beside `path` and renames it over `path`, so
+# that a reader sees the old file or the new one and never part of it.
+def write_atomically(path: string, data) {
+  var directory = os.dir_name(path)
+
+  ensure_dir(directory)
+
+  var staged = os.join_paths(
+    directory,
+    '.${os.base_name(path)}.${convert.bytes_to_hex(crypto.random_bytes(8))}.tmp',
+  )
+
+  catch {
+    var handle = file(staged, is_bytes(data) ? 'wb' : 'w')
+
+    handle.write(data)
+    handle.close()
+
+    os.rename(staged, path)
+  } as error {
+    if file(staged).exists() {
+      file(staged).delete()
+    }
+
+    raise error
+  }
+}

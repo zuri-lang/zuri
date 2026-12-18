@@ -166,6 +166,29 @@ describe('generate', @{
     expect(summary).not.to_contain('test')
   })
 
+  it('says which import reaches a module inside one the root does not re-export', @{
+    write_project()
+    put(
+      'extras/index.zu',
+      '/**\n * @module extras\n *\n * Extra tools.\n */\n\nimport @.charts { * }\n',
+    )
+    put(
+      'extras/charts.zu',
+      '/**\n * @module charts\n *\n * Charts.\n */\n\n/**\n * Draws _forecast_.\n */\ndef draw(forecast) {}\n',
+    )
+    generate(reference_at(nil))
+
+    var extras = page('weather_kit-extras.md').replace('\n> ', ' ', false)
+    var charts = page('weather_kit-extras-charts.md').replace('\n> ', ' ', false)
+
+    expect(extras).to_contain('`weather_kit` does not re-export this module')
+    expect(charts).to_contain(
+      'Everything here is re-exported by `weather_kit.extras`, so ' +
+          '`import weather_kit.extras` is enough',
+    )
+    expect(charts).to_contain('weather_kit.extras.draw(forecast)')
+  })
+
   it('writes each name with the path that reaches it', @{
     write_project()
     generate(reference_at(nil))

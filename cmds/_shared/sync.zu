@@ -23,6 +23,8 @@
 
 import os
 import semver
+import zuri.package.manifest as manifest_module
+import zuri.package.names
 
 import .config
 import .errors { CommandError, UsageError }
@@ -32,8 +34,6 @@ import .git
 import .hooks
 import .lock as lock_module
 import .lockfile
-import .manifest as manifest_module
-import .names
 import .paths
 import .registry { Registry, RegistryError }
 import .resolver
@@ -140,6 +140,19 @@ class Options {
   }
 }
 
+# The manifest at `path`, or an empty one that will be written there.
+# The global installation has no manifest until something is installed.
+def _load_or_create(path: string) {
+  if file(path).exists() {
+    return manifest_module.load_manifest(path)
+  }
+
+  var text = '# The packages installed globally for this user.\n\n' +
+      '[dependencies]\n'
+
+  return manifest_module.parse_manifest(text, path)
+}
+
 /**
  * A project, or the global installation, opened for a sync.
  */
@@ -194,8 +207,8 @@ class Workspace {
     self.options = options
     self._registries = {}
     self.manifest = project.is_global
-        ? manifest_module.load_or_create(project.manifest)
-        : manifest_module.load(project.manifest)
+        ? _load_or_create(project.manifest)
+        : manifest_module.load_manifest(project.manifest)
     self.lock = lockfile.load(project.lockfile)
     self.installed = store.load_installed(project.installed_record())
     self.aliases = config.registries(self.manifest)
@@ -488,7 +501,7 @@ class Provider {
       )
     }
 
-    var found = manifest_module.load(manifest_path)
+    var found = manifest_module.load_manifest(manifest_path)
     var declared = found.name()
 
     if declared == nil or names.normalized(declared) != key {
@@ -966,7 +979,7 @@ def _stage(workspace, transaction, entry, provider) {
     return transaction.stage_archive(import_name, fetched.archive)
   }
 
-  var found = manifest_module.load(
+  var found = manifest_module.load_manifest(
     os.join_paths(place.location, paths.MANIFEST),
   )
   var selected = files.select(place.location, {
@@ -994,7 +1007,7 @@ def _check_staged(entry, dir: string) {
     )
   }
 
-  var found = manifest_module.load(manifest_path)
+  var found = manifest_module.load_manifest(manifest_path)
 
   if found.name() == nil or
       names.normalized(found.name()) != names.normalized(entry.name) {
@@ -1132,7 +1145,9 @@ def apply(workspace, lock, provider, save_manifest: ?bool) {
         continue
       }
 
-      var script = manifest_module.load(manifest_path).hook('pre-uninstall')
+      var script = manifest_module
+          .load_manifest(manifest_path)
+          .hook('pre-uninstall')
 
       if script == nil {
         continue

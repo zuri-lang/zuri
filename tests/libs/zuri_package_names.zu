@@ -1,9 +1,8 @@
 # What a package may be called, and what it is imported as.
 
 import test { * }
-
-import ..errors { UsageError }
-import ..names {
+import zuri.package.errors { PackageNameError }
+import zuri.package.names {
   check_name,
   import_name,
   is_identifier,
@@ -54,7 +53,7 @@ describe('check_name', @{
     for name in ['class', 'def', 'var', 'import', 'return'] {
       expect(@{
         check_name(name, {})
-      }).to_raise_instance_of(UsageError)
+      }).to_raise_instance_of(PackageNameError)
     }
   })
 

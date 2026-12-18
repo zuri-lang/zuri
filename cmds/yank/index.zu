@@ -14,10 +14,10 @@
 
 import args
 import semver
+import zuri.package.names
 
 import .._shared.cli
 import .._shared.errors { UsageError, run }
-import .._shared.names
 
 def parser() {
   var parser = args.Parser('zuri yank', true)

@@ -21,8 +21,8 @@ import io
 import isolate
 import os
 import os.process { exit, on_signal }
+import zuri.package.archive
 
-import .._shared.archive
 import .._shared.errors { UsageError, run }
 import .._shared.fsx
 import .._shared.ui

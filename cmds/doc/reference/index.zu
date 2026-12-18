@@ -11,12 +11,12 @@
  */
 
 import os
+import zuri.package.manifest
+import zuri.package.names
 
 import ...._shared.errors { UsageError }
 import ...._shared.files
 import ...._shared.fsx
-import ...._shared.manifest
-import ...._shared.names
 import ...._shared.paths
 import ..config { Config }
 
@@ -97,7 +97,7 @@ def source_of(config: Config) {
   var manifest_path = os.join_paths(root, paths.MANIFEST)
 
   if file(manifest_path).exists() {
-    var project = manifest.load(manifest_path)
+    var project = manifest.load_manifest(manifest_path)
     var name = project.name()
 
     found.title = name

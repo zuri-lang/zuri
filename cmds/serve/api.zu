@@ -31,8 +31,8 @@
 import hash
 import json
 import semver
+import zuri.package.names
 
-import .._shared.names
 import .._shared.registry { API_VERSION }
 import .context { fail, iso, latest_of }
 import .service
