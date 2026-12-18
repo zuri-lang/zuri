@@ -4,14 +4,38 @@
  * `multipart/form-data`, for both receiving and sending.
  *
  * A parsed upload arrives as `MultipartData` and `UploadedFile`
- * objects, and `MultipartBuilder` builds a body for sending. The parser
- * streams the data instead of buffering it, so it can handle an upload
- * that's larger than the available memory.
+ * objects, and `MultipartBuilder` builds a body for sending.
+ *
+ * `parse()` reads a body that's already in memory, which is what
+ * `request.form()` and `request.files()` use. `read()` reads a body as
+ * it arrives, from `request.body_reader` in a transfer, and writes each
+ * file to disk as it comes in, so an upload can be larger than the
+ * memory the program has:
+ *
+ * ```zuri,ignore
+ * import http.multipart
+ *
+ * server.transfer('POST', '/uploads', @(request, response) {
+ *   var boundary = multipart.boundary_of(request.header('content-type', ''))
+ *   var form = multipart.read(request.body_reader, boundary, {
+ *     max_file_size: 1073741824,
+ *     folder: 'incoming',
+ *   })
+ *
+ *   var upload = form.file('archive')
+ *
+ *   file(upload.path).rename('archives/${upload.safe_name()}')
+ *   form.discard()
+ *   response.text('stored', 201)
+ * })
+ * ```
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
 #!-- part of the http module
+
+import os
 
 import .errors { ProtocolError, TooLargeError }
 import .headers
@@ -22,12 +46,23 @@ import .util
 # entry and a byte buffer.
 var _MAX_PARTS = 1000
 
+# The largest text field `read()` keeps in memory by default, in bytes.
+var _MAX_FIELD_SIZE = 1048576
+
+# The largest header section of one part that `read()` accepts.
+var _MAX_HEAD = 16384
+
+# The longest line after a boundary that `read()` accepts. It can only
+# hold transport padding before its line end.
+var _MAX_BOUNDARY_LINE = 1024
+
 /**
  * A single file received in a `multipart/form-data` body.
  *
- * The content is held in memory. `HttpServer`'s `max_body_size` limits
- * how large it can be, so a service that accepts large uploads has to
- * raise that limit, and should raise it only as far as it needs.
+ * A file from `parse()` is held in memory, in `content`.
+ * `HttpServer`'s `max_body_size` limits how large it can be. A file from
+ * `read()` is written to disk as it arrives, and `path` says where.
+ * `size()`, `save_to()` and `to_text()` work the same for both.
  *
  * @printable
  */
@@ -66,10 +101,19 @@ class UploadedFile {
   var headers
 
   /**
-   * The file's contents.
-   * @type bytes
+   * The file's contents, or `nil` for a file that `read()` wrote to
+   * `path`.
+   * @type ?bytes
    */
   var content
+
+  /**
+   * Where `read()` wrote the file, or `nil` for a file held in
+   * `content`. The file is yours to move or delete. `discard()` deletes
+   * it.
+   * @type ?string
+   */
+  var path = nil
 
   @new(name, filename, content_type, headers, content) {
     self.name = name
@@ -85,6 +129,10 @@ class UploadedFile {
    * @returns number
    */
   size() {
+    if self.path != nil {
+      return file(self.path).stats().size
+    }
+
     return self.content.length()
   }
 
@@ -136,6 +184,14 @@ class UploadedFile {
    * @returns number: the number of bytes written
    */
   save_to(path: string) {
+    if self.path != nil {
+      if !file(self.path).copy(path) {
+        raise Error('could not copy the upload to ${path}')
+      }
+
+      return self.size()
+    }
+
     var handle = file(path, 'wb')
     handle.write(self.content)
     handle.close()
@@ -149,11 +205,25 @@ class UploadedFile {
    * @returns string
    */
   to_text() {
+    if self.path != nil {
+      return file(self.path, 'rb').read().to_string()
+    }
+
     return self.content.to_string()
   }
 
+  /**
+   * Deletes the file that `read()` wrote. It does nothing for a file
+   * held in memory, or one that has already been moved or deleted.
+   */
+  discard() {
+    if self.path != nil and file(self.path).exists() {
+      file(self.path).delete()
+    }
+  }
+
   to_string() {
-    return '<UploadedFile ${self.name} ${self.filename} ${self.content.length()} bytes>'
+    return '<UploadedFile ${self.name} ${self.filename} ${self.size()} bytes>'
   }
 
   @to_string() {
@@ -228,6 +298,38 @@ class MultipartData {
     }
     return result
   }
+
+  /**
+   * Deletes every file that `read()` wrote and that is still where it
+   * was written. Call it once you've moved the files you keep.
+   */
+  discard() {
+    for _name, uploads in self.files {
+      for upload in uploads {
+        upload.discard()
+      }
+    }
+  }
+}
+
+/**
+ * The boundary from a `Content-Type` value such as
+ * `multipart/form-data; boundary=x8f2`, or `nil` when the value isn't a
+ * multipart type or has no boundary.
+ *
+ * @param string content_type
+ * @returns ?string
+ */
+def boundary_of(content_type: string) {
+  var parsed = util.parse_parameters(content_type)
+
+  if !parsed[0].lower().starts_with('multipart/') {
+    return nil
+  }
+
+  var boundary = parsed[1].get('boundary', nil)
+
+  return boundary == nil or boundary.is_empty() ? nil : boundary
 }
 
 /**
@@ -323,10 +425,50 @@ def _read_part(result, body, start, end, max_file_size) {
   }
 
   var header_block = body[start, blank_line]
-  var part_headers = headers.parse(header_block.to_string(), false)
+  var part = _describe(header_block.to_string())
   header_block.dispose()
 
+  var part_headers = part.headers
+  var name = part.name
+  var content = body[blank_line + 4, end]
+  var filename = part.filename
+
+  # A part is a file when it carries a filename, even an empty one:
+  # that is what an <input type="file"> with nothing chosen sends, and
+  # treating it as a text field would put an empty string where the
+  # application expects a file or nothing at all.
+  if filename != nil {
+    if max_file_size != nil and content.length() > max_file_size {
+      content.dispose()
+      raise TooLargeError(
+        'uploaded file ${name} exceeds ${max_file_size} bytes',
+      )
+    }
+
+    _add_file(
+      result,
+      UploadedFile(
+        name,
+        filename,
+        part_headers.get('content-type', nil),
+        part_headers,
+        content,
+      ),
+    )
+  } else {
+    var text = content.to_string()
+    content.dispose()
+
+    _add_field(result, name, text)
+  }
+}
+
+# The headers of a part, with the name and file name from its
+# `Content-Disposition`.
+def _describe(header_text: string) {
+  var part_headers = headers.parse(header_text, false)
   var disposition = part_headers.get('content-disposition', nil)
+
   if disposition == nil {
     raise ProtocolError('multipart part has no Content-Disposition header')
   }
@@ -341,42 +483,387 @@ def _read_part(result, body, start, end, max_file_size) {
     raise ProtocolError('multipart part has no field name')
   }
 
-  var content = body[blank_line + 4, end]
-  var filename = parsed[1].get('filename', nil)
+  return {
+    headers: part_headers,
+    name,
+    filename: parsed[1].get('filename', nil),
+  }
+}
 
-  # A part is a file when it carries a filename, even an empty one:
-  # that is what an <input type="file"> with nothing chosen sends, and
-  # treating it as a text field would put an empty string where the
-  # application expects a file or nothing at all.
-  if filename != nil {
-    if max_file_size != nil and content.length() > max_file_size {
-      content.dispose()
-      raise TooLargeError(
-        'uploaded file ${name} exceeds ${max_file_size} bytes',
-      )
+def _add_file(result, uploaded) {
+  if !result.files.contains(uploaded.name) {
+    result.files[uploaded.name] = []
+  }
+
+  result.files[uploaded.name].append(uploaded)
+}
+
+def _add_field(result, name, text) {
+  if !result.fields.contains(name) {
+    result.fields[name] = []
+  }
+
+  result.fields[name].append(text)
+}
+
+/**
+ * Reads a `multipart/form-data` body as it arrives, and writes each
+ * file in it to disk.
+ *
+ * _reader_ is anything with a `read()` method that returns the next
+ * bytes of the body, and empty bytes once there are no more, such as
+ * `request.body_reader` in a handler registered with
+ * `server.transfer()`. Only a piece of the body is in memory at any
+ * time, besides the text fields, so the size of a file is limited by
+ * the disk and by `max_file_size`.
+ *
+ * Each file is written to a new file in `folder`, and its
+ * `UploadedFile` has the `path` and no `content`. The files are yours:
+ * move the ones you keep, and call `discard()` on the result to delete
+ * the rest. If reading fails, the files written so far are deleted
+ * before the error is raised.
+ *
+ * After the closing boundary, the rest of the body is read and ignored,
+ * as RFC 2046 says to do with an epilogue.
+ *
+ * ```zuri
+ * import http.multipart
+ *
+ * class Pieces {
+ *   var _left
+ *
+ *   @new(pieces) {
+ *     self._left = pieces
+ *   }
+ *
+ *   read() {
+ *     return self._left.is_empty() ? bytes(0) : self._left.shift().to_bytes()
+ *   }
+ * }
+ *
+ * var body = Pieces([
+ *   '--x9\r\nContent-Disposition: form-data; name="title"\r\n\r\nNotes\r\n--x9\r\n',
+ *   'Content-Disposition: form-data; name="doc"; filename="a.txt"\r\n\r\nhel',
+ *   'lo\r\n--x9--\r\n',
+ * ])
+ * var form = multipart.read(body, 'x9')
+ *
+ * echo form.field('title')   # Notes
+ * echo form.file('doc').to_text()   # hello
+ *
+ * form.discard()
+ * ```
+ *
+ * @param any reader: has `read()`
+ * @param string boundary: from the `Content-Type` header, see
+ *    `boundary_of()`
+ * @param ?dict options: `max_parts` (1000 by default), `max_file_size`
+ *    (unlimited by default), `max_field_size` (1 MiB by default) and
+ *    `folder` (the system's folder for temporary files by default)
+ * @returns MultipartData
+ * @throws ProtocolError if the body isn't a valid multipart message
+ * @throws TooLargeError if a limit is exceeded
+ */
+def read(reader, boundary: string, options: ?dict) {
+  if options == nil {
+    options = {}
+  }
+
+  if boundary.is_empty() {
+    raise ProtocolError('multipart body has no boundary')
+  }
+
+  var result = MultipartData()
+  var limits = {
+    parts: options.get('max_parts', _MAX_PARTS),
+    file: options.get('max_file_size', nil),
+    field: options.get('max_field_size', _MAX_FIELD_SIZE),
+    folder: options.get('folder', nil),
+  }
+
+  catch {
+    _read_body(_Body(reader), boundary, result, limits)
+  } as problem {
+    result.discard()
+    raise problem
+  }
+
+  return result
+}
+
+# The part of a body that has arrived and hasn't been used yet.
+class _Body {
+  var buffer
+  var _reader
+  var _ended = false
+
+  @new(reader) {
+    self._reader = reader
+    self.buffer = bytes(0)
+  }
+
+  # Adds the next piece to the buffer. Returns `false` at the end.
+  more() {
+    if self._ended {
+      return false
     }
 
-    var uploaded = UploadedFile(
-      name,
-      filename,
-      part_headers.get('content-type', nil),
-      part_headers,
-      content,
+    var piece = self._reader.read()
+
+    if piece == nil or piece.is_empty() {
+      self._ended = true
+      return false
+    }
+
+    if is_string(piece) {
+      piece = piece.to_bytes()
+    }
+
+    self.buffer.extend(piece)
+    return true
+  }
+
+  # Makes sure the buffer holds at least _count_ bytes. Returns `false`
+  # if the body ends first.
+  holds(count: number) {
+    while self.buffer.length() < count {
+      if !self.more() {
+        return false
+      }
+    }
+
+    return true
+  }
+
+  # Finds _needle_ in the buffer, reading more as needed, without
+  # keeping more than _most_ bytes before it. Returns its position, or
+  # -1 if the body ends first.
+  find(needle, most: number, problem: string) {
+    var from = 0
+
+    while true {
+      var at = util.find_bytes(self.buffer, needle, from)
+
+      if at >= 0 {
+        return at
+      }
+
+      if self.buffer.length() > most + needle.length() {
+        raise ProtocolError(problem)
+      }
+
+      from = (self.buffer.length() - needle.length() + 1).max(0)
+
+      if !self.more() {
+        return -1
+      }
+    }
+  }
+
+  # Drops the first _count_ bytes.
+  skip(count: number) {
+    self.buffer = self.buffer[count,]
+  }
+}
+
+def _read_body(body, boundary, result, limits) {
+  var delimiter = '--${boundary}'.to_bytes()
+  var separator = '\r\n--${boundary}'.to_bytes()
+
+  _skip_preamble(body, delimiter, separator)
+
+  var count = 0
+
+  while true {
+    # After a delimiter comes either `--`, which closes the body, or the
+    # transport padding and CRLF that begin the next part.
+    if !body.holds(2) {
+      raise ProtocolError('multipart body ends inside a boundary line')
+    }
+
+    if body.buffer[0] == 45 and body.buffer[1] == 45 {
+      break
+    }
+
+    var line_end = body.find(
+      '\n'.to_bytes(),
+      _MAX_BOUNDARY_LINE,
+      'multipart boundary line is too long',
     )
 
-    if !result.files.contains(name) {
-      result.files[name] = []
+    if line_end == -1 {
+      raise ProtocolError('multipart body ends inside a boundary line')
     }
-    result.files[name].append(uploaded)
-  } else {
-    var text = content.to_string()
-    content.dispose()
 
-    if !result.fields.contains(name) {
-      result.fields[name] = []
+    body.skip(line_end + 1)
+
+    count++
+    if count > limits.parts {
+      raise TooLargeError('multipart body has more than ${limits.parts} parts')
     }
-    result.fields[name].append(text)
+
+    _read_streamed_part(body, separator, result, limits)
+    body.skip(separator.length())
   }
+
+  # Whatever follows the closing delimiter is an epilogue.
+  body.buffer = bytes(0)
+
+  while body.more() {
+    body.buffer = bytes(0)
+  }
+}
+
+# Finds the first delimiter, at the very start of the body or after a
+# preamble, and drops everything up to its end.
+def _skip_preamble(body, delimiter, separator) {
+  body.holds(delimiter.length())
+
+  if body.buffer.length() >= delimiter.length() and
+      body.buffer[0, delimiter.length()] == delimiter {
+    body.skip(delimiter.length())
+    return
+  }
+
+  while true {
+    var at = util.find_bytes(body.buffer, separator, 0)
+
+    if at >= 0 {
+      body.skip(at + separator.length())
+      return
+    }
+
+    # Only the end of the buffer can be the start of the delimiter.
+    var keep = separator.length() - 1
+
+    if body.buffer.length() > keep {
+      body.skip(body.buffer.length() - keep)
+    }
+
+    if !body.more() {
+      raise ProtocolError('multipart body contains no boundary delimiter')
+    }
+  }
+}
+
+def _read_streamed_part(body, separator, result, limits) {
+  if !body.holds(2) {
+    raise ProtocolError('multipart part has no header section')
+  }
+
+  # A part without any header lines starts with its blank line.
+  if body.buffer[0] == 13 and body.buffer[1] == 10 {
+    raise ProtocolError('multipart part has no Content-Disposition header')
+  }
+
+  var blank_line = body.find(
+    '\r\n\r\n'.to_bytes(),
+    _MAX_HEAD,
+    'multipart part has a header section that is too large',
+  )
+
+  if blank_line == -1 {
+    raise ProtocolError('multipart part has no header section')
+  }
+
+  var part = _describe(body.buffer[0, blank_line].to_string())
+
+  body.skip(blank_line + 4)
+
+  if part.filename == nil {
+    var text = bytes(0)
+
+    _copy_part(body, separator, @(piece) {
+      if text.length() + piece.length() > limits.field {
+        raise TooLargeError(
+          'multipart field ${part.name} exceeds ${limits.field} bytes',
+        )
+      }
+
+      text.extend(piece)
+    })
+
+    _add_field(result, part.name, text.to_string())
+    return
+  }
+
+  var uploaded = UploadedFile(
+    part.name,
+    part.filename,
+    part.headers.get('content-type', nil),
+    part.headers,
+    nil,
+  )
+
+  uploaded.path = _new_file(limits.folder)
+
+  # Added first, so that the file is deleted if anything below fails.
+  _add_file(result, uploaded)
+
+  var handle = file(uploaded.path, 'wb')
+  var size = 0
+
+  handle.open()
+
+  catch {
+    _copy_part(body, separator, @(piece) {
+      size += piece.length()
+
+      if limits.file != nil and size > limits.file {
+        raise TooLargeError(
+          'uploaded file ${part.name} exceeds ${limits.file} bytes',
+        )
+      }
+
+      handle.write(piece)
+    })
+  } as problem {
+    handle.close()
+    raise problem
+  }
+
+  handle.close()
+}
+
+# Passes the content of a part to _sink_ in pieces, up to the separator
+# that ends it, which is then at the start of the buffer.
+def _copy_part(body, separator, sink) {
+  # Only this many bytes at the end of the buffer can be the start of
+  # the separator, so everything before them is content.
+  var keep = separator.length() - 1
+
+  while true {
+    var at = util.find_bytes(body.buffer, separator, 0)
+
+    if at >= 0 {
+      if at > 0 {
+        sink(body.buffer[0, at])
+      }
+
+      body.skip(at)
+      return
+    }
+
+    if body.buffer.length() > keep {
+      var cut = body.buffer.length() - keep
+
+      sink(body.buffer[0, cut])
+      body.skip(cut)
+    }
+
+    if !body.more() {
+      raise ProtocolError('multipart body ends without a closing boundary')
+    }
+  }
+}
+
+# A new, empty file for an upload.
+def _new_file(folder) {
+  if folder == nil {
+    return os.create_temp_file('upload-')
+  }
+
+  return os.join_paths(folder, 'upload-' + util.random_token(32))
 }
 
 /**

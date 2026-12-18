@@ -1,0 +1,60 @@
+/**
+ * A server for `tests/libs/http_multipart.zu`, module-bound so an
+ * isolate can run it.
+ */
+
+import hash
+import http
+import http.multipart
+
+/**
+ * Sets up one isolate's server.
+ *
+ * @param HttpServer server
+ */
+def routes(server) {
+  server.compression = false
+  server.max_body_size = 65536
+
+  # Reads an upload as it arrives, and says what was in it.
+  server.transfer('POST', '/upload', @(request, response) {
+    var boundary = multipart.boundary_of(request.header('content-type', ''))
+    var form = multipart.read(request.body_reader, boundary, {
+      max_file_size: 8388608,
+    })
+    var upload = form.file('archive')
+    var digest = hash.sha256(file(upload.path, 'rb').read())
+
+    response.json({
+      title: form.field('title', nil),
+      name: upload.filename,
+      size: upload.size(),
+      sha256: digest,
+      on_disk: upload.content == nil and file(upload.path).exists(),
+    })
+
+    form.discard()
+  })
+
+  server.get('/quit', @(request, response) {
+    response.text('bye')
+    server.close()
+  })
+}
+
+/**
+ * Runs `http.serve()` until a request to `/quit`, and sends the address
+ * it listens on to _channel_.
+ *
+ * @param Channel channel
+ */
+def serve(channel) {
+  http.serve(routes, {
+    host: '127.0.0.1',
+    port: 0,
+    workers: 1,
+    on_ready: @(address, stop) {
+      channel.send(address.to_string())
+    },
+  })
+}

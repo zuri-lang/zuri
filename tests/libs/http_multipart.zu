@@ -1,0 +1,423 @@
+/**
+ * http_multipart.zu
+ *
+ * Test suite for `http.multipart.read()`, which reads a
+ * `multipart/form-data` body as it arrives and writes files to disk:
+ * bodies split at every byte, preambles and epilogues, content that
+ * looks like a boundary, limits, malformed bodies, cleanup after an
+ * error, `UploadedFile` for a file on disk, `boundary_of()`, and an
+ * upload through `server.transfer()`.
+ */
+
+import hash
+import http
+import http.errors { ProtocolError, TooLargeError }
+import http.multipart
+import isolate
+import os
+import .http_multipart_app
+
+var _passed = 0
+
+def ok(label) {
+  _passed++
+  echo '  [PASS] ' + label
+}
+
+# Hands out a body in pieces, the way a body reader does.
+class Pieces {
+  var _data
+  var _sizes
+  var _at = 0
+  var _turn = 0
+
+  # How many times `read()` returned the empty end.
+  var ends = 0
+
+  @new(data, sizes: list) {
+    self._data = is_string(data) ? data.to_bytes() : data
+    self._sizes = sizes
+  }
+
+  read() {
+    if self._at >= self._data.length() {
+      self.ends++
+      return bytes(0)
+    }
+
+    var size = self._sizes[self._turn % self._sizes.length()]
+    var end = (self._at + size).min(self._data.length())
+    var piece = self._data[self._at, end]
+
+    self._at = end
+    self._turn++
+
+    return piece
+  }
+
+  # Whether every byte was handed out.
+  is_finished() {
+    return self._at >= self._data.length()
+  }
+}
+
+def error_of(action) {
+  var found = nil
+
+  catch {
+    action()
+  } as problem {
+    found = problem
+  }
+
+  return found
+}
+
+# The names in _folder_, without `.` and `..`.
+def files_in(folder) {
+  return os.read_dir(folder).filter(@(name) => name != '.' and name != '..')
+}
+
+# The fields and files of a parse, as plain values to compare.
+def summary(form) {
+  var files = {}
+
+  for name, uploads in form.files {
+    files[name] = uploads.map(@(upload) {
+      return {
+        filename: upload.filename,
+        type: upload.content_type,
+        content: upload.path == nil
+            ? upload.content
+            : file(upload.path, 'rb').read(),
+      }
+    })
+  }
+
+  return { fields: form.fields, files }
+}
+
+def part(name, value) {
+  return 'Content-Disposition: form-data; name="${name}"\r\n\r\n${value}'
+}
+
+def file_part(name, filename, type, content) {
+  return 'Content-Disposition: form-data; name="${name}"; filename="${filename}"\r\n' +
+      'Content-Type: ${type}\r\n\r\n${content}'
+}
+
+echo '═══════════════════════════════════════════════════════'
+echo '  http.multipart.read(): test suite'
+echo '═══════════════════════════════════════════════════════'
+
+var folder = os.create_temp_dir('zuri-multipart-')
+
+# ---------------------------------------------------------------------------
+# Reading a body in pieces
+# ---------------------------------------------------------------------------
+var boundary = 'Zb7x--q'
+var body = 'a preamble that is ignored\r\n' +
+    '--${boundary}\r\n' +
+    part('title', 'Release notes') +
+    '\r\n--${boundary}\r\n' +
+    file_part(
+      'doc',
+      'notes.txt',
+      'text/plain',
+      'line one\r\n--Zb7x not a boundary\r\n-',
+    ) +
+    '\r\n--${boundary}  \r\n' +
+    file_part('doc', 'empty.bin', 'application/octet-stream', '') +
+    '\r\n--${boundary}\r\n' +
+    part('tags', '') +
+    '\r\n--${boundary}\r\n' +
+    part('tags', 'b') +
+    '\r\n--${boundary}--\r\n' +
+    'an epilogue that is read and ignored'
+var expected = summary(multipart.parse(body.to_bytes(), boundary))
+
+assert expected.fields.title == ['Release notes'] and
+    expected.files.doc.length() == 2,
+    'the body must be one parse() reads'
+
+for size in [1, 2, 3, 5, 7, 11, 64, 4096] {
+  var reader = Pieces(body, [size])
+  var form = multipart.read(reader, boundary, { folder })
+
+  assert summary(form) == expected,
+      'pieces of ${size} bytes must read the same as parse()'
+  assert reader.is_finished() and reader.ends == 1,
+      'the epilogue must be read to the end of the body'
+  form.discard()
+}
+
+ok('pieces of any size read the same as parse()')
+
+var length = body.to_bytes().length()
+
+for split in 0..(length + 1) {
+  var form = multipart.read(Pieces(body, [split.max(1), length]), boundary, {
+    folder,
+  })
+
+  assert summary(form) == expected,
+      'a body split after byte ${split} must read the same'
+  form.discard()
+}
+
+assert files_in(folder).is_empty(), 'discard() must delete every file'
+ok('a body split at every byte reads the same')
+
+var form = multipart.read(Pieces(body, [13]), boundary, { folder })
+var notes = form.files.doc[0]
+var empty = form.files.doc[1]
+
+assert notes.content == nil and notes.path != nil,
+    'a file must be on disk and not in memory'
+assert os.dir_name(notes.path) == folder, 'files must be written to folder'
+assert notes.size() == 34 and empty.size() == 0,
+    'size() must be the size of the file on disk'
+assert notes.to_text() == 'line one\r\n--Zb7x not a boundary\r\n-',
+    'to_text() must read the file'
+assert notes.to_string() == '<UploadedFile doc notes.txt 34 bytes>',
+    'to_string() must give the size on disk'
+assert form.field('tags') == '' and form.fields.tags == ['', 'b'],
+    'repeated and empty fields must be kept'
+
+var copy = os.join_paths(folder, 'copy.txt')
+
+assert notes.save_to(copy) == 34 and
+    file(copy, 'rb').read() == file(notes.path, 'rb').read(),
+    'save_to() must copy a file on disk'
+assert file(notes.path).exists(), 'save_to() must leave the upload in place'
+file(copy).delete()
+
+notes.discard()
+assert !file(notes.path).exists(), 'discard() must delete the file'
+notes.discard()
+form.discard()
+assert files_in(folder).is_empty(), 'discard() can be called again'
+ok('UploadedFile for a file on disk')
+
+var binary = []
+
+for n in 0..256 {
+  binary.append(n)
+}
+
+var all_bytes = bytes(binary)
+var raw = ('--b1\r\n' +
+    file_part('blob', 'all.bin', 'application/octet-stream', ''))
+    .to_bytes()
+
+raw.extend(all_bytes)
+raw.extend(all_bytes)
+raw.extend('\r\n--b1--'.to_bytes())
+
+var blobs = multipart.read(Pieces(raw, [7]), 'b1')
+var blob = blobs.file('blob')
+
+assert blob.path.starts_with(os.temp_dir()),
+    'without folder, files must go to the temporary folder'
+assert file(blob.path, 'rb').read() == all_bytes + all_bytes,
+    'every byte value must arrive unchanged'
+blobs.discard()
+ok('binary content and the temporary folder')
+
+assert multipart.read(Pieces('--b1--', [1]), 'b1').fields == {},
+    'a body with no parts must read as empty'
+ok('a body without parts')
+
+# ---------------------------------------------------------------------------
+# Limits
+# ---------------------------------------------------------------------------
+var many = ''
+
+for n in 0..5 {
+  many += '--b1\r\n' +
+      file_part('f${n}', 'f${n}.txt', 'text/plain', 'x') +
+      '\r\n'
+}
+
+many += '--b1--'
+
+var too_many = error_of(@() {
+  multipart.read(Pieces(many, [3]), 'b1', { max_parts: 4, folder })
+})
+
+assert instance_of(too_many, TooLargeError), 'max_parts must be checked'
+assert files_in(folder).is_empty(),
+    'files written before an error must be deleted'
+
+var big = '--b1\r\n' +
+    part('note', 'n') +
+    '\r\n--b1\r\n' +
+    file_part('f', 'f.txt', 'text/plain', 'y' * 5000) +
+    '\r\n--b1--'
+var too_big = error_of(@() {
+  multipart.read(Pieces(big, [100]), 'b1', { max_file_size: 4999, folder })
+})
+
+assert instance_of(too_big, TooLargeError) and
+    too_big.message == 'uploaded file f exceeds 4999 bytes',
+    'max_file_size must be checked'
+assert files_in(folder).is_empty(), 'a file that is too large must be deleted'
+assert multipart
+        .read(Pieces(big, [100]), 'b1', { max_file_size: 5000, folder })
+        .file('f')
+        .size() ==
+    5000,
+    'a file of exactly max_file_size must be read'
+
+for name in files_in(folder) {
+  file(os.join_paths(folder, name)).delete()
+}
+
+var long_field = '--b1\r\n' + part('text', 'z' * 2000) + '\r\n--b1--'
+var too_long = error_of(@() {
+  multipart.read(Pieces(long_field, [64]), 'b1', { max_field_size: 1999 })
+})
+
+assert instance_of(too_long, TooLargeError) and
+    too_long.message == 'multipart field text exceeds 1999 bytes',
+    'max_field_size must be checked'
+assert multipart.read(Pieces(long_field, [64]), 'b1').field('text').length() ==
+    2000,
+    'a field under the default limit must be read'
+
+var huge_field = '--b1\r\n' + part('text', 'z' * 1048577) + '\r\n--b1--'
+
+assert instance_of(
+  error_of(@() => multipart.read(Pieces(huge_field, [65536]), 'b1')),
+  TooLargeError,
+),
+    'fields must be limited to 1 MiB by default'
+ok('max_parts, max_file_size and max_field_size')
+
+# ---------------------------------------------------------------------------
+# Malformed bodies
+# ---------------------------------------------------------------------------
+def assert_malformed(text, message, what) {
+  var problem = error_of(@() {
+    multipart.read(Pieces(text, [5]), 'b1', { folder })
+  })
+
+  assert instance_of(problem, ProtocolError) and problem.message == message,
+      '${what}: expected "${message}", got ${problem}'
+  assert files_in(folder).is_empty(), '${what}: no file must be left'
+}
+
+assert_malformed(
+  'no delimiter here',
+  'multipart body contains no boundary delimiter',
+  'no boundary',
+)
+assert_malformed(
+  '--b1\r\n' + file_part('f', 'f.txt', 'text/plain', 'cut off'),
+  'multipart body ends without a closing boundary',
+  'no closing boundary',
+)
+assert_malformed(
+  '--b1\r\nContent-Type: text/plain\r\n\r\nx\r\n--b1--',
+  'multipart part has no Content-Disposition header',
+  'no disposition',
+)
+assert_malformed(
+  '--b1\r\n\r\nx\r\n--b1--',
+  'multipart part has no Content-Disposition header',
+  'no headers',
+)
+assert_malformed(
+  '--b1\r\nContent-Disposition: form-data\r\n\r\nx\r\n--b1--',
+  'multipart part has no field name',
+  'no name',
+)
+assert_malformed(
+  '--b1\r\nContent-Disposition: attachment; name="a"\r\n\r\nx\r\n--b1--',
+  'multipart part is not form-data: attachment',
+  'not form-data',
+)
+assert_malformed(
+  '--b1',
+  'multipart body ends inside a boundary line',
+  'ends after the delimiter',
+)
+assert_malformed(
+  '--b1' + ' ' * 2000 + '\r\n',
+  'multipart boundary line is too long',
+  'long boundary line',
+)
+assert_malformed(
+  '--b1\r\nContent-Disposition: form-data; name="a"\r\nX-Long: ' + 'h' * 20000,
+  'multipart part has a header section that is too large',
+  'large header section',
+)
+assert_malformed(
+  '--b1\r\nContent-Disposition: form-data; name="a"',
+  'multipart part has no header section',
+  'ends in the headers',
+)
+
+assert instance_of(
+  error_of(@() => multipart.read(Pieces('--b1--', [1]), '')),
+  ProtocolError,
+),
+    'an empty boundary must raise'
+ok('malformed bodies raise a ProtocolError and leave no files')
+
+# ---------------------------------------------------------------------------
+# boundary_of()
+# ---------------------------------------------------------------------------
+assert multipart.boundary_of('multipart/form-data; boundary=x8f2') == 'x8f2',
+    'the boundary must be read'
+assert multipart.boundary_of('Multipart/Form-Data; boundary="a b; c"') ==
+    'a b; c',
+    'a quoted boundary and the type in capitals must be read'
+assert multipart.boundary_of('multipart/form-data') == nil,
+    'a type without a boundary has none'
+assert multipart.boundary_of('text/plain; boundary=x') == nil,
+    'a type that is not multipart has none'
+assert multipart.boundary_of('') == nil, 'an empty value has none'
+ok('boundary_of()')
+
+# ---------------------------------------------------------------------------
+# An upload through server.transfer()
+# ---------------------------------------------------------------------------
+var channel = isolate.channel(1)
+var task = isolate.spawn(http_multipart_app.serve, channel)
+var address = channel.recv(60)
+var content = []
+
+for n in 0..(3 * 1048576) {
+  content.append((n * 31) % 251)
+}
+
+var upload = bytes(content)
+var builder = http.MultipartBuilder()
+
+builder.add_field('title', 'Build 17')
+builder.add_file('archive', 'build.tar', upload, 'application/x-tar')
+
+var client = http.HttpClient()
+var answer = client.post('http://${address}/upload', builder, {
+  timeout: 60000,
+})
+var shown = answer.as_dict()
+
+assert answer.status == 200, 'the upload must be accepted, got ${answer.status}'
+assert shown.title == 'Build 17' and shown.name == 'build.tar',
+    'the fields must arrive'
+assert shown.size == upload.length() and shown.sha256 == hash.sha256(upload),
+    'a 3 MiB file must arrive unchanged'
+assert shown.on_disk, 'the file must be on disk'
+
+client.get('http://${address}/quit')
+task.join(60)
+ok('a 3 MiB upload through server.transfer(), with max_body_size at 64 KiB')
+
+os.remove_dir(folder, true)
+
+echo ''
+echo '═══════════════════════════════════════════════════════'
+echo '  All ${_passed} multipart checks passed.'
+echo '═══════════════════════════════════════════════════════'

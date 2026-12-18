@@ -1510,6 +1510,38 @@ A few things work differently for transfers:
 - `on_disconnect()` listeners run in whichever isolate has the connection
   when it closes.
 
+A form with a file in it arrives as `multipart/form-data`, and
+`request.form()` and `request.files()` need the whole body in memory. In a
+transfer, read the form with `http.multipart.read()` instead. It takes the
+body reader and the boundary from the `Content-Type` header, keeps the text
+fields in memory, and writes each file to disk as it arrives:
+
+```zuri,ignore
+import http.multipart
+
+server.transfer('POST', '/releases/:tag/assets', @(request, response) {
+  var boundary = multipart.boundary_of(request.header('content-type', ''))
+  var form = multipart.read(request.body_reader, boundary, {
+    max_file_size: 2147483648,
+    folder: 'uploads/incoming',
+  })
+
+  for upload in form.files.get('asset', []) {
+    file(upload.path).rename('uploads/${upload.safe_name()}')
+  }
+
+  form.discard()
+  response.text('stored', 201)
+})
+```
+
+Each `UploadedFile` has the `path` of its file and no `content`. Move the ones
+you keep, and `discard()` deletes the rest. If the body is malformed or a
+limit is exceeded, the files that were already written are deleted before the
+error is raised. `max_file_size` has no default, and a text field can be up to
+1 MiB unless you set `max_field_size`. Put `folder` on the same disk as the
+files' final place, so that moving them doesn't copy them.
+
 Under `listen()`, a transfer also reads its body as it arrives, but runs on
 the same thread as everything else, so other connections wait until it's
 done. A file that's already on disk doesn't need any of this.
@@ -3390,7 +3422,7 @@ them explicitly, because other implementations would accept each of these:
 | `http.router` | `Router`, `Route`, `RouteMatch` |
 | `http.middleware` | CORS, logging, security headers, authentication, rate limiting |
 | `http.files` | `StaticFiles`, byte ranges and validators |
-| `http.multipart` | `MultipartBuilder`, `UploadedFile` and the parser |
+| `http.multipart` | `MultipartBuilder`, `UploadedFile`, and the parsers for a body in memory and one that is still arriving |
 | `http.negotiate` | Parsing and matching `Accept` headers |
 | `http.body` | Message framing, chunked encoding and content codings |
 | `http.h1` | The HTTP/1.1 wire format |
