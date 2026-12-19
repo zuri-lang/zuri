@@ -340,14 +340,15 @@ def boundary_of(content_type: string) {
  * be parsed without it.
  *
  * @param bytes body
- * @param string boundary
+ * @param ?string boundary: `nil`, which `boundary_of()` returns for a
+ *    body that isn't multipart, raises a `ProtocolError`
  * @param ?dict options: `max_parts` (default 1000) and `max_file_size`
  *    (unlimited by default)
  * @returns MultipartData
  * @throws ProtocolError if the body isn't a valid multipart message
  * @throws TooLargeError if a limit is exceeded
  */
-def parse(body, boundary: string, options: ?dict) {
+def parse(body, boundary: ?string, options: ?dict) {
   if options == nil {
     options = {}
   }
@@ -355,7 +356,7 @@ def parse(body, boundary: string, options: ?dict) {
   var max_parts = options.get('max_parts', _MAX_PARTS)
   var max_file_size = options.get('max_file_size', nil)
 
-  if boundary.is_empty() {
+  if boundary == nil or boundary.is_empty() {
     raise ProtocolError('multipart body has no boundary')
   }
 
@@ -555,8 +556,9 @@ def _add_field(result, name, text) {
  * ```
  *
  * @param any reader: has `read()`
- * @param string boundary: from the `Content-Type` header, see
- *    `boundary_of()`
+ * @param ?string boundary: from the `Content-Type` header, see
+ *    `boundary_of()`. `nil`, which `boundary_of()` returns for a body
+ *    that isn't multipart, raises a `ProtocolError`.
  * @param ?dict options: `max_parts` (1000 by default), `max_file_size`
  *    (unlimited by default), `max_field_size` (1 MiB by default) and
  *    `folder` (the system's folder for temporary files by default)
@@ -564,12 +566,12 @@ def _add_field(result, name, text) {
  * @throws ProtocolError if the body isn't a valid multipart message
  * @throws TooLargeError if a limit is exceeded
  */
-def read(reader, boundary: string, options: ?dict) {
+def read(reader, boundary: ?string, options: ?dict) {
   if options == nil {
     options = {}
   }
 
-  if boundary.is_empty() {
+  if boundary == nil or boundary.is_empty() {
     raise ProtocolError('multipart body has no boundary')
   }
 

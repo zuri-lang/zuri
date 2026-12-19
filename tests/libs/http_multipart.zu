@@ -363,6 +363,19 @@ assert instance_of(
   ProtocolError,
 ),
     'an empty boundary must raise'
+
+for boundary in [nil, multipart.boundary_of('text/plain')] {
+  assert instance_of(
+    error_of(@() => multipart.read(Pieces('--b1--', [1]), boundary)),
+    ProtocolError,
+  ),
+      'read() without a boundary must raise a ProtocolError'
+  assert instance_of(
+    error_of(@() => multipart.parse('--b1--'.to_bytes(), boundary)),
+    ProtocolError,
+  ),
+      'parse() without a boundary must raise a ProtocolError'
+}
 ok('malformed bodies raise a ProtocolError and leave no files')
 
 # ---------------------------------------------------------------------------
