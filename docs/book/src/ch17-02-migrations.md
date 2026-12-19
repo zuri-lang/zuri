@@ -297,9 +297,11 @@ If two processes migrate the same database at the same time, as happens when
 two copies of a server start together, each migration is still applied only
 once. On PostgreSQL, MySQL and MariaDB, a run holds a lock provided by the
 engine, and a second run waits for the first one to finish before it looks
-for pending migrations. On SQLite, each migration takes the write lock when
-it starts. Either way, each migration checks the record again once it holds
-the lock, so a migration that another process applied in the meantime is
+for pending migrations. It waits as long as that takes, whatever the
+connection's `timeout`, and runs in other databases on the same server don't
+wait for each other. On SQLite, each migration takes the write lock when it
+starts. Either way, each migration checks the record again once it holds the
+lock, so a migration that another process applied in the meantime is
 skipped.
 
 ## Migrating When a Program Starts

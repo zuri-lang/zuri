@@ -118,6 +118,17 @@ class MySqlConnection < DriverConnection {
     return self._protocol.connection_id()
   }
 
+  /**
+   * How long a read waits for the server before it fails, in
+   * milliseconds: the `timeout` option. Zero or less means a read
+   * waits as long as it takes.
+   *
+   * @returns number
+   */
+  read_timeout() {
+    return self._options.get('timeout', 0)
+  }
+
   schema_adapter() {
     if self._schema == nil {
       self._schema = MySqlSchema(self)

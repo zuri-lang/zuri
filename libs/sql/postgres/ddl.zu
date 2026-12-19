@@ -16,8 +16,12 @@
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
+import os
 import ..ddl { DdlAdapter }
 import ..errors { QueryError }
+
+# How long, in seconds, to pause before asking for a lock again.
+var _LOCK_PAUSE = 0.1
 
 /**
  * Turns blueprints into PostgreSQL's statements.
@@ -157,13 +161,21 @@ class PostgresDdl < DdlAdapter {
    * Holds a session advisory lock keyed by `name` while `body` runs,
    * waiting for another session holding it to let go.
    *
+   * The lock is asked for without waiting, and again after a short
+   * pause until it's granted. A wait inside one statement would end
+   * in a timed out read once it outlasted the connection's timeout.
+   *
    * @param Connection connection
    * @param string name
    * @param function body
    * @returns any What `body` returned.
    */
   migration_lock(connection, name: string, body: function) {
-    connection.fetch_value('select pg_advisory_lock(hashtext(?))', [name], nil)
+    while !connection.fetch_value('select pg_try_advisory_lock(hashtext(?))', [
+      name,
+    ], false) {
+      os.sleep(_LOCK_PAUSE)
+    }
 
     var result
 
