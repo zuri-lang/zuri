@@ -60,14 +60,16 @@
  * standard lists. For those, the HTML named character references, such
  * as `&nbsp;`, are available, the way a browser makes them available.
  *
- * Entity references are limited, so that a small document can't expand
- * into a very large one. Two options of `html.parse()` set the limits:
+ * Entity references and attribute defaults are limited, so that a small
+ * document can't expand into a very large one. Two options of
+ * `html.parse()` set the limits:
  *
  * - `max_entity_depth`, 20 by default: how deeply entity references can
  *   nest.
  * - `max_entity_expansion`, 100 by default: how many times the length of
- *   the document the text from entity references can add up to. Up to
- *   1,048,576 characters are always allowed.
+ *   the document the text from entity references and attribute
+ *   defaults can add up to. Each default counts once for every element
+ *   it's added to. Up to 1,048,576 characters are always allowed.
  *
  * Elements can nest up to 256 deep, and the `max_element_depth` option
  * of `html.parse()` sets a different limit. Each element that is read
@@ -146,7 +148,7 @@ import ._entities_data { NAMED_REFERENCES }
  * | `unparsed_entity` | A reference to an unparsed (`NDATA`) entity |
  * | `recursive_entity` | An entity that refers to itself |
  * | `entity_depth` | Entity references nested deeper than the limit |
- * | `entity_expansion` | Entity references that expand past the limit |
+ * | `entity_expansion` | Entity references or attribute defaults that expand past the limit |
  * | `element_depth` | Elements nested deeper than the limit |
  * | `bad_comment` | A malformed comment |
  * | `bad_cdata` | A CDATA section that is never closed |
@@ -1596,7 +1598,8 @@ class _Reader {
     if context.expanded > context.budget {
       self._fail(
         'entity_expansion',
-        'entity references expand to more than ${context.budget} characters',
+        'entity references and attribute defaults expand to more than ' +
+            '${context.budget} characters',
         at,
       )
     }
@@ -1685,6 +1688,9 @@ class _Reader {
     if declared != nil {
       for attribute, definition in declared {
         if !values.contains(attribute) and definition.value != nil {
+          # A default is text the document doesn't spell out, as an
+          # entity's is, and one declaration can fill every element.
+          self._count(definition.value.length(), at)
           values[attribute] = definition.value
         }
       }

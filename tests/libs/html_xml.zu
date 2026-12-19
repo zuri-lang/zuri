@@ -419,6 +419,32 @@ assert html
         .length() ==
     2000000,
     'max_entity_expansion must raise the limit'
+
+# A default counts once for every element it fills.
+var defaults = '<!DOCTYPE r [<!ATTLIST e a CDATA "' +
+    'x' * 1000 +
+    '">]><r>' +
+    '<e/>' * 2000 +
+    '</r>'
+var filled = error_of(@() => xml(defaults))
+
+assert filled != nil and filled.code == 'entity_expansion',
+    'attribute defaults must count towards the expansion limit'
+assert html
+        .parse(defaults, { xml: true, max_entity_expansion: 1000 })
+        .query_selector_all('e')
+        .length() ==
+    2000,
+    'max_entity_expansion must raise the limit for defaults too'
+assert xml(
+      '<!DOCTYPE r [<!ATTLIST e a CDATA "' +
+          'x' * 1000 +
+          '">]><r>' +
+          '<e a="y"/>' * 2000 +
+          '</r>',
+    ) !=
+    nil,
+    'a default that is not used must not count'
 ok('entity limits stop a billion laughs, and the options set them')
 
 def nested(depth) {

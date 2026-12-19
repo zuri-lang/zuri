@@ -4482,8 +4482,8 @@ def _same_formatting_shape(a, b) {
  *   references can nest in an XML document.
  * - `max_entity_expansion`, a number that defaults to 100: how many
  *   times the length of an XML document the text from its entity
- *   references can add up to. Up to 1,048,576 characters are always
- *   allowed.
+ *   references and attribute defaults can add up to. Up to 1,048,576
+ *   characters are always allowed.
  * - `max_element_depth`, a number that defaults to 256: how deeply
  *   elements can nest in an XML document.
  *
