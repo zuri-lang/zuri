@@ -115,6 +115,9 @@ class UploadedFile {
    */
   var path = nil
 
+  # The size of the file at `path`, once it has been read.
+  var _size = nil
+
   @new(name, filename, content_type, headers, content) {
     self.name = name
     self.filename = filename
@@ -124,16 +127,22 @@ class UploadedFile {
   }
 
   /**
-   * The size of the uploaded content in bytes.
+   * The size of the uploaded content in bytes. For a file that `read()`
+   * wrote, it's the size the file had when the upload was read, so it's
+   * still known once the file has been moved or deleted.
    *
    * @returns number
    */
   size() {
-    if self.path != nil {
-      return file(self.path).stats().size
+    if self.path == nil {
+      return self.content.length()
     }
 
-    return self.content.length()
+    if self._size == nil {
+      self._size = file(self.path).stats().size
+    }
+
+    return self._size
   }
 
   /**
@@ -825,6 +834,9 @@ def _read_streamed_part(body, separator, result, limits) {
   }
 
   handle.close()
+
+  # Read now, while the file is still where it was written.
+  uploaded.size()
 }
 
 # Passes the content of a part to _sink_ in pieces, up to the separator

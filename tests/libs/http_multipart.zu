@@ -194,7 +194,17 @@ file(copy).delete()
 
 notes.discard()
 assert !file(notes.path).exists(), 'discard() must delete the file'
+assert notes.size() == 34 and
+    notes.to_string() == '<UploadedFile doc notes.txt 34 bytes>',
+    'size() and to_string() must work once the file is deleted'
 notes.discard()
+
+var moved = os.join_paths(folder, 'moved.txt')
+
+file(empty.path).rename(moved)
+assert empty.to_string() == '<UploadedFile doc empty.bin 0 bytes>',
+    'an upload must print once its file has been moved'
+file(moved).delete()
 form.discard()
 assert files_in(folder).is_empty(), 'discard() can be called again'
 ok('UploadedFile for a file on disk')
