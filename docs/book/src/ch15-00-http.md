@@ -762,7 +762,8 @@ A literal segment always takes priority over a parameter, and a parameter
 always takes priority over a catch-all. So `/users/new` and `/users/:id` can
 both exist, and the more specific route wins, whichever was registered
 first. Routes are matched using a trie, so a router with a thousand routes
-costs the same per request as one with ten.
+costs the same per request as one with ten. Every route gets its parameters
+under its own names, so `/:name` and `/:scope/:name` can exist together.
 
 `get()`, `post()`, `put()`, `patch()`, `delete()`, `head()` and `options()`
 each register a route for one method. `any()` registers `GET`, `POST`,

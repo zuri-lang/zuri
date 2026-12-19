@@ -548,6 +548,35 @@ assert raises(@() {
     'a pattern must start with a slash'
 ok('routing, including specificity, parameters, catch-alls and 405s')
 
+# Routes can name the parameter at the same place differently, and each
+# gets its own names, whichever was registered first.
+for patterns in [
+  ['/:name', '/:scope/:name', '/:owner/' + '*rest'],
+  ['/:owner/' + '*rest', '/:scope/:name', '/:name'],
+] {
+  var shared = router.Router()
+
+  for pattern in patterns {
+    shared.add('GET', pattern, @(req, res) {})
+  }
+
+  shared.add('PUT', '/:scope/:package', @(req, res) {})
+
+  assert shared.match('GET', '/solo').params == { name: 'solo' },
+      'the short route has its own name'
+  assert shared.match('GET', '/ada/web').params ==
+      { scope: 'ada', name: 'web' },
+      'and so does the long one'
+  assert shared.match('GET', '/ada/web/1.0').params ==
+      { owner: 'ada', rest: 'web/1.0' },
+      'and a catch-all below the same parameter'
+  assert shared.match('PUT', '/ada/web').params ==
+      { scope: 'ada', package: 'web' },
+      'and another method of the same path'
+}
+
+ok('routes that share a path keep their own parameter names')
+
 # ---------------------------------------------------------------------------
 # Request and response objects
 # ---------------------------------------------------------------------------

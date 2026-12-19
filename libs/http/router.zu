@@ -50,6 +50,13 @@ class Route {
   var name
 
   /**
+   * The names of the parameters in the pattern, in order, with the name
+   * of a catch-all last.
+   * @type list
+   */
+  var param_names = []
+
+  /**
    * Pre-allocated RouteMatch for static routes without path parameters
    * or wildcards, avoiding per-request allocations.
    * @type ?RouteMatch
@@ -91,7 +98,8 @@ class RouteMatch {
   var route
 
   /**
-   * Path parameters captured from the pattern.
+   * Path parameters captured from the pattern, empty when no route
+   * matched.
    * @type dict
    */
   var params
@@ -220,7 +228,7 @@ class Router {
         if node.wildcard == nil {
           node.wildcard = _new_node()
         }
-        node.wildcard_name = wildcard_name
+        route.param_names.append(wildcard_name)
         node = node.wildcard
       } else if segment.starts_with(':') {
         var param_name = segment[1,]
@@ -230,8 +238,8 @@ class Router {
 
         if node.param == nil {
           node.param = _new_node()
-          node.param_name = param_name
         }
+        route.param_names.append(param_name)
         node = node.param
       } else {
         var child = node.children.get(segment, nil)
@@ -293,8 +301,8 @@ class Router {
       }
     }
 
-    var params = {}
-    var node = self._find(self._root, _split(path), 0, params)
+    var values = []
+    var node = self._find(self._root, _split(path), 0, values)
 
     if node == nil {
       return RouteMatch(nil, nil, [])
@@ -319,16 +327,20 @@ class Router {
         allowed.append('OPTIONS')
       }
 
-      return RouteMatch(nil, params, allowed)
+      return RouteMatch(nil, nil, allowed)
     }
 
-    return RouteMatch(route, params, [])
+    return RouteMatch(route, _named(route.param_names, values), [])
   }
 
   # Walks the trie, preferring a literal segment, then a parameter,
   # then a catch-all. Backtracks, so `/a/:x/c` still matches `/a/b/c`
   # even when `/a/b/d` also exists and the literal branch dead-ends.
-  _find(node, segments, index, params) {
+  #
+  # Adds what it captures to `values`, last parameter first. Routes that
+  # share a node can name its parameter differently, so the names come
+  # from the route that matched.
+  _find(node, segments, index, values) {
     if index == segments.length() {
       if !node.handlers.is_empty() {
         return node
@@ -337,7 +349,7 @@ class Router {
       # A catch-all route should still answer its own prefix, with an
       # empty capture, rather than falling through to a 404.
       if node.wildcard != nil and !node.wildcard.handlers.is_empty() {
-        params[node.wildcard_name] = ''
+        values.append('')
         return node.wildcard
       }
 
@@ -348,16 +360,16 @@ class Router {
 
     var child = node.children.get(segment, nil)
     if child != nil {
-      var found = self._find(child, segments, index + 1, params)
+      var found = self._find(child, segments, index + 1, values)
       if found != nil {
         return found
       }
     }
 
     if node.param != nil {
-      var found = self._find(node.param, segments, index + 1, params)
+      var found = self._find(node.param, segments, index + 1, values)
       if found != nil {
-        params[node.param_name] = segment
+        values.append(segment)
         return found
       }
     }
@@ -368,7 +380,7 @@ class Router {
         rest.append(segments[i])
       }
 
-      params[node.wildcard_name] = '/'.join(rest)
+      values.append('/'.join(rest))
 
       return node.wildcard
     }
@@ -442,14 +454,20 @@ class Router {
 }
 
 def _new_node() {
-  return {
-    children: {},
-    param: nil,
-    param_name: nil,
-    wildcard: nil,
-    wildcard_name: nil,
-    handlers: {},
+  return { children: {}, param: nil, wildcard: nil, handlers: {} }
+}
+
+# The captured values by the names that a route gives them. The values
+# are in reverse order.
+def _named(names, values) {
+  var params = {}
+  var last = names.length() - 1
+
+  iter var i = 0; i <= last; i++ {
+    params[names[last - i]] = values[i]
   }
+
+  return params
 }
 
 def _split(path) {
