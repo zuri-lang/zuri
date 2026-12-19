@@ -1005,6 +1005,28 @@ var one = original.document_element().children[1].clone_node(false)
 
 assert one.xml and one.namespace == nil,
     'a shallow copy of an XML element must keep its kind and namespace'
+
+var page = xml(
+  '<html xmlns="http://www.w3.org/1999/xhtml"><body>' +
+      '<template><Item Key="1"/><br/></template></body></html>',
+)
+var template = page.query_selector('template')
+
+for cloned in [
+  template.clone_node(true),
+  page.clone_node(true).query_selector('template'),
+] {
+  assert cloned.content.xml and cloned.content.children[0].xml,
+      'the content of a copied template must stay XML'
+  assert cloned.inner_html() == template.inner_html(),
+      'a copied template must write its content as XML'
+}
+
+assert template.clone_node(false).content.xml,
+    'a shallow copy of a template must have XML content'
+assert html.minify(page.outer_html(), { xml: true }).contains('<Item ') and
+    html.format(page.outer_html(), { xml: true }).contains('<Item '),
+    'minify() and format() must keep the case in a template'
 ok('clone_node()')
 
 # ---------------------------------------------------------------------------

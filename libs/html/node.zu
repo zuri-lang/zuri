@@ -2412,6 +2412,12 @@ class Element < Node {
   clone_node(deep: ?bool) {
     var copy = parent.clone_node(deep)
 
+    # Set before anything is added, or the children would be adopted
+    # into an HTML fragment.
+    if self.content != nil {
+      copy.content.xml = self.content.xml
+    }
+
     if deep == true and self.content != nil {
       for child in self.content.children {
         copy.content.append_child(child.clone_node(true))
