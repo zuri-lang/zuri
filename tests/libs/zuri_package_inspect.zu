@@ -256,7 +256,7 @@ describe('inspect', @{
   })
 
   it('refuses a name a package cannot have', @{
-    for name in ['Web-Tools', 'json', 'zuri', 'class'] {
+    for name in ['Web-Tools', 'json', 'zuri', 'class', 'web-tools '] {
       var data = package_with(
         MANIFEST.replace('name = "web-tools"', 'name = "${name}"', false),
       )

@@ -7,7 +7,7 @@
 import semver
 
 import .archive { checksum, read }
-import .errors { ArchiveError, ManifestError }
+import .errors { ArchiveError, ManifestError, PackageNameError }
 import .manifest { parse_manifest }
 import .names { check_name, stdlib_names }
 
@@ -38,8 +38,9 @@ def _stated(options: dict, key: string, fallback: string) {
  * 2. Every entry is safe to unpack, as `read()` checks, and
  *    `project.toml` is at the root.
  * 3. `project.toml` is valid UTF-8 and valid TOML.
- * 4. It states a name that passes `check_name()` and a valid semantic
- *    version, and they match `name` and `version` if those were given.
+ * 4. It states a name that passes `check_name()` as it is written, with
+ *    no white space around it, and a valid semantic version, and they
+ *    match `name` and `version` if those were given.
  * 5. It has a description, and its `zuri` range and dependencies are
  *    valid. A published package can only depend on packages from a
  *    registry, so git and path dependencies are refused.
@@ -159,7 +160,12 @@ def inspect(data: bytes, options: ?dict) {
     stdlib = stdlib_names()
   }
 
-  check_name(name, stdlib)
+  if check_name(name, stdlib) != name {
+    raise PackageNameError(
+      "project.toml gives the name '${name}' with white space around it",
+      name,
+    )
+  }
 
   if !semver.is_valid(version) {
     raise ManifestError("'${version}' is not a valid version", 'bad_version')

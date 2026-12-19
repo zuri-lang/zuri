@@ -145,7 +145,11 @@ def prepare(root: string, options: ?dict) {
     problems.append('project.toml doesn\'t have a name')
   } else {
     catch {
-      names.check_name(name)
+      if names.check_name(name) != name {
+        problems.append(
+          "project.toml gives the name '${name}' with white space around it",
+        )
+      }
     } as error {
       problems.append(error.message)
     }
