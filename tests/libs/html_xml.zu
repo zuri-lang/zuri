@@ -729,6 +729,23 @@ assert latin.document_element().text_content() == 'é',
     'ISO 8859-1 must be read from the declaration'
 assert latin.xml_declaration.encoding == 'ISO-8859-1',
     'the declared encoding must be kept'
+assert latin.outer_html() == '<?xml version="1.0" encoding="UTF-8"?>\n<a>é</a>',
+    'a document read from another encoding must be written as UTF-8'
+assert xml(latin.outer_html().to_bytes()).document_element().text_content() ==
+    'é',
+    'a document written from another encoding must read back the same'
+
+var sixteen = xml(
+  utf16('<?xml version="1.0" encoding="UTF-16"?><a>é</a>', true, true),
+)
+
+assert xml(sixteen.outer_html().to_bytes()).document_element().text_content() ==
+    'é',
+    'a document read from UTF-16 must read back the same'
+assert xml('<?xml version="1.0" encoding="utf-8"?><a/>')
+    .outer_html()
+    .starts_with('<?xml version="1.0" encoding="utf-8"?>'),
+    'a UTF-8 declaration must be written as it was'
 assert xml(
       '<?xml version="1.0" encoding="windows-1252"?><a>'.to_bytes() +
           bytes([0x93, 0x41, 0x94]) +

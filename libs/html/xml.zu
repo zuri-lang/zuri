@@ -95,7 +95,9 @@
  * algorithm of the DOM Parsing specification. Elements without children
  * are written as `<name/>`, CDATA sections and processing instructions
  * are kept, and namespaces are declared where they're needed, so the
- * output reads back as the same tree.
+ * output reads back as the same tree. The output is a string, which is
+ * saved as UTF-8, so the XML declaration of a document read from another
+ * encoding is written with `encoding="UTF-8"`.
  *
  * Namespace declarations are only added where the tree needs one that
  * isn't in scope. That happens for nodes you created or moved yourself,
@@ -2890,8 +2892,10 @@ def _write_document(document, out: list, separator: string) {
   if declaration != nil {
     var text = '<?xml version="${declaration.get("version", "1.0")}"'
 
-    if declaration.get('encoding', nil) != nil {
-      text += ' encoding="${declaration.encoding}"'
+    var encoding = declaration.get('encoding', nil)
+
+    if encoding != nil {
+      text += ' encoding="${_is_utf8(encoding) ? encoding : "UTF-8"}"'
     }
 
     if declaration.get('standalone', nil) != nil {
@@ -2908,6 +2912,13 @@ def _write_document(document, out: list, separator: string) {
   }
 
   out.append(separator.join(parts))
+}
+
+# Whether _encoding_ names UTF-8. Anything else is written as UTF-8,
+# since the serialization is a string, and a string is saved as UTF-8.
+def _is_utf8(encoding: string) {
+  var name = encoding.lower()
+  return name == 'utf-8' or name == 'utf8'
 }
 
 def _write_doctype(doctype, out: list) {

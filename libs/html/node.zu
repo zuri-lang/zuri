@@ -1516,7 +1516,9 @@ class Document < Node {
    * `encoding` is the encoding name it gave, or `nil`. `standalone` is
    * `true` for `standalone="yes"`, `false` for `standalone="no"` and
    * `nil` when it isn't there. Serializing the document writes the
-   * declaration back with the same values.
+   * declaration back with the same values, except that an encoding
+   * other than UTF-8 is written as `UTF-8`, which is what the serialized
+   * string is saved as.
    */
   var xml_declaration = nil
 
