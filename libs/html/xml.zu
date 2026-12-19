@@ -2723,8 +2723,7 @@ def _hex(n: number) {
     n = n // 16
   }
 
-  out.reverse()
-  return ''.join(out)
+  return ''.join(out.reverse())
 }
 
 # The prefixes in scope at _context_ for a fragment parsed there: the

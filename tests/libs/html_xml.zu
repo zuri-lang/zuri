@@ -203,6 +203,12 @@ fails('<a>&#xD800;</a>', 'invalid_character', 1, 4)
 fails('<a>&#x110000;</a>', 'invalid_character', 1, 4)
 fails('<a>\u0001</a>', 'invalid_character', 1, 4)
 fails('<a>\ufffe</a>', 'invalid_character', 1, 4)
+assert fails('<a>\u001f</a>', 'invalid_character', 1, 4).message ==
+    'the character U+001F is not allowed in XML',
+    'the error must name the character'
+assert fails('<a>\ufffe</a>', 'invalid_character', 1, 4).message ==
+    'the character U+FFFE is not allowed in XML',
+    'the error must name a character outside the ASCII range'
 fails('<a>&x</a>', 'bad_reference', 1, 4)
 fails('<a>&#xZ;</a>', 'bad_reference', 1, 4)
 ok('characters and references XML does not allow')
