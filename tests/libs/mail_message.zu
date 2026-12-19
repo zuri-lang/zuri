@@ -287,6 +287,16 @@ check(
   '\ufffdA',
 )
 check(
+  'utf-16 ending in half a character replaced',
+  enc.decode_text(bytes([0x00, 0x41, 0x00]), 'utf-16be'),
+  'A\ufffd',
+)
+check(
+  'us-ascii read as utf-8 above 127',
+  enc.decode_text('é'.to_bytes(), 'us-ascii'),
+  'é',
+)
+check(
   'utf-16 pair joined',
   enc.decode_text(bytes([0x3d, 0xd8, 0x00, 0xde]), 'utf-16le'),
   '\U0001f600',

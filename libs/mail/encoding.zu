@@ -347,9 +347,10 @@ def decode_quoted_printable(text) {
  * directly: UTF-8, US-ASCII, the ISO 8859 Latin sets 1 and 15,
  * windows-1252, and UTF-16 in either byte order. An unknown character
  * set is read as UTF-8, which keeps the ASCII text intact, instead of
- * discarding the part that could have been read. A byte sequence that
- * isn't valid in the character set becomes U+FFFD, the replacement
- * character.
+ * discarding the part that could have been read, and so are bytes above
+ * 127 in text labelled US-ASCII. Otherwise a byte sequence that isn't
+ * valid in the character set becomes U+FFFD, the replacement character,
+ * and so does a byte left over at the end of UTF-16.
  *
  * Pass `true` for _strict_ to raise an error for text that can't be
  * decoded without loss. An unknown character set then raises one, and
@@ -571,6 +572,11 @@ def _from_utf16(data, name: string, strict: bool) {
     }
 
     parts.append(unit.chr())
+  }
+
+  # A byte left over at the end is half a character.
+  if at < data.length() {
+    parts.append(_REPLACEMENT)
   }
 
   return ''.join(parts)
