@@ -56,7 +56,19 @@ def start(fn, first, second) {
     task = isolate.spawn(fn, channel)
   }
 
-  return [task, channel.recv()]
+  # A server that can't start never sends its address, and joining it raises the
+  # reason.
+  while !task.is_done() {
+    var address = channel.try_recv()
+
+    if address != nil {
+      return [task, address]
+    }
+
+    os.sleep(0.01)
+  }
+
+  raise Error('the server ended before it was ready: ${task.join()}')
 }
 
 # Closes the client's pooled connections first: a server serving one
