@@ -451,10 +451,13 @@ echo os.temp_dir()
 
 var path = os.create_temp_file('report-', '.csv')
 var dir = os.create_temp_dir('build-')
+var part = os.create_temp_file('part-', '.csv', dir)
 ```
 
-Both functions create the file or directory and return its path. You're
-responsible for removing them when you're done.
+Both functions create the file or directory and return its path, in
+`os.temp_dir()` or in the folder you pass last. On Unix only your user can
+read what they create, as with C's `mkstemp()`, so other users of a shared
+`/tmp` can't. You're responsible for removing them when you're done.
 
 ## Environment Variables
 

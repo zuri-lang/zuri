@@ -527,11 +527,12 @@ def _add_field(result, name, text) {
  * time, besides the text fields, so the size of a file is limited by
  * the disk and by `max_file_size`.
  *
- * Each file is written to a new file in `folder`, and its
- * `UploadedFile` has the `path` and no `content`. The files are yours:
- * move the ones you keep, and call `discard()` on the result to delete
- * the rest. If reading fails, the files written so far are deleted
- * before the error is raised.
+ * Each file is written to a new file in `folder`, created by
+ * `os.create_temp_file()` so that on Unix only the program's user can
+ * read it, and its `UploadedFile` has the `path` and no `content`. The
+ * files are yours: move the ones you keep, and call `discard()` on the
+ * result to delete the rest. If reading fails, the files written so far
+ * are deleted before the error is raised.
  *
  * After the closing boundary, the rest of the body is read and ignored,
  * as RFC 2046 says to do with an epilogue.
@@ -871,13 +872,9 @@ def _copy_part(body, separator, sink) {
   }
 }
 
-# A new, empty file for an upload.
+# A new, empty file for an upload, which only the owner can read.
 def _new_file(folder) {
-  if folder == nil {
-    return os.create_temp_file('upload-')
-  }
-
-  return os.join_paths(folder, 'upload-' + util.random_token(32))
+  return os.create_temp_file('upload-', nil, folder)
 }
 
 /**

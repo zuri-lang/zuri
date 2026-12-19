@@ -186,11 +186,11 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
   members.push(("tempdir", native(vm, "tempdir", 0, false, tempdir_fn)));
   members.push((
     "create_temp_file",
-    native(vm, "create_temp_file", 2, false, create_temp_file),
+    native(vm, "create_temp_file", 3, false, create_temp_file),
   ));
   members.push((
     "create_temp_dir",
-    native(vm, "create_temp_dir", 1, false, create_temp_dir),
+    native(vm, "create_temp_dir", 2, false, create_temp_dir),
   ));
 
   // constants
@@ -1391,22 +1391,53 @@ fn temp_name_suffix() -> String {
 
 const TEMP_NAME_ATTEMPTS: u32 = 100;
 
+/// The folder to create a temporary file or directory in: the one
+/// given, or the platform's own when the argument is empty.
+fn temp_parent(folder: &str) -> std::path::PathBuf {
+  if folder.is_empty() {
+    std::env::temp_dir()
+  } else {
+    std::path::PathBuf::from(folder)
+  }
+}
+
+/// Creates `path` for its owner alone on Unix, as `mkstemp()` does, so
+/// another user of a shared folder can't read what is written to it.
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+  let mut options = fs::OpenOptions::new();
+  options.write(true).read(true).create_new(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+  }
+  options.open(path)
+}
+
+/// Creates the directory `path` for its owner alone on Unix, as
+/// `mkdtemp()` does.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+  }
+  #[cfg(not(unix))]
+  fs::create_dir(path)
+}
+
 fn create_temp_file(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_count!(ctx, 2);
+  enforce_arg_count!(ctx, 3);
   enforce_arg_type!(ctx, 0, ArgType::String);
   enforce_arg_type!(ctx, 1, ArgType::String);
+  enforce_arg_type!(ctx, 2, ArgType::String);
   let prefix = ctx.args[0].as_str().to_string();
   let suffix = ctx.args[1].as_str().to_string();
 
-  let dir = std::env::temp_dir();
+  let dir = temp_parent(ctx.args[2].as_str());
   for _ in 0..TEMP_NAME_ATTEMPTS {
     let candidate = dir.join(format!("{}{}{}", prefix, temp_name_suffix(), suffix));
-    match fs::OpenOptions::new()
-      .write(true)
-      .read(true)
-      .create_new(true)
-      .open(&candidate)
-    {
+    match create_private_file(&candidate) {
       Ok(_) => {
         return Ok(
           ctx
@@ -1426,14 +1457,15 @@ fn create_temp_file(ctx: &mut ZuriContext) -> Result<Value, String> {
 }
 
 fn create_temp_dir(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_count!(ctx, 1);
+  enforce_arg_count!(ctx, 2);
   enforce_arg_type!(ctx, 0, ArgType::String);
+  enforce_arg_type!(ctx, 1, ArgType::String);
   let prefix = ctx.args[0].as_str().to_string();
 
-  let dir = std::env::temp_dir();
+  let dir = temp_parent(ctx.args[1].as_str());
   for _ in 0..TEMP_NAME_ATTEMPTS {
     let candidate = dir.join(format!("{}{}", prefix, temp_name_suffix()));
-    match fs::create_dir(&candidate) {
+    match create_private_dir(&candidate) {
       Ok(()) => {
         return Ok(
           ctx

@@ -175,6 +175,9 @@ var empty = form.files.doc[1]
 assert notes.content == nil and notes.path != nil,
     'a file must be on disk and not in memory'
 assert os.dir_name(notes.path) == folder, 'files must be written to folder'
+assert os.platform == 'windows' or
+    (file(notes.path).stats().mode & 0c777) == 0c600,
+    'only the owner may read an uploaded file'
 assert notes.size() == 34 and empty.size() == 0,
     'size() must be the size of the file on disk'
 assert notes.to_text() == 'line one\r\n--Zb7x not a boundary\r\n-',
