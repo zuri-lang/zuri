@@ -310,6 +310,10 @@ describe('extract', @{
     expect(@{
       read(path)
     }).to_raise_instance_of(ArchiveError)
+
+    expect(@{
+      extract(path, os.join_paths(SCRATCH, 'plain'))
+    }).to_raise_with_message("'plain.tar.gz'")
   })
 
   it('refuses to unpack over something already there', @{

@@ -576,16 +576,26 @@ def _is_blank(block: bytes) {
  *    archive is damaged or over a limit.
  */
 def read(source, each: ?function) {
-  var raw = source
-  var label = 'the archive'
+  var opened = _open(source, 'read')
 
+  return _read(opened.data, opened.label, each)
+}
+
+# The bytes of _source_, a path or the bytes themselves, and how errors
+# name it: by the file's name, or as 'the archive'.
+def _open(source, caller: string) {
   if is_string(source) {
-    raw = read_bytes(source)
-    label = "'${os.base_name(source)}'"
-  } else if !is_bytes(source) {
-    raise TypeError('read() takes the path of an archive or its bytes')
+    return { data: read_bytes(source), label: "'${os.base_name(source)}'" }
   }
 
+  if !is_bytes(source) {
+    raise TypeError('${caller}() takes the path of an archive or its bytes')
+  }
+
+  return { data: source, label: 'the archive' }
+}
+
+def _read(raw: bytes, label: string, each: ?function) {
   var blocks
 
   catch {
@@ -749,14 +759,14 @@ def extract(source, destination: string) {
     raise ArchiveError("'${destination}' already exists")
   }
 
-  var data = is_string(source) ? read_bytes(source) : source
+  var opened = _open(source, 'extract')
 
-  read(data)
+  _read(opened.data, opened.label, nil)
 
   ensure_dir(destination)
 
   catch {
-    return read(data, @(entry, contents) {
+    return _read(opened.data, opened.label, @(entry, contents) {
       var target = os.join_paths(destination, entry.path)
 
       if entry.kind == 'dir' {
