@@ -692,10 +692,15 @@ class Migrator {
     return is_number(latest) ? latest : latest.to_string().to_number()
   }
 
-  # Holds the engine's lock for a run.
+  # Runs `body` on a prepared record, holding the engine's lock.
   _locked(body) {
     self._prepare()
 
+    return self._hold(body)
+  }
+
+  # Holds the engine's lock while `body` runs.
+  _hold(body) {
     var ddl = self.connection.driver().ddl()
 
     return ddl.migration_lock(
@@ -705,18 +710,22 @@ class Migrator {
     )
   }
 
-  # Creates the record's table the first time it is needed.
+  # Creates the record's table the first time it is needed. It holds the
+  # lock for this, because PostgreSQL can refuse a table that two
+  # sessions create at once, even with `if not exists`.
   _prepare() {
     if self.connection.schema.has_table(self.table) {
       return
     }
 
-    self.connection.schema.create_table(self.table, @(table: Blueprint) {
-      table.string('name', 255).primary()
-      table.integer('batch')
-      table.string('checksum', 64)
-      table.datetime('applied_at')
-    }, { if_not_exists: true })
+    self._hold(@() {
+      self.connection.schema.create_table(self.table, @(table: Blueprint) {
+        table.string('name', 255).primary()
+        table.integer('batch')
+        table.string('checksum', 64)
+        table.datetime('applied_at')
+      }, { if_not_exists: true })
+    })
   }
 
   to_string() {
