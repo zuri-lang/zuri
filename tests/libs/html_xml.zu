@@ -912,6 +912,29 @@ assert list_root.outer_html() ==
     'namespaces must be declared where the tree needs them, with a generated prefix for an attribute'
 ok('namespace declarations for elements made in code')
 
+# Two prefixes, or a prefix and the default, can name one namespace, and
+# each element is written with the one it was read with.
+for prefixed in [
+  '<r xmlns="u" xmlns:p="u"><p:a/><a/></r>',
+  '<p:r xmlns:p="u" xmlns="u"><a/><p:b/></p:r>',
+  '<x:r xmlns:x="u" xmlns:y="u"><y:a/><x:b/><a xmlns="u"/></x:r>',
+  '<r xmlns:p="u"><p:a xmlns:p="v"><p:b/></p:a><p:c/></r>',
+  '<r xmlns="u" xmlns:p="u" p:k="1" k="2"><p:a p:k="3"/></r>',
+] {
+  assert xml(prefixed).document_element().outer_html() == prefixed,
+      'every element must keep its prefix: ${prefixed}'
+}
+
+var landing = xml('<s xmlns:p="v"/>')
+landing.document_element().append_child(
+  xml('<r xmlns:p="u"><p:a/></r>').query_selector('a'),
+)
+
+assert landing.document_element().outer_html() ==
+    '<s xmlns:p="v"><p:a xmlns:p="u"/></s>',
+    'a prefix bound to another namespace above must be declared again'
+ok('elements keep their prefixes')
+
 var void_like = xml('<root><br></br><script/></root>').document_element()
 
 assert void_like.inner_html() == '<br/><script/>',

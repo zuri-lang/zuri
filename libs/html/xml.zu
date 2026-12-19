@@ -103,10 +103,16 @@
  *
  * Namespace declarations are only added where the tree needs one that
  * isn't in scope. That happens for nodes you created or moved yourself,
- * and for `inner_html()`, which writes the children on their own. An
- * element keeps its prefix. An attribute in a namespace that has no
- * declaration in scope gets a generated prefix, such as `ns1`, as the
- * algorithm specifies.
+ * and for `inner_html()`, which writes the children on their own.
+ *
+ * An element keeps its prefix, or its lack of one, so its `tag_name` is
+ * the same when the output is read back. Where the prefix is bound to
+ * another namespace, the element declares it again. Only an element
+ * that declares the same prefix for another namespace itself gets a
+ * generated prefix, such as `ns1`. Here the module goes further than
+ * the algorithm, which can write an element with any prefix bound to
+ * its namespace. An attribute in a namespace that has no declaration in
+ * scope gets a generated prefix, as the algorithm specifies.
  *
  * @copyright 2026, Richard Ore and The Zuri Contributors
  */
@@ -2973,7 +2979,23 @@ def _write_element(element, inherited, outer, index: list, out: list) {
 
   out.append('<')
 
-  if inherited == namespace {
+  # The element's own prefix, or its lack of one, wherever it still
+  # names the element's namespace. The algorithm alone can swap it for
+  # another prefix bound to the same namespace.
+  if prefix != nil and namespace != nil and prefixes.bound(prefix, namespace) {
+    qualified = prefix + ':' + local
+
+    if local_default != nil and local_default != XML_NAMESPACE {
+      inherited = local_default.is_empty() ? nil : local_default
+    }
+
+    out.append(qualified)
+  } else if prefix == nil and
+      inherited != namespace and
+      local_default == (namespace == nil ? '' : namespace) {
+    inherited = namespace
+    out.append(qualified)
+  } else if inherited == namespace {
     skip_default = local_default != nil
 
     if namespace == XML_NAMESPACE {
@@ -2993,8 +3015,12 @@ def _write_element(element, inherited, outer, index: list, out: list) {
 
       out.append(qualified)
     } else if prefix != nil and namespace != nil {
+      # A prefix that an ancestor binds to another namespace is declared
+      # again here. Only one this element declares itself, or a reserved
+      # one, has to give way.
       if local_prefixes.contains(prefix) or
-          prefixes.by_prefix.contains(prefix) {
+          prefix == 'xml' or
+          prefix == 'xmlns' {
         prefix = prefixes.generate(namespace, index)
       } else {
         prefixes.add(prefix, namespace)
