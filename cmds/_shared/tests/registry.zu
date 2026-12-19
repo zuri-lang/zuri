@@ -1,0 +1,92 @@
+# Talking to a registry whose packages are private, against a stand-in
+# that answers only requests with its token.
+
+import http
+import net
+import os
+import os.process { spawn }
+import test { * }
+
+import ..registry { Registry, RegistryError }
+
+var server = nil
+var base = nil
+
+# A free port on this machine, found by binding to one and letting go.
+def free_port() {
+  var probe = net.TcpStream()
+
+  probe.bind('127.0.0.1:0')
+
+  var port = probe.local_address().port()
+
+  probe.close()
+
+  return port
+}
+
+before_all(@{
+  var port = free_port()
+  var helper = os.join_paths(os.dir_name(__file__), '_registry_server.zu')
+
+  base = 'http://127.0.0.1:${port}'
+  server = spawn(
+    os.exe_path,
+    ['run', helper, port.to_string()],
+    { stdin: 'null', stdout: 'null', stderr: 'pipe' },
+  )
+
+  # Generous, since a loaded machine running every suite at once can
+  # take a while to start one more process.
+  var deadline = time() + 60
+  var up = false
+
+  while !up and time() < deadline {
+    if server.try_wait() != nil {
+      var said = server.read_stderr().to_string()
+
+      server = nil
+
+      raise Error('the registry exited before it answered:\n${said}')
+    }
+
+    catch {
+      up = http.get(base + '/api/v1/config', { timeout: 1000 }).status == 200
+    } as error {
+      os.sleep(0.1)
+    }
+  }
+
+  if !up {
+    raise Error('the registry did not answer on ${base} within a minute')
+  }
+})
+
+after_all(@{
+  if server != nil {
+    server.kill()
+    server.wait(5000)
+  }
+})
+
+describe('owners', @{
+  it('are listed with the token, for packages that need one', @{
+    var registry = Registry(base, { token: 'kept-secret' })
+
+    expect(registry.owners('greeting-kit')).to_equal(['ada'])
+  })
+
+  it('without a token, come back as the refusal of the registry', @{
+    catch {
+      Registry(base).owners('greeting-kit')
+    } as error {
+      expect(error).to_be_instance_of(RegistryError)
+      expect(error.status).to_equal(401)
+      expect(error.code).to_equal('unauthenticated')
+
+      return
+    }
+
+    fail('the registry answered without a token')
+  })
+})

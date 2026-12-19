@@ -592,6 +592,7 @@ class Registry {
   owners(name: string) {
     var answer = self._json('GET', '/api/v1/packages/${name}/owners', {
       doing: 'listing the owners of ${name}',
+      auth: 'optional',
     })
 
     return answer.get('owners', [])

@@ -1,0 +1,35 @@
+# A stand-in for a registry whose packages are private: it answers the
+# owners of a package only to a request that carries its token.
+#
+#   zuri run _registry_server.zu <port>
+
+import http
+import os
+
+var port = os.args[2].to_number()
+var server = http.HttpServer(port, '127.0.0.1')
+
+server.use(@(request, response, next) {
+  response.headers.set('Connection', 'close')
+  next()
+})
+
+server.get('/api/v1/config', @(request, response) {
+  response.json({ api: 1 })
+})
+
+server.get('/api/v1/packages/:name/owners', @(request, response) {
+  if request.header('authorization', '') != 'Bearer kept-secret' {
+    response.json({
+      error: { code: 'unauthenticated', message: 'a valid token is required' },
+    }, 401)
+
+    return
+  }
+
+  response.json({
+    owners: ['ada'],
+  })
+})
+
+server.listen()
