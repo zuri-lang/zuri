@@ -213,6 +213,25 @@ describe('inspect', @{
     ).to_equal('bad_archive')
   })
 
+  it('refuses an archive that is damaged inside a file', @{
+    # Text that compresses poorly, so that the damaged byte falls in the
+    # compressed body of the file rather than in a header.
+    var text = ''
+
+    iter var i = 0; i < 20000; i++ {
+      text += '${i * 7919 % 10007} '
+    }
+
+    var data = package_with(MANIFEST, [
+      { path: 'data.txt', data: text },
+    ])
+    var at = data.length() - 30
+
+    data[at] = (data[at] + 1) % 256
+
+    expect(code_of(data)).to_equal('bad_archive')
+  })
+
   it('refuses an archive without a project.toml it can read', @{
     expect(
       code_of(

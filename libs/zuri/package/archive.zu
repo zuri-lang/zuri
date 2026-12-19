@@ -495,6 +495,21 @@ class _Blocks {
   }
 }
 
+# The next _size_ bytes of _blocks_, or `nil` when the archive ends
+# first. A stream that can't be inflated raises an `ArchiveError` that
+# names _label_.
+def _take(blocks, size: number, label: string) {
+  catch {
+    return blocks.take(size)
+  } as error {
+    if instance_of(error, ArchiveError) {
+      raise error
+    }
+
+    raise ArchiveError('${label} is damaged: ${error.message}')
+  }
+}
+
 # The text of a NUL-padded field.
 def _text(data: bytes) {
   var end = data.index_of(0)
@@ -585,17 +600,7 @@ def read(source, each: ?function) {
   var long_name = nil
 
   while true {
-    var header
-
-    catch {
-      header = blocks.take(_BLOCK)
-    } as error {
-      if instance_of(error, ArchiveError) {
-        raise error
-      }
-
-      raise ArchiveError('${label} is damaged: ${error.message}')
-    }
+    var header = _take(blocks, _BLOCK, label)
 
     if header == nil or _is_blank(header) {
       break
@@ -616,7 +621,7 @@ def read(source, each: ?function) {
     var body_size = size + _padding(size).length()
 
     if type == 'L' {
-      var body = blocks.take(body_size)
+      var body = _take(blocks, body_size, label)
 
       if body == nil {
         raise ArchiveError('the archive ends in the middle of an entry')
@@ -682,7 +687,7 @@ def read(source, each: ?function) {
     var data = nil
 
     if body_size > 0 {
-      var body = blocks.take(body_size)
+      var body = _take(blocks, body_size, label)
 
       if body == nil {
         raise ArchiveError('the archive ends in the middle of an entry')
