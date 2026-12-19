@@ -432,6 +432,33 @@ assert corrupted(@() => zip.ZipArchive(crc_path).entries().files[0].read()),
     'read() must raise for a damaged file'
 ok('extract() and read() do not return damaged content')
 
+# Compressed content that can't be unpacked at all, because its first byte
+# is wrong.
+for method in [zip.ZIP_DEFLATE, zip.ZIP_BZIP2] {
+  var packed_path = os.join_paths(_root, 'packed_${method}.zip')
+  var packed = zip.ZipArchive(packed_path, method)
+
+  packed.create_file('data.txt', 'a line of text\n' * 100, a_stat())
+  packed.save()
+
+  var packed_raw = file(packed_path, 'rb').read()
+
+  packed_raw[content_start(packed_raw)] = 0xFF
+  file(packed_path, 'wb').write(packed_raw)
+
+  var item = zip.ZipArchive(packed_path).entries().files[0]
+
+  assert corrupted(@() => item.read()) and corrupted(@() => item.each(@(_) {})),
+      'content that cannot be unpacked must be reported as damaged'
+  assert zip.ZipArchive(packed_path).read().files[0].error,
+      'read() of the archive must report it on the item'
+  fresh_dir(crc_out)
+  assert !zip.extract(packed_path, crc_out) and
+      !file(os.join_paths(crc_out, 'data.txt')).exists(),
+      'extract() must return false for it and leave no file'
+}
+ok('content that cannot be unpacked is reported as damaged')
+
 # ---------------------------------------------------------------------------
 # ZipWriter
 # ---------------------------------------------------------------------------

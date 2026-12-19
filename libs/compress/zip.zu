@@ -411,7 +411,13 @@ class ZipItem {
       at += piece.length()
 
       if decoder != nil {
-        piece = decoder.feed(piece)
+        catch {
+          piece = decoder.feed(piece)
+        } as problem {
+          raise ZipCorruptedError(
+            'the content of ${self.path} is damaged: ${problem.message}',
+          )
+        }
       }
 
       size += piece.length()
