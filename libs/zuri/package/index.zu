@@ -4,7 +4,8 @@
  * The rules for Zuri packages: how an archive is packed and checked,
  * what a package can be called, and how `project.toml` is read. The
  * `zuri` commands and Nyssa use this module, so a program that uses it
- * accepts and refuses the same packages they do.
+ * accepts and refuses the same packages they do. `import zuri` doesn't
+ * load it, so import it as `zuri.package`.
  *
  * ```zuri
  * import zuri.package
