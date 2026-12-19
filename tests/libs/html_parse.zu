@@ -593,6 +593,62 @@ assert html.parse(html.parse(canonical).outer_html()).outer_html() == canonical,
     'and must stay stable through a second pass'
 ok('canonical markup round-trips and is stable')
 
+# ---------------------------------------------------------------------------
+# Nesting depth
+# ---------------------------------------------------------------------------
+
+# How deeply elements and comments nest under the document, the root
+# element counting as 1.
+def depth_of(document) {
+  var deepest = 0
+  var pending = [
+    [document.document_element(), 1],
+  ]
+
+  while !pending.is_empty() {
+    var entry = pending.pop()
+
+    deepest = deepest.max(entry[1])
+
+    for child in entry[0].children {
+      if child.is_element() or child.is_comment() {
+        pending.append([child, entry[1] + 1])
+      }
+    }
+  }
+
+  return deepest
+}
+
+assert depth_of(html.parse('<div>' * 511)) == 513,
+    '<html>, <body> and 511 elements must nest as written'
+
+var flattened = html.parse('<div>' * 600 + 'end<!--last-->')
+
+assert depth_of(flattened) == 513,
+    'elements past the limit must not nest any deeper'
+assert flattened.query_selector_all('div').length() == 600 and
+    flattened.body().text_content() == 'end',
+    'elements past the limit must all be kept, with their text'
+assert depth_of(html.parse('<div>' * 600, { max_element_depth: -1 })) == 602,
+    'max_element_depth of -1 must remove the limit'
+assert body('<div><p><b><i>x</i></b></p></div>') ==
+    '<div><p><b><i>x</i></b></p></div>',
+    'a document within the limit must be unchanged'
+assert html
+        .parse('<div><p><b><i>x</i></b></p></div>', { max_element_depth: 4 })
+        .body()
+        .inner_html() ==
+    '<div><p></p><b></b><i>x</i></div>',
+    'past the limit, an element must go beside the current node'
+assert html
+        .parse_fragment('<div>' * 600, 'body')
+        .query_selector_all('div')
+        .length() ==
+    600,
+    'a fragment must keep its elements past the limit'
+ok('elements nest at most max_element_depth deep, 513 by default')
+
 echo ''
 echo '═══════════════════════════════════════════════════════'
 echo '  All ${_passed} parser checks passed.'

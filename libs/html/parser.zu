@@ -73,6 +73,10 @@ var _TABLE_ROW_CONTEXT = ['tr', 'template', 'html']
 # Elements that foster parenting redirects insertions out of.
 var _FOSTER_PARENTS = ['table', 'tbody', 'tfoot', 'thead', 'tr']
 
+# How deeply elements nest by default, counting `<html>`: the 512 that
+# Blink and WebKit allow below the root, and the root itself.
+var _DEFAULT_ELEMENT_DEPTH = 513
+
 # The start tags "in head" handles by inserting and immediately
 # popping.
 var _HEAD_VOID_TAGS = ['base', 'basefont', 'bgsound', 'link']
@@ -288,6 +292,14 @@ class TreeBuilder {
   var foster_parenting = false
 
   /**
+   * How deeply elements and comments can nest, counting the root
+   * element, or `-1` for no limit. Once that many elements are open,
+   * the next element or comment goes beside the current node instead of
+   * inside it.
+   */
+  var max_element_depth = _DEFAULT_ELEMENT_DEPTH
+
+  /**
    * Character tokens collected by the "in table text" insertion mode
    * before it decides whether they are legal where they landed.
    */
@@ -310,7 +322,8 @@ class TreeBuilder {
 
   /**
    * @param Tokenizer source
-   * @param ?dict options `scripting` (default `false`).
+   * @param ?dict options `scripting` (default `false`) and
+   *    `max_element_depth` (513 by default).
    * @constructor
    */
   @new(source, options: ?dict) {
@@ -326,6 +339,10 @@ class TreeBuilder {
     self.template_modes = []
     self.pending_characters = []
     self.scripting = options.get('scripting', false)
+    self.max_element_depth = options.get(
+      'max_element_depth',
+      _DEFAULT_ELEMENT_DEPTH,
+    )
   }
 
   # ==========================================================
@@ -1000,10 +1017,16 @@ class TreeBuilder {
    * table instead of being dropped, which is why a stray `<div>`
    * inside a `<table>` still shows up in the tree.
    *
+   * With _limited_, as for an element or a comment, a tree that already
+   * holds `max_element_depth` open elements gets the node beside the
+   * current node instead of inside it. Blink and WebKit keep deep
+   * documents in bounds the same way, and text goes inside as usual.
+   *
    * @param ?Element override_target
+   * @param ?bool limited
    * @returns dict
    */
-  _insertion_place(override_target) {
+  _insertion_place(override_target, limited: ?bool) {
     var target = override_target
 
     if target == nil {
@@ -1016,6 +1039,8 @@ class TreeBuilder {
         target.is_html() and
         _FOSTER_PARENTS.contains(target.tag_name) {
       place = self._foster_place()
+    } else if limited == true and self._too_deep(target) {
+      place = { host: target.parent_node, before: nil }
     }
 
     # A template never holds its own children; they live in the
@@ -1027,6 +1052,24 @@ class TreeBuilder {
     }
 
     return place
+  }
+
+  /**
+   * Whether an element or comment for _target_ has to go beside it,
+   * because `max_element_depth` elements are already open. A target
+   * whose parent is the document keeps it, since a document has only
+   * one root element.
+   *
+   * @param Node target
+   * @returns bool
+   */
+  _too_deep(target) {
+    var most = self.max_element_depth
+
+    return most >= 0 and
+        self.open_elements.length() >= most and
+        target.parent_node != nil and
+        !target.parent_node.is_document()
   }
 
   /**
@@ -1141,7 +1184,7 @@ class TreeBuilder {
 
     var element = self._create_element(token, namespace)
 
-    self._insert_at(self._insertion_place(nil), element)
+    self._insert_at(self._insertion_place(nil, true), element)
     self.open_elements.append(element)
 
     return element
@@ -1193,7 +1236,7 @@ class TreeBuilder {
    */
   _insert_comment(token, place: ?dict) {
     if place == nil {
-      place = self._insertion_place(nil)
+      place = self._insertion_place(nil, true)
     }
 
     self._insert_at(place, node.Comment(token.data))
@@ -4484,8 +4527,13 @@ def _same_formatting_shape(a, b) {
  *   times the length of an XML document the text from its entity
  *   references and attribute defaults can add up to. Up to 1,048,576
  *   characters are always allowed.
- * - `max_element_depth`, a number that defaults to 256: how deeply
- *   elements can nest in an XML document.
+ * - `max_element_depth`, a number: how deeply elements can nest,
+ *   counting the root element, or `-1` for no limit. For HTML it's 513
+ *   by default, the depth Blink and WebKit allow. Once that many
+ *   elements are open, the next element or comment goes beside the
+ *   current node instead of inside it, so the content is all there but
+ *   nests no deeper. For XML it's 256 by default, and a document that
+ *   nests deeper raises an `XmlError`.
  *
  * An HTML source is treated as UTF-8 text that has already been
  * decoded. There's no character set detection, byte order mark handling
@@ -4539,7 +4587,11 @@ def parse(source: string|bytes, options: ?dict) {
     auto_content_state: false,
   })
 
-  return TreeBuilder(stream, { scripting }).run()
+  return TreeBuilder(stream, {
+    scripting,
+    max_element_depth: options.get('max_element_depth', _DEFAULT_ELEMENT_DEPTH),
+  })
+      .run()
 }
 
 /**
@@ -4632,7 +4684,10 @@ def parse_fragment(source: string|bytes, context, options: ?dict) {
     auto_content_state: false,
   })
 
-  var builder = TreeBuilder(stream, { scripting })
+  var builder = TreeBuilder(stream, {
+    scripting,
+    max_element_depth: options.get('max_element_depth', _DEFAULT_ELEMENT_DEPTH),
+  })
   var root = builder.prepare_fragment(element)
 
   builder.run()

@@ -466,6 +466,12 @@ assert html
         .query_selector('b') !=
     nil,
     'max_element_depth must raise the limit'
+assert html
+        .parse(nested(1000), { xml: true, max_element_depth: -1 })
+        .query_selector_all('a')
+        .length() ==
+    999,
+    'max_element_depth of -1 must remove the limit'
 assert instance_of(
   error_of(
     @() => html.parse('<a><b><c/></b></a>', {

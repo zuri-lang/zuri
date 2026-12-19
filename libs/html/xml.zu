@@ -72,10 +72,10 @@
  *   it's added to. Up to 1,048,576 characters are always allowed.
  *
  * Elements can nest up to 256 deep, and the `max_element_depth` option
- * of `html.parse()` sets a different limit. Each element that is read
- * checks the elements it's inside, so the time a document takes grows
- * with how deeply it nests, and the limit keeps a small document from
- * taking a long time.
+ * of `html.parse()` sets a different limit, or removes it with `-1`.
+ * Each element that is read checks the elements it's inside, so the
+ * time a document takes grows with how deeply it nests, and the limit
+ * keeps a small document from taking a long time.
  *
  * Pass `{ dtd: false }` to raise an `XmlError` for any document with a
  * `<!DOCTYPE>`.
@@ -1628,10 +1628,12 @@ class _Reader {
     var at = self.pos
     self.pos++
 
-    if self.context.elements_open >= self.context.max_element_depth {
+    var most = self.context.max_element_depth
+
+    if most >= 0 and self.context.elements_open >= most {
       self._fail(
         'element_depth',
-        'elements are nested more than ${self.context.max_element_depth} deep',
+        'elements are nested more than ${most} deep',
         at,
       )
     }
