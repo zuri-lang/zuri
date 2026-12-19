@@ -69,6 +69,12 @@
  *   the document the text from entity references can add up to. Up to
  *   1,048,576 characters are always allowed.
  *
+ * Elements can nest up to 256 deep, and the `max_element_depth` option
+ * of `html.parse()` sets a different limit. Each element that is read
+ * checks the elements it's inside, so the time a document takes grows
+ * with how deeply it nests, and the limit keeps a small document from
+ * taking a long time.
+ *
  * Pass `{ dtd: false }` to raise an `XmlError` for any document with a
  * `<!DOCTYPE>`.
  *
@@ -139,6 +145,7 @@ import ._entities_data { NAMED_REFERENCES }
  * | `recursive_entity` | An entity that refers to itself |
  * | `entity_depth` | Entity references nested deeper than the limit |
  * | `entity_expansion` | Entity references that expand past the limit |
+ * | `element_depth` | Elements nested deeper than the limit |
  * | `bad_comment` | A malformed comment |
  * | `bad_cdata` | A CDATA section that is never closed |
  * | `bad_processing_instruction` | A malformed processing instruction |
@@ -235,6 +242,7 @@ var _ATTRIBUTE_TYPES = [
 ]
 
 var _DEFAULT_ENTITY_DEPTH = 20
+var _DEFAULT_ELEMENT_DEPTH = 256
 var _DEFAULT_ENTITY_EXPANSION = 100
 var _EXPANSION_FLOOR = 1048576
 
@@ -655,6 +663,11 @@ class _Context {
   var expanded = 0
   var open = []
 
+  # How many elements are open, in the document and the entities it
+  # uses together, and how many can be.
+  var elements_open = 0
+  var max_element_depth = _DEFAULT_ELEMENT_DEPTH
+
   @new(options: dict, length: number) {
     self.options = options
     self.general = {}
@@ -663,6 +676,10 @@ class _Context {
     self.open = []
     self.skipped = []
     self.max_depth = options.get('max_entity_depth', _DEFAULT_ENTITY_DEPTH)
+    self.max_element_depth = options.get(
+      'max_element_depth',
+      _DEFAULT_ELEMENT_DEPTH,
+    )
 
     var ratio = options.get('max_entity_expansion', _DEFAULT_ENTITY_EXPANSION)
     var budget = ratio * length
@@ -1327,6 +1344,7 @@ class _Reader {
           }
 
           var frame = stack.pop()
+          self.context.elements_open--
 
           if frame.name != name {
             self._fail(
@@ -1597,6 +1615,14 @@ class _Reader {
     var at = self.pos
     self.pos++
 
+    if self.context.elements_open >= self.context.max_element_depth {
+      self._fail(
+        'element_depth',
+        'elements are nested more than ${self.context.max_element_depth} deep',
+        at,
+      )
+    }
+
     var name = self._require_name('bad_tag', 'expected an element name after <')
     var values = {}
     var empty = false
@@ -1662,7 +1688,13 @@ class _Reader {
       }
     }
 
-    return self._element(host, scope, name, values, at, empty)
+    var frame = self._element(host, scope, name, values, at, empty)
+
+    if frame != nil {
+      self.context.elements_open++
+    }
+
+    return frame
   }
 
   _attribute_type(element: string, attribute: string) {

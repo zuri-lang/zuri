@@ -421,6 +421,42 @@ assert html
     'max_entity_expansion must raise the limit'
 ok('entity limits stop a billion laughs, and the options set them')
 
+def nested(depth) {
+  return '<a>' * (depth - 1) + '<b/>' + '</a>' * (depth - 1)
+}
+
+assert xml(nested(256)).query_selector_all('a').length() == 255,
+    'elements may nest 256 deep'
+fails(nested(257), 'element_depth', 1, 769)
+fails('<a>' * 300, 'element_depth', 1, 769)
+assert html
+        .parse(nested(300), { xml: true, max_element_depth: 300 })
+        .query_selector('b') !=
+    nil,
+    'max_element_depth must raise the limit'
+assert instance_of(
+  error_of(
+    @() => html.parse('<a><b><c/></b></a>', {
+      xml: true,
+      max_element_depth: 2,
+    }),
+  ),
+  html.XmlError,
+),
+    'max_element_depth must lower the limit'
+
+# The elements in an entity's text are inside the ones around the
+# reference.
+var subset = '<!DOCTYPE a [<!ENTITY e "<c><d/></c>">]>'
+assert xml(subset + '<a>' * 254 + '&e;' + '</a>' * 254) != nil,
+    'elements from an entity may reach the limit'
+assert error_of(@() => xml(subset + '<a>' * 255 + '&e;' + '</a>' * 255)).code ==
+    'element_depth',
+    'elements from an entity must count towards the limit'
+assert xml('<r>' + '<a><b/></a>' * 1000 + '</r>') != nil,
+    'siblings must not add up to a depth'
+ok('elements nest at most max_element_depth deep')
+
 # ---------------------------------------------------------------------------
 # The internal subset
 # ---------------------------------------------------------------------------
