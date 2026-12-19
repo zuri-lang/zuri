@@ -1,4 +1,6 @@
 /**
+ * @module names
+ *
  * What a package can be called, and the name it's imported by.
  *
  * A package is published under its name and imported by the same name

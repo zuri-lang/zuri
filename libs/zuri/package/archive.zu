@@ -1,4 +1,6 @@
 /**
+ * @module archive
+ *
  * Package archives: gzip-compressed tar files that are packed the same
  * way every time, and unpacked only after every entry has been checked.
  *

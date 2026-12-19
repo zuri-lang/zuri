@@ -1,4 +1,6 @@
 /**
+ * @module manifest
+ *
  * Reading and changing `project.toml`, the file that says what a
  * project is, what it depends on, and how it's installed, published and
  * bundled.
@@ -221,6 +223,11 @@ class Dependency {
     return '${self.name} ${self.range}${from}'
   }
 
+  /**
+   * The same line as `describe()`.
+   *
+   * @returns string
+   */
   to_string() {
     return self.describe()
   }

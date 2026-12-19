@@ -1,4 +1,6 @@
 /**
+ * @module inspect
+ *
  * Checking an archive the way a registry checks an upload.
  *
  * @copyright 2026, Richard Ore and Zuri contributors

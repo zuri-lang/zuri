@@ -1,4 +1,6 @@
 /**
+ * @module errors
+ *
  * The errors this module raises. They all extend `PackageError`, so one
  * `catch` handles any of them, and each has a `code` that a program can
  * act on without reading the message.
@@ -24,6 +26,8 @@
  * | `bad_version` | The version isn't a valid semantic version |
  * | `missing_description` | `project.toml` doesn't describe the package |
  * | `metadata_mismatch` | The name or version sent with an upload differs from `project.toml` |
+ * | `unpublishable_dependency` | A git or path dependency, which a published package can't have |
+ * | `bad_package` | Any other problem, for a `PackageError` raised without a code |
  */
 class PackageError < Error {
   /**
