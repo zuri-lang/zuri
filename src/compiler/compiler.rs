@@ -2606,6 +2606,16 @@ impl<'a> Compiler<'a> {
     let importer_val = self.heap.alloc_string_old(self.source_path.to_string());
     let importer_const = self.add_constant(importer_val);
 
+    // The names get their registers first, so that the one of the module
+    // is above them and can be reclaimed after the statement.
+    let mark = self.cur().next_reg;
+    let count = if imports_all {
+      0
+    } else {
+      elements.len().max(1)
+    };
+    let name_regs: Vec<u8> = (0..count).map(|_| self.alloc_reg()).collect();
+
     let mod_reg = self.alloc_reg();
     self.emit(Instr::Import {
       dst: mod_reg,
@@ -2619,12 +2629,17 @@ impl<'a> Compiler<'a> {
         exported,
       });
       // Nothing persists past this statement; safe to reclaim.
-      self.free_regs_to(mod_reg);
+      self.free_regs_to(mark);
       return;
     }
 
+    // An exported name is a global, and so is one at the top level of the
+    // REPL. Only a local keeps its register.
+    let is_local = !exported && !(self.is_repl && self.cur().scope_depth == 0);
+    let end = if is_local { mod_reg } else { mark };
+
     if !elements.is_empty() {
-      for element in elements {
+      for (element, &dst) in elements.iter().zip(&name_regs) {
         let ExprKind::Identifier(token) = &element.kind else {
           panic!(
             "compile: import element is not an identifier: {:?}",
@@ -2632,7 +2647,6 @@ impl<'a> Compiler<'a> {
           );
         };
         let field_name = Self::identifier_name(token);
-        let dst = self.alloc_reg();
         let fname_val = self.heap.alloc_string_old(field_name.clone());
         let fname_const = self.add_constant(fname_val);
         self.cur_mut().current_line = token.line as u32;
@@ -2643,6 +2657,7 @@ impl<'a> Compiler<'a> {
         });
         self.declare_import_binding(field_name, token, dst, exported);
       }
+      self.free_regs_to(end);
       return;
     }
 
@@ -2656,13 +2671,14 @@ impl<'a> Compiler<'a> {
     let name_val = self.heap.alloc_string_old(bind_name.clone());
     let name_const = self.add_constant(name_val);
 
-    let dst = self.alloc_reg();
+    let dst = name_regs[0];
     self.emit(Instr::MakePromoted {
       dst,
       module: mod_reg,
       name_const,
     });
     self.declare_import_binding(bind_name, name_token, dst, exported);
+    self.free_regs_to(end);
   }
 
   fn compile_statement(&mut self, statement: &Stmt) {
