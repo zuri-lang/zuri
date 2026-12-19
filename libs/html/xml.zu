@@ -472,9 +472,11 @@ def _decode_as(data, name: string) {
 }
 
 # The encoding named in the XML declaration at the start of _text_, or
-# `nil`. Only a quick look: the declaration is read properly later.
+# `nil`. Only a quick look: the declaration is read properly later. The
+# white space after `<?xml` tells it from a processing instruction such
+# as `<?xml-stylesheet?>`.
 def _declared_encoding(text: string) {
-  if !text.starts_with('<?xml') {
+  if !text.starts_with('<?xml') or text.length() < 6 or !_is_space(text[5]) {
     return nil
   }
 

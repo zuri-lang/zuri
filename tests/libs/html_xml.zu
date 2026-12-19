@@ -779,6 +779,14 @@ assert xml('<?xml version="1.0" encoding="utf-8"?><a/>')
     .starts_with('<?xml version="1.0" encoding="utf-8"?>'),
     'a UTF-8 declaration must be written as it was'
 assert xml(
+      '<?xml-stylesheet href="s.xsl" encoding="ISO-8859-1"?><a>é</a>'
+          .to_bytes(),
+    )
+        .document_element()
+        .text_content() ==
+    'é',
+    'a processing instruction must not be taken for the XML declaration'
+assert xml(
       '<?xml version="1.0" encoding="windows-1252"?><a>'.to_bytes() +
           bytes([0x93, 0x41, 0x94]) +
           '</a>'.to_bytes(),
