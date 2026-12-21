@@ -385,7 +385,7 @@ class ConnectionLoop {
 
     self._poller.add(connection.transport(), held.token, net.READABLE)
 
-    if connection.secure {
+    if connection.secure or connection.awaits_header() {
       held.handshaking = true
       self._step_safe(held, net.READABLE, time())
     } else {
@@ -829,6 +829,16 @@ class ConnectionLoop {
 
   _handshake(held, now) {
     var step = held.connection.advance_handshake()
+
+    # TLS started after a PROXY protocol header, on a transport of its own.
+    if held.connection.changed_transport() {
+      self._poller.remove(held.token)
+      self._poller.add(
+        held.connection.transport(),
+        held.token,
+        step == 0 ? net.READABLE : step,
+      )
+    }
 
     if step != 0 {
       self._poller.modify(held.token, step)

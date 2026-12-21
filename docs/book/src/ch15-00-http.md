@@ -3384,6 +3384,29 @@ the connection's address is treated as the client's. That's the right
 default, because those headers are ordinary request headers, which anyone
 can fill with anything.
 
+A load balancer that passes on TCP connections instead of requests, so that
+TLS ends at your server, can't add a header to the request. It can send the
+PROXY protocol instead: a short header before anything else on the
+connection, with the client's address. List the balancers' addresses or
+ranges as `proxy_protocol`:
+
+```zuri,ignore
+http.serve(app.setup, {
+  host: '0.0.0.0',
+  port: 443,
+  cert_chain: cert,
+  private_key: key,
+  proxy_protocol: ['10.0.0.0/8'],
+})
+```
+
+The header is read before the TLS handshake, without holding up other
+connections, and the client's address in it becomes the `remote_address` of
+every request on the connection. Connections from other addresses are
+served as usual. A connection from a listed address without a valid header
+is closed, and reported to `on_error()` listeners. The header itself is
+described in [Behind a Load Balancer](ch12-00-networking.md#behind-a-load-balancer).
+
 ## Requests the Module Rejects
 
 Part of this module's job is to reject certain requests. It's worth listing

@@ -1,0 +1,25 @@
+headers from the balancer
+  [PASS] version 1 in pieces
+  [PASS] version 2 over IPv6
+  [PASS] a health check keeps the real addresses
+waiting for headers
+  [PASS] a slow header holds up nobody
+  [PASS] and the others are served at once
+  [PASS] the slow one is served once it is there
+  [PASS] a bad header closes the connection
+  [PASS] so does a client that speaks first
+  [PASS] so does no header at all
+  [PASS] after about 5 seconds
+one address at a time
+  [PASS] the first connection from a client
+  [PASS] a second one from the same client
+  [PASS] one from another client through the same balancer
+  [PASS] the pool closes
+addresses that aren't listed
+  [PASS] a header from anyone else reaches the server as it is
+  [PASS] the pool closes
+one connection at a time
+  [PASS] accept_one() reads the header
+  [PASS] and closes a connection without one
+  [PASS] a bad range is refused at the start
+19 passed

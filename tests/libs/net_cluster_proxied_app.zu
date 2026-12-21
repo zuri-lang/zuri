@@ -1,0 +1,56 @@
+/**
+ * Servers for `tests/libs/net_cluster_proxied.zu`, in a module of their
+ * own so isolates can find them by name.
+ */
+
+import net.cluster
+
+# Tells each connection the addresses its socket gives, and what the
+# client sent after the header, then holds it until the client closes.
+class Teller {
+  serve_connection(socket) {
+    var proxy = socket.proxy_address()
+    var line = 'peer ${socket.peer_address().to_string()}, local ${socket.local_address().to_string()}, proxy ${proxy == nil ? 'none' : proxy.to_string()}'
+    var sent = ''
+
+    socket.set_read_timeout(300)
+
+    catch {
+      var data = socket.read(64)
+
+      if data != nil {
+        sent = data.to_string()
+      }
+    }
+
+    socket.write_all('${line}, sent [${sent}]\n')
+    socket.set_read_timeout(10000)
+
+    catch {
+      socket.read_all()
+    }
+
+    socket.close()
+  }
+}
+
+def build() {
+  return Teller()
+}
+
+def refuse(socket, reason) {
+  socket.write_all('refused: ${reason}\n')
+}
+
+/**
+ * Runs a pool with `options` until the `stop` channel among them is
+ * closed, after telling `channel` its address.
+ */
+def run(channel, options) {
+  var pool = cluster.start(build, options)
+
+  channel.send(pool.address().to_string())
+  pool.run()
+  pool.close(5000)
+  channel.send('closed')
+}

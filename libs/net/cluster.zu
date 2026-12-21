@@ -50,12 +50,22 @@
  * cluster.serve(my_server.build, { port: 2121, stop: stop })
  * ```
  *
+ * Behind a load balancer that sends the PROXY protocol, list its
+ * addresses as `proxy_protocol`. The header is then read from each
+ * connection from them before anything else, so `refuse` and
+ * `max_per_address` see the client's address, and so does the server,
+ * through `peer_address()` of the socket. A connection from a listed
+ * address that doesn't send a valid header within 5 seconds is closed.
+ * See `net.proxy_protocol`.
+ *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
 import isolate
 
-import .poll { Acceptor }
+import .poll { Acceptor, Poller, READABLE }
+import .proxy_protocol { HeaderReader, Networks }
+import .proxy_protocol
 import .tcp { TcpStream }
 
 # Connections waiting for a worker. A short queue is deliberate: a
@@ -69,6 +79,14 @@ var _WORKERS = 4
 # How long the pool has to manage with fewer workers before the extra
 # ones end, in seconds.
 var _IDLE = 10
+
+# How long a load balancer has to send the PROXY protocol header of a
+# connection, in seconds.
+var _HEADER_WAIT = 5
+
+# How long the loop waits for a connection or a header before it goes
+# round again, in milliseconds, as the acceptor does on its own.
+var _ROUND = 100
 
 /**
  * What one worker isolate runs: build a server of its own, then serve
@@ -140,6 +158,23 @@ class Cluster {
     self._active = 0
     self._by_address = {}
     self._running = false
+
+    var proxies = options.get('proxy_protocol', nil)
+
+    self._proxies = proxies == nil or proxies.is_empty()
+        ? nil
+        : Networks(proxies)
+
+    # Connections from a load balancer whose header hasn't all arrived,
+    # by their token on the poller, which watches them and the listener.
+    self._waiting = {}
+    self._poller = nil
+    self._token = 0
+
+    if self._proxies != nil {
+      self._poller = Poller()
+      self._poller.add(listener, 0, READABLE)
+    }
   }
 
   /**
@@ -176,7 +211,9 @@ class Cluster {
       var client = nil
 
       catch {
-        client = self._acceptor.next()
+        client = self._poller == nil
+            ? self._acceptor.next()
+            : self._acceptor.take()
       } as error {
         if !self._running {
           break
@@ -187,14 +224,18 @@ class Cluster {
 
       self._collect()
 
-      # Nothing arrived within the interval. Round again, which is
-      # what gives close(), the stop channel and a trapped signal their
-      # turn.
-      if client == nil {
+      if client != nil {
+        self._admit(client)
         continue
       }
 
-      self._dispatch(client)
+      # Nothing arrived within the interval. Round again, which is
+      # what gives close(), the stop channel and a trapped signal their
+      # turn. With load balancers in front, the wait ends as soon as a
+      # connection or more of a header arrives.
+      if self._poller != nil {
+        self._wait_for_headers()
+      }
     }
 
     return self
@@ -210,6 +251,17 @@ class Cluster {
     var client = self._acceptor.wait_for_one()
 
     self._collect()
+
+    if self._is_proxied(client) {
+      catch {
+        proxy_protocol.read(client, _HEADER_WAIT * 1000)
+      } as error {
+        _drop(client)
+
+        return self
+      }
+    }
+
     self._dispatch(client)
 
     return self
@@ -228,6 +280,13 @@ class Cluster {
 
     self._listener.close()
     self._connections.close()
+
+    for token in self._waiting.keys() {
+      self._forget(token)
+      _drop(self._waiting[token].client)
+    }
+
+    self._waiting = {}
 
     for worker in self._workers {
       catch {
@@ -310,6 +369,146 @@ class Cluster {
     })
   }
 
+  # Whether a connection comes from a load balancer that sends the PROXY
+  # protocol.
+  _is_proxied(client) {
+    if self._proxies == nil {
+      return false
+    }
+
+    catch {
+      return self._proxies.contains(client.peer_address())
+    } as error {
+      # A client that has already gone is handed on, and its server
+      # finds out.
+      return false
+    }
+  }
+
+  # Hands a connection on, once its PROXY protocol header is there when
+  # it needs one.
+  _admit(client) {
+    if !self._is_proxied(client) {
+      self._dispatch(client)
+      return
+    }
+
+    var waiting = {
+      client,
+      reader: HeaderReader(client),
+      until: time() + _HEADER_WAIT,
+    }
+
+    catch {
+      client.set_non_blocking(true)
+    } as error {
+      _drop(client)
+      return
+    }
+
+    if self._step(waiting) {
+      return
+    }
+
+    self._token++
+
+    catch {
+      self._poller.add(client, self._token, READABLE)
+    } as error {
+      _drop(client)
+      return
+    }
+
+    self._waiting[self._token] = waiting
+  }
+
+  # Reads what has arrived of a PROXY protocol header. Returns whether
+  # the connection is done waiting, because it was handed on or closed.
+  _step(waiting) {
+    var header = nil
+
+    catch {
+      header = waiting.reader.step()
+    } as error {
+      _drop(waiting.client)
+      return true
+    }
+
+    if header == nil {
+      return false
+    }
+
+    catch {
+      waiting.client.set_non_blocking(false)
+    } as error {
+      _drop(waiting.client)
+      return true
+    }
+
+    self._dispatch(waiting.client)
+
+    return true
+  }
+
+  # Waits up to one round for a connection or more of a header, reads
+  # the headers that moved on, and closes the connections that are out
+  # of time.
+  _wait_for_headers() {
+    var events = []
+
+    catch {
+      events = self._poller.wait(_ROUND)
+    } as error {
+      return
+    }
+
+    for event in events {
+      var token = event[0]
+      var waiting = self._waiting.get(token, nil)
+
+      if token == 0 or waiting == nil {
+        continue
+      }
+
+      # The poller lets go of a socket before it is handed on or closed.
+      self._forget(token)
+
+      if self._step(waiting) {
+        self._waiting.remove(token)
+        continue
+      }
+
+      catch {
+        self._poller.add(waiting.client, token, READABLE)
+      } as error {
+        self._waiting.remove(token)
+        _drop(waiting.client)
+      }
+    }
+
+    var now = time()
+
+    for token in self._waiting.keys() {
+      var waiting = self._waiting[token]
+
+      if now >= waiting.until {
+        self._forget(token)
+        self._waiting.remove(token)
+        _drop(waiting.client)
+      }
+    }
+  }
+
+  # Stops watching a connection that is waiting for its header. It stays
+  # in the waiting list until the caller takes it out.
+  _forget(token) {
+    catch {
+      self._poller.remove(token)
+    } as error {
+      # Not being watched.
+    }
+  }
+
   _dispatch(client) {
     var peer = 'unknown'
 
@@ -369,6 +568,15 @@ class Cluster {
   }
 }
 
+# Closes a connection that can't be served.
+def _drop(client) {
+  catch {
+    client.close()
+  } as error {
+    # Already closed.
+  }
+}
+
 /**
  * Starts a pool without running the accept loop, so the address is
  * known before the first connection.
@@ -381,6 +589,7 @@ class Cluster {
  * | `min_workers` | as `workers` | How many workers start with the pool and stay. The rest start when they're needed and end when they're idle. |
  * | `refuse` | none | A function called with a socket and the reason it is being turned away, `busy` or `address`, to send the protocol's refusal before it closes |
  * | `max_per_address` | none | How many connections one IP address can have at once. It needs `refuse`. |
+ * | `proxy_protocol` | none | Addresses and ranges of load balancers, such as `['10.0.0.0/8']`, that send a PROXY protocol header first. See `net.proxy_protocol`. |
  * | `stop` | none | A channel. Once it's closed, `run()` returns. |
  *
  * @param function(0) build: Returns a worker's server.

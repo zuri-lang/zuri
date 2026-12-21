@@ -461,6 +461,7 @@ this:
 | `min_workers` | As `workers` | How many workers start with the pool and stay |
 | `refuse` | None | A function that tells a client why it's turned away |
 | `max_per_address` | None | How many connections one IP address can have at once. It needs `refuse`. |
+| `proxy_protocol` | None | Addresses and ranges of load balancers that send a PROXY protocol header first |
 | `stop` | None | A channel that stops the pool when it's closed |
 
 Every worker keeps a server of its own in memory. If the pool has to take
@@ -496,6 +497,66 @@ Use `cluster.start()` instead when you need the address before the first
 connection, or a different time limit. It returns a `Cluster`, whose `run()`
 accepts connections and whose `close(timeout)` takes the limit for each
 worker in milliseconds.
+
+### Behind a Load Balancer
+
+A load balancer that passes TCP connections on, such as HAProxy, the
+`stream` module of nginx or Amazon's Network Load Balancer, connects to your
+server itself. Every client then seems to come from the balancer's address,
+which breaks `max_per_address`, logs and anything else that goes by the
+address. With the PROXY protocol, the balancer starts each connection with a
+short header that gives the addresses of the connection it took. Version 1
+of the header is a line of text and version 2 is binary.
+
+List the balancers' addresses or ranges as `proxy_protocol`, and the pool
+reads the header of each connection from them before anything else:
+
+```zuri,ignore
+cluster.serve(my_server.build, {
+  host: '0.0.0.0',
+  port: 2222,
+  proxy_protocol: ['10.0.0.0/8'],
+})
+```
+
+`peer_address()` of the socket a worker gets is then the client's address,
+`local_address()` is the address the client connected to, and
+`proxy_address()` is the balancer's. `max_per_address` counts by the
+client's address too. Connections from other addresses are served as they
+are, so a client can't claim an address by sending a header of its own. A
+connection from a listed address that doesn't send a valid header within 5
+seconds is closed, without keeping the pool from accepting others meanwhile.
+A header with the `LOCAL` command, which balancers send for health checks,
+leaves the addresses as they are.
+
+`net.proxy_protocol` reads and writes the headers. `read(socket, timeout)`
+waits for one on a blocking socket, `HeaderReader` takes one in pieces on a
+socket in non-blocking mode, and `encode()` writes one, which is how a test
+can play the balancer. Either way, only the bytes of the header are taken
+off the socket, so what the client sends after it, such as the start of a
+TLS handshake, is still there:
+
+```zuri
+import net
+import net.proxy_protocol
+
+var client = net.SocketAddr.parse('203.0.113.7:51234')
+var server = net.SocketAddr.parse('10.0.0.5:443')
+var header = proxy_protocol.parse(proxy_protocol.encode(client, server, 1))
+
+echo header.source.to_string()
+echo header.length
+echo proxy_protocol.Networks(['10.0.0.0/8', 'fd00::/8']).contains('10.20.30.40')
+```
+
+```console
+203.0.113.7:51234
+43
+true
+```
+
+`http.serve()` takes the same `proxy_protocol` option. See
+[Running Behind a Proxy](ch15-00-http.md#running-behind-a-proxy).
 
 ## Above the Socket Layer
 

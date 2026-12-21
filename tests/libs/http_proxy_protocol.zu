@@ -1,0 +1,389 @@
+/**
+ * HTTP behind a load balancer that sends the PROXY protocol: the
+ * client's address in the header becomes the `remote_address` of every
+ * request on the connection, over plain connections and TLS, through
+ * `http.serve()`, `listen()` and `serve_connection()`. A listed address
+ * without a valid header is closed and reported, and other addresses
+ * are served as usual.
+ */
+
+import http
+import isolate
+import net
+import net.proxy_protocol
+import net.tls
+import os
+import .http_listen_app
+import .http_proxy_protocol_app
+
+var _passed = 0
+
+def check(label, actual, expected) {
+  if actual != expected {
+    raise Error('${label}: expected ${expected}, got ${actual}')
+  }
+
+  _passed++
+  echo '  [PASS] ${label}'
+}
+
+def request_for(path, keep) {
+  return 'GET ${path} HTTP/1.1\r\nHost: x\r\n${keep ? '' : 'Connection: close\r\n'}\r\n'
+}
+
+/**
+ * One end of a raw connection, keeping what a read brought in past the
+ * response being asked for.
+ */
+class Peer {
+  var socket
+  var held
+
+  @new(socket) {
+    self.socket = socket
+    self.held = bytes(0)
+  }
+
+  static dial(address) {
+    var socket = net.TcpStream()
+
+    socket.connect(address)
+    socket.set_read_timeout(10000)
+
+    return Peer(socket)
+  }
+
+  send(data) {
+    self.socket.write_all(data)
+  }
+
+  secure() {
+    var config = tls.TlsConfig()
+
+    config.set_insecure(true)
+    self.socket = tls.TlsStream.connect(self.socket, config, 'localhost')
+  }
+
+  # The body of the next response, or `closed` when the connection
+  # ends first.
+  body() {
+    while true {
+      var text = self.held.to_string()
+      var end = text.index_of('\r\n\r\n')
+
+      if end > -1 {
+        var length = 0
+
+        for line in text[0, end].split('\r\n') {
+          if line.lower().starts_with('content-length:') {
+            length = line.split(':')[1].trim().to_number()
+          }
+        }
+
+        if self.held.length() >= end + 4 + length {
+          var status = text[9, 12]
+          var body = self.held[end + 4, end + 4 + length].to_string()
+
+          self.held = self.held[end + 4 + length,]
+
+          return status == '200' ? body : '${status} ${body}'
+        }
+      }
+
+      var chunk = nil
+
+      catch {
+        chunk = self.socket.read(65536)
+      } as error {
+        return 'closed'
+      }
+
+      if chunk == nil or chunk.is_empty() {
+        return 'closed'
+      }
+
+      self.held.extend(chunk)
+    }
+  }
+
+  close() {
+    catch {
+      self.socket.close()
+    }
+  }
+}
+
+# Asks a server for `path` the way its own load balancer would, with a
+# header for a health check when it expects one.
+def ask(server, path) {
+  var peer = Peer.dial(server.address)
+
+  if server.proxied {
+    peer.send(proxy_protocol.encode(nil, nil))
+  }
+
+  if server.secure {
+    peer.secure()
+  }
+
+  peer.send(request_for(path, false))
+
+  var body = peer.body()
+
+  peer.close()
+
+  return body
+}
+
+def start(runner, settings, proxied) {
+  var channel = isolate.channel(2)
+
+  isolate.spawn(runner, channel, settings)
+
+  return {
+    address: channel.recv(20000),
+    channel,
+    proxied,
+    secure: settings.get('cert_chain', settings.get('cert', nil)) != nil,
+  }
+}
+
+def stop(server) {
+  check('the server stops', ask(server, '/quit'), 'bye')
+  check('and returns', server.channel.recv(20000), 'stopped')
+}
+
+var client = net.SocketAddr.parse('203.0.113.7:51234')
+var front = net.SocketAddr.parse('198.51.100.9:443')
+var header = proxy_protocol.encode(client, front, 1)
+
+echo 'http.serve() over plain connections'
+
+var plain = start(http_proxy_protocol_app.serve, {
+  port: 0,
+  workers: 1,
+  proxy_protocol: ['127.0.0.0/8'],
+}, true)
+
+var peer = Peer.dial(plain.address)
+
+peer.send(header)
+peer.send(request_for('/who', true))
+check('the client\'s address from version 1', peer.body(), '203.0.113.7:51234')
+peer.send(request_for('/who', true))
+check('for every request on the connection', peer.body(), '203.0.113.7:51234')
+peer.close()
+
+peer = Peer.dial(plain.address)
+
+var binary = proxy_protocol.encode(
+  net.SocketAddr.parse('[2001:db8::7]:40000'),
+  net.SocketAddr.parse('[2001:db8::1]:443'),
+)
+
+peer.send(binary[0, 14])
+os.sleep(0.2)
+peer.send(binary[14,])
+peer.send(request_for('/who', false))
+check('from version 2 in pieces', peer.body(), '[2001:db8::7]:40000')
+peer.close()
+
+peer = Peer.dial(plain.address)
+
+var own = peer.socket.local_address().to_string()
+
+peer.send(proxy_protocol.encode(nil, nil, 1))
+peer.send(request_for('/who', false))
+check('a header without addresses keeps the real one', peer.body(), own)
+peer.close()
+
+peer = Peer.dial(plain.address)
+peer.send(request_for('/who', false))
+check('a request without a header is closed', peer.body(), 'closed')
+peer.close()
+
+peer = Peer.dial(plain.address)
+peer.send('PROXY TCP4 1.2.3.4\r\n')
+check('so is a bad header', peer.body(), 'closed')
+peer.close()
+
+check(
+  'and both are reported',
+  ask(plain, '/errors'),
+  "the connection doesn't start with a PROXY protocol header | the PROXY protocol header is malformed",
+)
+stop(plain)
+
+echo 'http.serve() over TLS'
+
+var secure = start(http_proxy_protocol_app.serve, {
+  port: 0,
+  workers: 2,
+  proxy_protocol: ['127.0.0.1'],
+  cert_chain: http_listen_app.CERT,
+  private_key: http_listen_app.KEY,
+}, true)
+
+peer = Peer.dial(secure.address)
+peer.send(proxy_protocol.encode(client, front))
+peer.secure()
+peer.send(request_for('/who', true))
+check('the header comes before the handshake', peer.body(), '203.0.113.7:51234')
+peer.send(request_for('/who', false))
+check('and counts for the whole connection', peer.body(), '203.0.113.7:51234')
+peer.close()
+
+peer = Peer.dial(secure.address)
+peer.send(header[0, 20])
+os.sleep(0.2)
+peer.send(header[20,])
+peer.secure()
+peer.send(request_for('/who', false))
+check('in pieces as well', peer.body(), '203.0.113.7:51234')
+peer.close()
+
+peer = Peer.dial(secure.address)
+
+catch {
+  peer.secure()
+} as handshake
+
+check('a handshake without a header fails', handshake != nil, true)
+peer.close()
+stop(secure)
+
+echo 'addresses that aren\'t listed'
+
+var others = start(http_proxy_protocol_app.serve, {
+  port: 0,
+  workers: 1,
+  proxy_protocol: ['10.0.0.0/8'],
+}, false)
+
+peer = Peer.dial(others.address)
+own = peer.socket.local_address().to_string()
+peer.send(request_for('/who', false))
+check('are served as usual', peer.body(), own)
+peer.close()
+
+peer = Peer.dial(others.address)
+peer.send(header)
+peer.send(request_for('/who', false))
+check(
+  'and a header from them is a bad request',
+  peer.body().starts_with('400'),
+  true,
+)
+peer.close()
+stop(others)
+
+echo 'listen()'
+
+var listening = start(http_proxy_protocol_app.listen, {
+  proxy_protocol: ['127.0.0.1'],
+  cert: http_listen_app.CERT,
+  key: http_listen_app.KEY,
+}, true)
+
+peer = Peer.dial(listening.address)
+peer.send(header)
+peer.secure()
+peer.send(request_for('/who', false))
+check('reads the header from the field', peer.body(), '203.0.113.7:51234')
+peer.close()
+
+stop(listening)
+
+echo 'serve_connection()'
+
+var server = http.HttpServer(0, '127.0.0.1')
+var errors = []
+
+server.proxy_protocol = ['127.0.0.1']
+server.on_error(@(error, connection) {
+  errors.append(error.message)
+})
+server.get('/who', @(request, response) {
+  response.text(request.remote_address)
+})
+
+var listener = net.TcpStream()
+
+listener.bind('127.0.0.1:0')
+peer = Peer.dial(listener.local_address())
+peer.send(header)
+peer.send(request_for('/who', false))
+server.serve_connection(listener.accept())
+check('reads the header first', peer.body(), '203.0.113.7:51234')
+peer.close()
+
+server.use_tls(http_listen_app.CERT, http_listen_app.KEY)
+peer = Peer.dial(listener.local_address())
+peer.send(header)
+
+# The handshake needs the server, which is on this thread.
+var handshake_done = isolate.channel(1)
+
+isolate.spawn(
+  @(channel, socket) {
+    var config = tls.TlsConfig()
+
+    config.set_insecure(true)
+
+    var stream = tls.TlsStream.connect(socket, config, 'localhost')
+
+    stream.write_all(
+      'GET /who HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
+    )
+
+    var text = ''
+
+    while true {
+      var chunk = stream.read(4096)
+
+      if chunk == nil or chunk.is_empty() {
+        break
+      }
+
+      text += chunk.to_string()
+    }
+
+    channel.send(text.split('\r\n\r\n').last())
+  },
+  handshake_done,
+  peer.socket,
+)
+server.serve_connection(listener.accept())
+check(
+  'and then the TLS handshake',
+  handshake_done.recv(20000),
+  '203.0.113.7:51234',
+)
+peer.close()
+
+peer = Peer.dial(listener.local_address())
+peer.send('GET /who HTTP/1.1\r\n\r\n')
+server.serve_connection(listener.accept())
+check('a connection without a header is closed', peer.body(), 'closed')
+check(
+  'and reported',
+  errors.last(),
+  "the connection doesn't start with a PROXY protocol header",
+)
+peer.close()
+listener.close()
+
+catch {
+  http.serve(http_proxy_protocol_app.routes, {
+    port: 0,
+    proxy_protocol: ['10.0.0.0/8', 'nonsense'],
+  })
+} as error
+
+check(
+  'a bad list is refused before anything starts',
+  error.message,
+  "'nonsense' isn't an IP address or a range",
+)
+
+echo '${_passed} passed'

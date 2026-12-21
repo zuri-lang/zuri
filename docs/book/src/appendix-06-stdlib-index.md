@@ -284,6 +284,7 @@ class.
 | `net.ip` | Parsing, formatting and classifying IP addresses |
 | `net.addr` | `SocketAddrV4` and `SocketAddrV6` |
 | `net.poll` | Asking which of a set of sockets is ready |
+| `net.proxy_protocol` | Reading and writing the PROXY protocol header that load balancers send |
 
 ### `os`
 

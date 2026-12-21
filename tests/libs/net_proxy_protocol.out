@@ -1,0 +1,108 @@
+writing and reading headers
+  [PASS] version 1 is a line of text
+  [PASS] version 1 reads back
+  [PASS] the source
+  [PASS] the destination
+  [PASS] the length
+  [PASS] the header prints
+  [PASS] version 1 over IPv6
+  [PASS] version 2 by default
+  [PASS] version 2 for IPv4 is 28 bytes
+  [PASS] version 2 reads back
+  [PASS] its source
+  [PASS] its destination
+  [PASS] it isn't local
+  [PASS] version 2 for IPv6 is 52 bytes
+  [PASS] version 2 over IPv6
+  [PASS] UNKNOWN has no addresses
+  [PASS] nor prints any
+  [PASS] UNKNOWN ignores the rest of the line
+  [PASS] LOCAL is local
+  [PASS] LOCAL has no addresses
+  [PASS] the fields are read
+  [PASS] the first field
+  [PASS] the second field
+  [PASS] with the addresses
+  [PASS] a Unix socket gives no addresses
+reading no further than the header
+  [PASS] 43 bytes taken of 59
+  [PASS] 46 bytes taken of 62
+  [PASS] 104 bytes taken of 120
+  [PASS] 15 bytes taken of 31
+  [PASS] 32 bytes taken of 48
+  [PASS] 28 bytes taken of 44
+  [PASS] 52 bytes taken of 68
+  [PASS] 16 bytes taken of 32
+  [PASS] 47 bytes taken of 63
+  [PASS] the longest line of TCP6 is 104 bytes, under the limit of 107
+refusing what isn't a header
+  [PASS] an HTTP request
+  [PASS] an unknown protocol
+  [PASS] too few fields
+  [PASS] too many fields
+  [PASS] a line feed alone
+  [PASS] a carriage return inside
+  [PASS] a byte that isn't text
+  [PASS] a line without an end
+  [PASS] a port too high
+  [PASS] a port with a leading zero
+  [PASS] an address of the other family
+  [PASS] an address that isn't one
+  [PASS] version 1 in a binary header
+  [PASS] an unknown command
+  [PASS] an unknown family
+  [PASS] an unknown transport
+  [PASS] addresses cut short
+  [PASS] a broken field
+  [PASS] half a header isn't parsed
+writing what can't be a header
+  [PASS] one address
+  [PASS] two families
+  [PASS] version 3
+the networks to trust
+  [PASS] inside a range
+  [PASS] outside it
+  [PASS] a single address
+  [PASS] next to it
+  [PASS] an IPv6 range
+  [PASS] outside the IPv6 range
+  [PASS] IPv6 loopback
+  [PASS] a mapped IPv4 address
+  [PASS] a socket address
+  [PASS] an Ip
+  [PASS] nil
+  [PASS] the networks print
+  [PASS] everything
+  [PASS] a prefix that isn't on a byte
+  [PASS] just past it
+  [PASS] none
+  [PASS] none contain nothing
+  [PASS] nonsense is refused
+  [PASS] 10.0.0.0/33 is refused
+  [PASS] 10.0.0.0/x is refused
+  [PASS] fd00::/129 is refused
+  [PASS] 42 is refused
+reading off a socket
+  [PASS] nothing arrived yet
+  [PASS] a piece of it
+  [PASS] the reader prints
+  [PASS] the rest of it
+  [PASS] the peer is the client
+  [PASS] local is where it connected
+  [PASS] the balancer is kept
+  [PASS] what came after is still there
+  [PASS] a connection that closes early
+  [PASS] a client that speaks first
+  [PASS] read() waits for it
+  [PASS] and gives the socket its addresses
+  [PASS] and keeps the read timeout
+  [PASS] and leaves the rest
+  [PASS] read() gives up
+  [PASS] in time
+  [PASS] with the read timeout as it was
+  [PASS] and the addresses as they were
+  [PASS] without a balancer
+  [PASS] a health check is local
+  [PASS] and keeps the real peer
+  [PASS] with no balancer to tell apart
+101 passed

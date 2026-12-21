@@ -140,6 +140,9 @@ class Shutdown {
  */
 class TcpStream {
 
+  # The PROXY protocol header read from this stream, if one was.
+  var _proxied
+
   /**
    * Returns a new instance of a {TcpStream}.
    */
@@ -238,11 +241,48 @@ class TcpStream {
    * Returns the socket address of the remote peer this stream is
    * connected to.
    *
+   * Once a PROXY protocol header has been read from the stream, this is
+   * the client's address as the header gives it, and `proxy_address()`
+   * is the address the stream is really connected to.
+   *
    * @returns SocketAddr the peer's address
    * @throws Error if this instance is not a connected stream
    */
   peer_address() {
+    if self._proxied != nil and self._proxied.source != nil {
+      return self._proxied.source
+    }
+
     return SocketAddr.parse(_net_tcp.tcp_peer_address(self._ptr))
+  }
+
+  /**
+   * Returns the address of the load balancer or proxy that sent a PROXY
+   * protocol header on this stream, which is the peer the stream is
+   * connected to. See `net.proxy_protocol`.
+   *
+   * @returns ?SocketAddr the proxy's address, or `nil` if no header with
+   *    addresses was read
+   * @throws Error if this instance is not a connected stream
+   */
+  proxy_address() {
+    if self._proxied == nil or self._proxied.source == nil {
+      return nil
+    }
+
+    return SocketAddr.parse(_net_tcp.tcp_peer_address(self._ptr))
+  }
+
+  /**
+   * Takes the addresses of a PROXY protocol header read from this stream,
+   * for `peer_address()`, `local_address()` and `proxy_address()`.
+   * `net.proxy_protocol` calls this once it has read a header, and a
+   * program reading one some other way can too.
+   *
+   * @param ProxyHeader header
+   */
+  use_proxy_header(header) {
+    self._proxied = header
   }
 
   /**
@@ -253,11 +293,18 @@ class TcpStream {
    * This is particularly useful for discovering the actual port
    * chosen by the OS after binding to port `0`.
    *
+   * Once a PROXY protocol header has been read from the stream, this is
+   * the address the client connected to, as the header gives it.
+   *
    * @returns SocketAddr the local address
    * @throws Error if this instance is neither connected nor
    *    bound
    */
   local_address() {
+    if self._proxied != nil and self._proxied.destination != nil {
+      return self._proxied.destination
+    }
+
     return SocketAddr.parse(_net_tcp.tcp_local_address(self._ptr))
   }
 

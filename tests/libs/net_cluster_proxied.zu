@@ -1,0 +1,272 @@
+/**
+ * `net.cluster` behind a load balancer that sends the PROXY protocol:
+ * the worker's socket has the client's addresses, `max_per_address`
+ * counts by the client's address, a connection waiting for its header
+ * holds up nobody, a bad or missing header closes the connection, and
+ * other addresses are served as they are.
+ */
+
+import isolate
+import net
+import net.cluster
+import net.proxy_protocol
+import os
+import .net_cluster_proxied_app
+
+var _passed = 0
+
+def check(label, actual, expected) {
+  if actual != expected {
+    raise Error('${label}: expected ${expected}, got ${actual}')
+  }
+
+  _passed++
+  echo '  [PASS] ${label}'
+}
+
+def line_of(socket) {
+  var text = ''
+
+  socket.set_read_timeout(10000)
+
+  while !text.contains('\n') {
+    var chunk = nil
+
+    catch {
+      chunk = socket.read(256)
+    } as error {
+      return 'timed out'
+    }
+
+    if chunk == nil or chunk.is_empty() {
+      return text.is_empty() ? 'closed' : text
+    }
+
+    text += chunk.to_string()
+  }
+
+  return text.trim()
+}
+
+# The line with the balancer's port taken out, which changes each time.
+def told(socket) {
+  var line = line_of(socket)
+  var found = line.match('/, proxy 127\\.0\\.0\\.1:[0-9]+/')
+
+  return found == false ? line : line.replace(found[0], ', proxy 127.0.0.1')
+}
+
+def start(options) {
+  var channel = isolate.channel(4)
+  var stop = isolate.channel()
+  var settings = options.clone()
+
+  settings['stop'] = stop
+  isolate.spawn(net_cluster_proxied_app.run, channel, settings)
+
+  return { address: channel.recv(10000), stop, channel }
+}
+
+def finish(pool) {
+  pool.stop.close()
+  check('the pool closes', pool.channel.recv(20000), 'closed')
+}
+
+def dial(pool) {
+  var socket = net.TcpStream()
+
+  socket.connect(pool.address)
+
+  return socket
+}
+
+var client = net.SocketAddr.parse('203.0.113.7:51234')
+var front = net.SocketAddr.parse('198.51.100.9:22')
+
+var pool = start({
+  workers: 4,
+  proxy_protocol: ['127.0.0.1'],
+  refuse: net_cluster_proxied_app.refuse,
+  max_per_address: 1,
+})
+
+echo 'headers from the balancer'
+
+var first = dial(pool)
+var header = proxy_protocol.encode(client, front, 1)
+
+first.write_all(header[0, 9])
+os.sleep(0.2)
+first.write_all(header[9,])
+first.write_all('SSH-2.0-client')
+check(
+  'version 1 in pieces',
+  told(first),
+  'peer 203.0.113.7:51234, local 198.51.100.9:22, proxy 127.0.0.1, sent [SSH-2.0-client]',
+)
+first.close()
+
+var second = dial(pool)
+
+second.write_all(
+  proxy_protocol.encode(
+    net.SocketAddr.parse('[2001:db8::7]:40000'),
+    net.SocketAddr.parse('[2001:db8::1]:22'),
+  ),
+)
+check(
+  'version 2 over IPv6',
+  told(second),
+  'peer [2001:db8::7]:40000, local [2001:db8::1]:22, proxy 127.0.0.1, sent []',
+)
+second.close()
+
+var health = dial(pool)
+var real = health.local_address().to_string()
+
+health.write_all(proxy_protocol.encode(nil, nil))
+check(
+  'a health check keeps the real addresses',
+  told(health),
+  'peer ${real}, local ${pool.address}, proxy none, sent []',
+)
+health.close()
+
+echo 'waiting for headers'
+
+var slow = dial(pool)
+
+slow.write_all(header[0, 12])
+os.sleep(0.1)
+
+var quick = dial(pool)
+var asked = time()
+
+quick.write_all(
+  proxy_protocol.encode(net.SocketAddr.parse('203.0.113.9:1000'), front),
+)
+check(
+  'a slow header holds up nobody',
+  told(quick),
+  'peer 203.0.113.9:1000, local 198.51.100.9:22, proxy 127.0.0.1, sent []',
+)
+check('and the others are served at once', time() - asked < 2, true)
+quick.close()
+slow.write_all(header[12,])
+check(
+  'the slow one is served once it is there',
+  told(slow),
+  'peer 203.0.113.7:51234, local 198.51.100.9:22, proxy 127.0.0.1, sent []',
+)
+slow.close()
+
+var bad = dial(pool)
+
+bad.write_all('PROXY TCP4 1.2.3.4\r\n')
+check('a bad header closes the connection', line_of(bad), 'closed')
+bad.close()
+
+var speaking = dial(pool)
+
+speaking.write_all('SSH-2.0-client\r\n')
+check('so does a client that speaks first', line_of(speaking), 'closed')
+speaking.close()
+
+var silent = dial(pool)
+var waited = time()
+
+check('so does no header at all', line_of(silent), 'closed')
+waited = time() - waited
+check('after about 5 seconds', waited > 4 and waited < 9, true)
+silent.close()
+
+echo 'one address at a time'
+
+var holder = dial(pool)
+
+holder.write_all(proxy_protocol.encode(client, front))
+check(
+  'the first connection from a client',
+  told(holder).starts_with('peer 203.0.113.7:51234'),
+  true,
+)
+
+var again = dial(pool)
+
+again.write_all(
+  proxy_protocol.encode(net.SocketAddr.parse('203.0.113.7:51300'), front),
+)
+check('a second one from the same client', line_of(again), 'refused: address')
+again.close()
+
+var other = dial(pool)
+
+other.write_all(
+  proxy_protocol.encode(net.SocketAddr.parse('203.0.113.8:51300'), front),
+)
+check(
+  'one from another client through the same balancer',
+  told(other).starts_with('peer 203.0.113.8:51300'),
+  true,
+)
+other.close()
+holder.close()
+finish(pool)
+
+echo 'addresses that aren\'t listed'
+
+var plain = start({
+  workers: 1,
+  proxy_protocol: ['10.0.0.0/8', 'fd00::/8'],
+})
+var direct = dial(plain)
+
+direct.write_all(header)
+check(
+  'a header from anyone else reaches the server as it is',
+  line_of(direct).ends_with('proxy none, sent [${header.to_string()}]'),
+  true,
+)
+direct.close()
+finish(plain)
+
+echo 'one connection at a time'
+
+var stepped = cluster.start(net_cluster_proxied_app.build, {
+  workers: 1,
+  proxy_protocol: ['127.0.0.1'],
+})
+var one = net.TcpStream()
+
+one.connect(stepped.address())
+one.write_all(header)
+stepped.accept_one()
+check(
+  'accept_one() reads the header',
+  told(one),
+  'peer 203.0.113.7:51234, local 198.51.100.9:22, proxy 127.0.0.1, sent []',
+)
+one.close()
+
+var two = net.TcpStream()
+
+two.connect(stepped.address())
+two.write_all('HELLO\r\n')
+stepped.accept_one()
+check('and closes a connection without one', line_of(two), 'closed')
+two.close()
+stepped.close(5000)
+
+catch {
+  cluster.start(net_cluster_proxied_app.build, {
+    proxy_protocol: ['10.0.0.0/40'],
+  })
+} as error
+
+check(
+  'a bad range is refused at the start',
+  error.message,
+  "'10.0.0.0/40' has a prefix longer than 32 bits",
+)
+
+echo '${_passed} passed'

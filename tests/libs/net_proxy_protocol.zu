@@ -1,0 +1,548 @@
+/**
+ * `net.proxy_protocol`: headers of both versions written and read back,
+ * a header taken off a stream without reading past it, the fields of
+ * version 2, the headers that are refused, the networks to trust, and
+ * reading a header off a real socket, in pieces and with a time limit.
+ */
+
+import net
+import net.proxy_protocol
+import os
+
+var _passed = 0
+
+def check(label, actual, expected) {
+  if actual != expected {
+    raise Error('${label}: expected ${expected}, got ${actual}')
+  }
+
+  _passed++
+  echo '  [PASS] ${label}'
+}
+
+# The message of the error that `work` raises, or `nil`.
+def failure(work) {
+  catch {
+    work()
+  } as error {
+    return error.message
+  }
+
+  return nil
+}
+
+# Takes a header off `stream` as a server would, asking each time for
+# what `wanted()` allows, and returns how much of the stream that took.
+def taken(stream) {
+  var data = bytes(0)
+
+  while true {
+    var more = proxy_protocol.wanted(data)
+
+    if more == 0 {
+      return data.length()
+    }
+
+    if data.length() + more > stream.length() {
+      raise Error('the stream ended inside the header')
+    }
+
+    data.extend(stream[data.length(), data.length() + more])
+  }
+}
+
+def raw(list) {
+  return bytes(list)
+}
+
+var signature = raw([13, 10, 13, 10, 0, 13, 10, 81, 85, 73, 84, 10])
+var client = net.SocketAddr.parse('203.0.113.7:51234')
+var server = net.SocketAddr.parse('10.0.0.5:443')
+var client6 = net.SocketAddr.parse('[2001:db8::7]:40000')
+var server6 = net.SocketAddr.parse('[2001:db8::1]:443')
+
+echo 'writing and reading headers'
+
+var text = proxy_protocol.encode(client, server, 1)
+
+check(
+  'version 1 is a line of text',
+  text.to_string(),
+  'PROXY TCP4 203.0.113.7 10.0.0.5 51234 443\r\n',
+)
+
+var header = proxy_protocol.parse(text)
+
+check('version 1 reads back', header.version, 1)
+check('the source', header.source.to_string(), '203.0.113.7:51234')
+check('the destination', header.destination.to_string(), '10.0.0.5:443')
+check('the length', header.length, text.length())
+check(
+  'the header prints',
+  header.to_string(),
+  '<ProxyHeader v1 203.0.113.7:51234 -> 10.0.0.5:443>',
+)
+
+header = proxy_protocol.parse(proxy_protocol.encode(client6, server6, 1))
+check('version 1 over IPv6', header.source.to_string(), '[2001:db8::7]:40000')
+
+var binary = proxy_protocol.encode(client, server)
+
+check('version 2 by default', binary[0, 12] == signature, true)
+check('version 2 for IPv4 is 28 bytes', binary.length(), 28)
+header = proxy_protocol.parse(binary)
+check('version 2 reads back', header.version, 2)
+check('its source', header.source.to_string(), '203.0.113.7:51234')
+check('its destination', header.destination.to_string(), '10.0.0.5:443')
+check('it isn\'t local', header.is_local, false)
+
+binary = proxy_protocol.encode(client6, server6, 2)
+check('version 2 for IPv6 is 52 bytes', binary.length(), 52)
+header = proxy_protocol.parse(binary)
+check(
+  'version 2 over IPv6',
+  header.destination.to_string(),
+  '[2001:db8::1]:443',
+)
+
+header = proxy_protocol.parse(proxy_protocol.encode(nil, nil, 1))
+check('UNKNOWN has no addresses', header.source, nil)
+check(
+  'nor prints any',
+  header.to_string(),
+  '<ProxyHeader v1 without addresses>',
+)
+header = proxy_protocol.parse('PROXY UNKNOWN anything at all\r\n'.to_bytes())
+check('UNKNOWN ignores the rest of the line', header.destination, nil)
+
+header = proxy_protocol.parse(proxy_protocol.encode(nil, nil))
+check('LOCAL is local', header.is_local, true)
+check('LOCAL has no addresses', header.source, nil)
+
+# A header of version 2 with the ALPN and authority fields after the
+# addresses of IPv4.
+var fielded = signature.clone()
+
+fielded.extend(raw([33, 17, 0, 12 + 5 + 14]))
+fielded.extend(raw([192, 0, 2, 1, 192, 0, 2, 2, 0, 80, 1, 187]))
+fielded.extend(raw([1, 0, 2]))
+fielded.extend('h2'.to_bytes())
+fielded.extend(raw([2, 0, 11]))
+fielded.extend('example.com'.to_bytes())
+header = proxy_protocol.parse(fielded)
+check('the fields are read', header.fields.length(), 2)
+check(
+  'the first field',
+  '${header.fields[0][0]} ${header.fields[0][1].to_string()}',
+  '1 h2',
+)
+check(
+  'the second field',
+  '${header.fields[1][0]} ${header.fields[1][1].to_string()}',
+  '2 example.com',
+)
+check('with the addresses', header.source.to_string(), '192.0.2.1:80')
+
+# Addresses of Unix sockets are left out.
+var unix = signature.clone()
+
+unix.extend(raw([33, 49, 0, 216]))
+unix.extend(bytes(216))
+header = proxy_protocol.parse(unix)
+check('a Unix socket gives no addresses', header.source, nil)
+
+echo 'reading no further than the header'
+
+var after = 'GET / HTTP/1.1\r\n'.to_bytes()
+
+for sample in [
+  proxy_protocol.encode(client, server, 1),
+  proxy_protocol.encode(client6, server6, 1),
+  proxy_protocol.encode(
+    net.SocketAddr.parse('[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535'),
+    net.SocketAddr.parse('[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535'),
+    1,
+  ),
+  proxy_protocol.encode(nil, nil, 1),
+  'PROXY TCP4 1.2.3.4 5.6.7.8 1 2\r\n'.to_bytes(),
+  proxy_protocol.encode(client, server, 2),
+  proxy_protocol.encode(client6, server6, 2),
+  proxy_protocol.encode(nil, nil, 2),
+  fielded,
+] {
+  var stream = sample.clone()
+
+  stream.extend(after)
+  check(
+    '${sample.length()} bytes taken of ${stream.length()}',
+    taken(stream),
+    sample.length(),
+  )
+}
+
+check(
+  'the longest line of TCP6 is 104 bytes, under the limit of 107',
+  proxy_protocol
+      .encode(
+        net.SocketAddr.parse('[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535'),
+        net.SocketAddr.parse('[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535'),
+        1,
+      )
+      .length(),
+  104,
+)
+
+echo 'refusing what isn\'t a header'
+
+def refused(label, data, expected) {
+  var message = failure(@() {
+    var at = 0
+
+    # As a server reads it, so an error shows as soon as it's clear.
+    while at < data.length() {
+      var more = proxy_protocol.wanted(data[0, at])
+
+      if more == 0 {
+        break
+      }
+
+      at = (at + more).min(data.length())
+    }
+
+    proxy_protocol.parse(data[0, at])
+  })
+
+  check(label, message, expected)
+}
+
+refused(
+  'an HTTP request',
+  'GET / HTTP/1.1\r\n\r\n'.to_bytes(),
+  "the connection doesn't start with a PROXY protocol header",
+)
+refused(
+  'an unknown protocol',
+  'PROXY UDP4 1.2.3.4 5.6.7.8 1 2\r\n'.to_bytes(),
+  'the PROXY protocol header has an unknown protocol',
+)
+refused(
+  'too few fields',
+  'PROXY TCP4 1.2.3.4\r\n'.to_bytes(),
+  'the PROXY protocol header is malformed',
+)
+refused(
+  'too many fields',
+  'PROXY TCP4 1.2.3.4 5.6.7.8 1 2 3\r\n'.to_bytes(),
+  'the PROXY protocol header has too many fields',
+)
+refused(
+  'a line feed alone',
+  'PROXY TCP4 1.2.3.4 5.6.7.8 1 2\n'.to_bytes(),
+  'the PROXY protocol header is malformed',
+)
+refused(
+  'a carriage return inside',
+  'PROXY TCP4 1.2.3.4\r 5.6.7.8 1 2\r\n'.to_bytes(),
+  'the PROXY protocol header is malformed',
+)
+refused(
+  'a byte that isn\'t text',
+  'PROXY TCP4 1.2.3.4\t5.6.7.8 1 2\r\n'.to_bytes(),
+  'the PROXY protocol header has a byte that is not text',
+)
+refused(
+  'a line without an end',
+  ('PROXY UNKNOWN ' + 'x' * 120).to_bytes(),
+  'the PROXY protocol header is too long',
+)
+refused(
+  'a port too high',
+  'PROXY TCP4 1.2.3.4 5.6.7.8 70000 2\r\n'.to_bytes(),
+  'the PROXY protocol header has an invalid port',
+)
+refused(
+  'a port with a leading zero',
+  'PROXY TCP4 1.2.3.4 5.6.7.8 080 2\r\n'.to_bytes(),
+  'the PROXY protocol header has an invalid port',
+)
+refused(
+  'an address of the other family',
+  'PROXY TCP4 ::1 ::2 1 2\r\n'.to_bytes(),
+  'the PROXY protocol header has an address of the wrong family',
+)
+refused(
+  'an address that isn\'t one',
+  'PROXY TCP4 1.2.3 5.6.7.8 1 2\r\n'.to_bytes(),
+  'the PROXY protocol header has an invalid address',
+)
+
+def binary_with(second, third, length, body) {
+  var data = signature.clone()
+
+  data.extend(raw([second, third, 0, length]))
+  data.extend(body)
+
+  return data
+}
+
+refused(
+  'version 1 in a binary header',
+  binary_with(17, 17, 12, bytes(12)),
+  'the PROXY protocol header has version 1, not 2',
+)
+refused(
+  'an unknown command',
+  binary_with(34, 17, 12, bytes(12)),
+  'the PROXY protocol header has an unknown command',
+)
+refused(
+  'an unknown family',
+  binary_with(33, 65, 12, bytes(12)),
+  'the PROXY protocol header has an unknown kind of address',
+)
+refused(
+  'an unknown transport',
+  binary_with(33, 19, 12, bytes(12)),
+  'the PROXY protocol header has an unknown kind of address',
+)
+refused(
+  'addresses cut short',
+  binary_with(33, 17, 4, bytes(4)),
+  'the PROXY protocol header is too short',
+)
+refused(
+  'a broken field',
+  binary_with(33, 17, 15, bytes([0] * 12 + [1, 0, 9])),
+  'the PROXY protocol header has a broken field',
+)
+check(
+  'half a header isn\'t parsed',
+  failure(@() {
+    proxy_protocol.parse(text[0, 20])
+  }),
+  'the PROXY protocol header is incomplete',
+)
+
+echo 'writing what can\'t be a header'
+
+check(
+  'one address',
+  failure(@() {
+    proxy_protocol.encode(client, nil)
+  }),
+  'a header has both addresses or neither',
+)
+check(
+  'two families',
+  failure(@() {
+    proxy_protocol.encode(client, server6)
+  }),
+  'both addresses of a header are of the same family',
+)
+check(
+  'version 3',
+  failure(@() {
+    proxy_protocol.encode(client, server, 3)
+  }),
+  'the PROXY protocol has versions 1 and 2',
+)
+
+echo 'the networks to trust'
+
+var networks = proxy_protocol.Networks([
+  '10.0.0.0/8',
+  '192.168.1.4',
+  'fd00::/8',
+  '::1',
+])
+
+check('inside a range', networks.contains('10.200.3.4'), true)
+check('outside it', networks.contains('11.0.0.1'), false)
+check('a single address', networks.contains('192.168.1.4'), true)
+check('next to it', networks.contains('192.168.1.5'), false)
+check('an IPv6 range', networks.contains('fd12:3456::1'), true)
+check('outside the IPv6 range', networks.contains('fe80::1'), false)
+check('IPv6 loopback', networks.contains('::1'), true)
+check('a mapped IPv4 address', networks.contains('::ffff:10.1.2.3'), true)
+check(
+  'a socket address',
+  networks.contains(net.SocketAddr.parse('10.9.9.9:22')),
+  true,
+)
+check('an Ip', networks.contains(net.Ip.parse('10.1.1.1')), true)
+check('nil', networks.contains(nil), false)
+check('the networks print', networks.to_string(), '<Networks 4>')
+check(
+  'everything',
+  proxy_protocol.Networks(['0.0.0.0/0']).contains('8.8.8.8'),
+  true,
+)
+check(
+  'a prefix that isn\'t on a byte',
+  proxy_protocol.Networks(['172.16.0.0/12']).contains('172.31.255.255'),
+  true,
+)
+check(
+  'just past it',
+  proxy_protocol.Networks(['172.16.0.0/12']).contains('172.32.0.0'),
+  false,
+)
+check('none', proxy_protocol.Networks([]).is_empty(), true)
+check(
+  'none contain nothing',
+  proxy_protocol.Networks([]).contains('10.0.0.1'),
+  false,
+)
+
+for item in ['nonsense', '10.0.0.0/33', '10.0.0.0/x', 'fd00::/129', 42] {
+  check(
+    '${item} is refused',
+    failure(@() {
+          proxy_protocol.Networks([item])
+        }) !=
+        nil,
+    true,
+  )
+}
+
+echo 'reading off a socket'
+
+var listener = net.TcpStream()
+
+listener.bind('127.0.0.1:0')
+
+def pair() {
+  var outside = net.TcpStream()
+
+  outside.connect(listener.local_address())
+
+  var inside = listener.accept()
+
+  return [outside, inside]
+}
+
+def settle() {
+  os.sleep(0.05)
+}
+
+var ends = pair()
+var balancer = ends[0]
+var accepted = ends[1]
+var real_peer = accepted.peer_address().to_string()
+
+accepted.set_non_blocking(true)
+
+var reader = proxy_protocol.HeaderReader(accepted)
+
+check('nothing arrived yet', reader.step(), nil)
+
+var sent = proxy_protocol.encode(client, server, 1)
+
+balancer.write_all(sent[0, 7])
+settle()
+check('a piece of it', reader.step(), nil)
+check('the reader prints', reader.to_string(), '<HeaderReader 7 bytes>')
+balancer.write_all(sent[7,])
+balancer.write_all('hello')
+settle()
+header = reader.step()
+check('the rest of it', header.source.to_string(), '203.0.113.7:51234')
+check(
+  'the peer is the client',
+  accepted.peer_address().to_string(),
+  '203.0.113.7:51234',
+)
+check(
+  'local is where it connected',
+  accepted.local_address().to_string(),
+  '10.0.0.5:443',
+)
+check('the balancer is kept', accepted.proxy_address().to_string(), real_peer)
+accepted.set_non_blocking(false)
+check('what came after is still there', accepted.read(5).to_string(), 'hello')
+balancer.close()
+accepted.close()
+
+ends = pair()
+ends[1].set_non_blocking(true)
+reader = proxy_protocol.HeaderReader(ends[1])
+ends[0].write_all('PROXY TCP4')
+ends[0].close()
+settle()
+check(
+  'a connection that closes early',
+  failure(@() {
+    reader.step()
+  }),
+  'the connection closed before its PROXY protocol header was complete',
+)
+ends[1].close()
+
+ends = pair()
+ends[1].set_non_blocking(true)
+reader = proxy_protocol.HeaderReader(ends[1])
+ends[0].write_all('SSH-2.0-OpenSSH_9.6\r\n')
+settle()
+check(
+  'a client that speaks first',
+  failure(@() {
+    reader.step()
+  }),
+  "the connection doesn't start with a PROXY protocol header",
+)
+ends[0].close()
+ends[1].close()
+
+ends = pair()
+ends[1].set_read_timeout(4000)
+ends[0].write_all(proxy_protocol.encode(client6, server6))
+ends[0].write_all('next')
+header = proxy_protocol.read(ends[1], 2000)
+check('read() waits for it', header.source.to_string(), '[2001:db8::7]:40000')
+check(
+  'and gives the socket its addresses',
+  ends[1].peer_address().to_string(),
+  '[2001:db8::7]:40000',
+)
+check('and keeps the read timeout', ends[1].get_read_timeout(), 4000)
+check('and leaves the rest', ends[1].read(4).to_string(), 'next')
+ends[0].close()
+ends[1].close()
+
+ends = pair()
+real_peer = ends[1].peer_address().to_string()
+ends[1].set_read_timeout(4000)
+
+var started = time()
+var message = failure(@() {
+  proxy_protocol.read(ends[1], 200)
+})
+
+check(
+  'read() gives up',
+  message.starts_with('the PROXY protocol header did not arrive in 200 ms'),
+  true,
+)
+check('in time', time() - started < 2, true)
+check('with the read timeout as it was', ends[1].get_read_timeout(), 4000)
+check(
+  'and the addresses as they were',
+  ends[1].peer_address().to_string(),
+  real_peer,
+)
+check('without a balancer', ends[1].proxy_address(), nil)
+ends[0].close()
+ends[1].close()
+
+ends = pair()
+real_peer = ends[1].peer_address().to_string()
+ends[0].write_all(proxy_protocol.encode(nil, nil))
+header = proxy_protocol.read(ends[1], 2000)
+check('a health check is local', header.is_local, true)
+check('and keeps the real peer', ends[1].peer_address().to_string(), real_peer)
+check('with no balancer to tell apart', ends[1].proxy_address(), nil)
+ends[0].close()
+ends[1].close()
+listener.close()
+
+echo '${_passed} passed'

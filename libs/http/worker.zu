@@ -28,6 +28,7 @@ import .transfer
 import isolate
 import _isolate
 import net
+import net.proxy_protocol { Networks }
 import os
 
 # How long a worker waits for one of its own connections to become
@@ -502,8 +503,11 @@ def _admit_waiting(loop, connections) {
  *    `on_ready`, `max_connections` (stop after serving that many),
  *    `transfers` (16 by default), `max_waiting_transfers` (as many as
  *    `transfers` by default), `cert_chain`, `private_key`, and any
- *    `HttpServer` field to apply to every worker
+ *    `HttpServer` field to apply to every worker, such as
+ *    `proxy_protocol`
  * @throws HttpError if the socket can't be bound
+ * @throws ValueError if `proxy_protocol` lists something that isn't an
+ *    address or a range
  * @throws IsolateError if `setup` raises an error in a worker, with the
  *    worker's own stack trace
  */
@@ -540,6 +544,9 @@ def serve(setup, options: ?dict) {
       'max_waiting_transfers must be a whole number from 1: ${queued}',
     )
   }
+
+  # Each worker reads the list again, so a mistake in it shows here.
+  Networks(settings.get('proxy_protocol', []))
 
   var listener = net.TcpStream()
 

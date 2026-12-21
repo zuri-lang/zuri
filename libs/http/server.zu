@@ -29,6 +29,7 @@ import .transfer
 import .util
 
 import net
+import net.proxy_protocol { Networks }
 import net.tls
 
 # How long `listen()` waits for something to do before looking again,
@@ -253,6 +254,18 @@ class HttpServer {
   var trusted_proxies = []
 
   /**
+   * The addresses and ranges of load balancers, such as `10.0.0.0/8`,
+   * that start each connection with a PROXY protocol header. The header
+   * is read before TLS and HTTP, and the client's address in it becomes
+   * the `remote_address` of every request on the connection. Other
+   * addresses connect as usual. See `net.proxy_protocol`.
+   *
+   * Set it before the server starts. `serve()` takes it as an option.
+   * @type list
+   */
+  var proxy_protocol = []
+
+  /**
    * The listening socket, once `listen()` has bound it.
    * @type ?TcpStream
    */
@@ -268,6 +281,7 @@ class HttpServer {
 
   var _router
   var _middleware = []
+  var _proxy_networks
   var _listening = false
   var _acceptor
   var _tls_config
@@ -1164,6 +1178,7 @@ class HttpServer {
         tls_config: self._tls_config,
         read_timeout: self.read_timeout,
         write_timeout: self.write_timeout,
+        proxied: self._is_proxied(client),
       })
     } as handshake_error
 
@@ -1200,6 +1215,7 @@ class HttpServer {
         tls_config: self._tls_config,
         read_timeout: self.read_timeout,
         write_timeout: self.write_timeout,
+        proxied: self._is_proxied(client),
       })
     } as error {
       catch {
@@ -1208,6 +1224,25 @@ class HttpServer {
       self._report(error, nil)
 
       return nil
+    }
+  }
+
+  # Whether a connection comes from a load balancer that sends a PROXY
+  # protocol header.
+  _is_proxied(client) {
+    if self.proxy_protocol == nil or self.proxy_protocol.is_empty() {
+      return false
+    }
+
+    if self._proxy_networks == nil {
+      self._proxy_networks = Networks(self.proxy_protocol)
+    }
+
+    catch {
+      return self._proxy_networks.contains(client.peer_address())
+    } as error {
+      # A client that has already gone fails later, where it's reported.
+      return false
     }
   }
 
