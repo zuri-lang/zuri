@@ -198,6 +198,51 @@ def exercise(db) {
 
   db.exec_script('drop table portable_posts')
   db.exec_script('drop table portable_authors')
+
+  numbering(db)
+}
+
+# Rows that come with IDs of their own, as when a table is copied from
+# another database, and then rows that don't.
+def numbering(db) {
+  db.schema.drop_table('portable_numbers', { if_exists: true })
+  db.schema.create_table('portable_numbers', @(table) {
+    table.id()
+    table.string('name')
+  })
+
+  # An empty table is left as it is.
+  db.schema.reset_identity('portable_numbers')
+  assert db.insert('portable_numbers', { name: 'first' }, nil) == 1
+
+  db.insert_many('portable_numbers', [
+    { id: 7, name: 'seven' },
+    { id: 9, name: 'nine' },
+  ])
+  db.schema.reset_identity('portable_numbers')
+  assert db.insert('portable_numbers', { name: 'tenth' }, nil) == 10
+
+  # The counter doesn't move back to the IDs of deleted rows.
+  db.delete('portable_numbers', {
+    id: [9, 10],
+  })
+  db.schema.reset_identity('portable_numbers')
+  assert db.insert('portable_numbers', { name: 'later' }, nil) == 11
+
+  # Inside a transaction, like the rest of a copy.
+  db.transaction(@(transaction) {
+    transaction.insert('portable_numbers', { id: 20, name: 'copied' }, nil)
+    transaction.schema.reset_identity('portable_numbers')
+  }, nil)
+  assert db.insert('portable_numbers', { name: 'after' }, nil) == 21
+
+  catch {
+    db.schema.reset_identity('portable_nothing')
+  } as error
+
+  assert typeof(error) == 'QueryError'
+
+  db.schema.drop_table('portable_numbers')
 }
 
 # The one thing the engines genuinely spell differently. An

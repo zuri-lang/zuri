@@ -338,6 +338,29 @@ class Schema {
     })
   }
 
+  /**
+   * Moves the counter that numbers the rows of `table` past the largest
+   * number in it.
+   *
+   * Call it after inserting rows with IDs of their own, for example when
+   * copying a table from another database. PostgreSQL doesn't move the
+   * counter of an `id()` column then, so the next row without an ID
+   * would get one that's taken. SQLite, MySQL and MariaDB move it as the
+   * rows go in, and there this does nothing.
+   *
+   * A counter never moves back, so an ID that a deleted row had isn't
+   * given out again, and an empty table is left as it is. Columns made
+   * with `serial` in SQL count as well.
+   *
+   * @param string table
+   * @throws QueryError if the table doesn't exist.
+   */
+  reset_identity(table: string) {
+    self._change(@(ddl) {
+      ddl.reset_identity(self._connection, table)
+    })
+  }
+
   # Runs a change in the caller's transaction, or as a change of its
   # own when there is none.
   _change(body) {
