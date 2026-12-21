@@ -136,7 +136,7 @@ class TlsConfig {
    * store.
    *
    * @param string pem: One or more PEM-encoded CA certificates
-   * @throws Error if none of the certificates in `pem` could be
+   * @throws Error if `pem` holds no certificate, or one that can't be
    *    parsed
    */
   add_ca_pem(pem) {

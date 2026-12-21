@@ -486,6 +486,19 @@ pub(crate) fn parse_cert_chain_pem(pem: &str) -> Result<Vec<CertificateDer<'stat
   Ok(certs)
 }
 
+/// Checks that every certificate in `pem` can go into a root store, as
+/// `build_root_store()` needs them when the first connection is made.
+pub(crate) fn check_ca_pem(pem: &str, module: &str) -> Result<(), String> {
+  let certs = parse_cert_chain_pem(pem)?;
+  let (_, invalid) = RootCertStore::empty().add_parsable_certificates(certs);
+  if invalid > 0 {
+    return Err(format!(
+      "{module}: {invalid} certificate(s) in a custom CA bundle could not be parsed"
+    ));
+  }
+  Ok(())
+}
+
 pub(crate) fn parse_private_key_pem(pem: &str) -> Result<PrivateKeyDer<'static>, String> {
   let mut reader = pem.as_bytes();
   rustls_pemfile::private_key(&mut reader)
@@ -811,6 +824,7 @@ fn tls_config_add_ca_pem(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_method_arg_type!(ctx, 1, ArgType::String);
 
   let pem = ctx.args[1].as_str().to_string();
+  check_ca_pem(&pem, "tls")?;
   with_config_at(ctx, 0, |config| {
     config.extra_ca_pems.push(pem);
     config.invalidate();

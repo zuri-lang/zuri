@@ -20,7 +20,7 @@ use crate::builtins::enforce::{
   ArgType, enforce_method_arg_count, enforce_method_arg_type, enforce_method_arg_type_any_of,
 };
 use crate::enforce_arg_count;
-use crate::modules::net_tls::{parse_cert_chain_pem, parse_private_key_pem};
+use crate::modules::net_tls::{check_ca_pem, parse_cert_chain_pem, parse_private_key_pem};
 use crate::modules::tls_roots::RootStoreMode;
 use crate::modules::{BuiltinModuleDef, native, optional_number};
 use crate::vm::object::ZuriContext;
@@ -739,6 +739,7 @@ fn dtls_config_add_ca_pem(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_method_arg_type!(ctx, 1, ArgType::String);
 
   let pem = ctx.args[1].as_str().to_string();
+  check_ca_pem(&pem, "dtls")?;
   with_dtls_config(ctx, |config| {
     config.extra_ca_pems.push(pem);
     Ok(Value::nil())

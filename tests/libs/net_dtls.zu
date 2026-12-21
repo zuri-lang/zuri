@@ -158,6 +158,29 @@ assert reply3 == 'subject:CN=test-client',
     'server must see and report the client certificate subject'
 ok('mutual DTLS: server verifies and reads the client certificate')
 
+# ---------------------------------------------------------------------------
+# A certificate authority that can't be read is refused when it's added
+# ---------------------------------------------------------------------------
+for text in [
+  'not a certificate',
+  '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n',
+  ca_cert + '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n',
+] {
+  var refused = nil
+
+  catch {
+    dtls.DtlsConfig().add_ca_pem(text)
+  } as problem {
+    refused = problem.message
+  }
+
+  assert refused != nil,
+      'add_ca_pem must refuse text without a readable certificate'
+}
+
+dtls.DtlsConfig().add_ca_pem(ca_cert + ca_cert)
+ok('add_ca_pem refuses text without a readable certificate')
+
 # ===========================================================================
 # Final summary
 # ===========================================================================
