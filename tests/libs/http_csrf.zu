@@ -102,6 +102,40 @@ def cookie_of(response) {
   return semicolon > -1 ? header[0, semicolon] : header
 }
 
+# The `Set-Cookie` header for the cookie `name`, or `nil`.
+def set_cookie_of(response, name) {
+  for header in response.cookie_headers() {
+    if header.starts_with(name + '=') {
+      return header
+    }
+  }
+
+  return nil
+}
+
+# The `name=value` pair that a response sets for the cookie `name`, or
+# `nil`.
+def pair_of(response, name) {
+  var header = set_cookie_of(response, name)
+
+  if header == nil {
+    return nil
+  }
+
+  var semicolon = header.index_of(';')
+
+  return semicolon > -1 ? header[0, semicolon] : header
+}
+
+# Whether a response tells the browser to drop the cookie `name`.
+def drops(response, name) {
+  var header = set_cookie_of(response, name)
+
+  return header != nil and
+      header.starts_with(name + '=;') and
+      header.contains('Max-Age=0')
+}
+
 echo '═══════════════════════════════════════════════════════'
 echo '  http.csrf module: test suite'
 echo '═══════════════════════════════════════════════════════'
@@ -637,25 +671,116 @@ var joining = send(
     request.session().set('account', 'ada')
   },
 )
-var session_cookie = cookie_of(joining.response)
+var session_cookie = pair_of(joining.response, 'zuri_session')
 var both = '${session_cookie}; ${visitor.cookie}'
 
 assert joining.reached, 'a sign-in carries the token of a visitor'
-assert session_cookie != nil and !session_cookie.starts_with('_csrf='),
-    'and starts a session'
+assert session_cookie != nil, 'and starts a session'
+assert drops(joining.response, '_csrf'),
+    'and the visitor cookie goes, since the session holds the tokens now'
 assert !posts(visiting, both, visitor.tokens[0]),
-    'a visitor token is refused once the session exists'
+    'a visitor token is refused once the visitor is signed in'
+assert !posts(visiting, session_cookie, visitor.tokens[0]),
+    'with or without the visitor cookie'
 
-var member = open_form(visiting, both)
+var member = open_form(visiting, session_cookie)
 
-assert member.response.cookie_headers().length() <= 1 and
-    (member.cookie == nil or !member.cookie.starts_with('_csrf=')),
+assert member.response.cookie_headers().is_empty(),
     'a signed-in page gives no visitor cookie'
-assert posts(visiting, both, member.tokens[0]),
+assert posts(visiting, session_cookie, member.tokens[0]),
     "and the session's token is accepted"
 assert !posts(visiting, visitor.cookie, member.tokens[0]),
     "the session's token is refused without the session"
-ok('once a session exists, only its token is accepted')
+ok('once a visitor signs in, only the session token is accepted')
+
+# A step before sign-in stores something, and so starts a session.
+var shopper = open_form(visiting, nil)
+var starting = send(
+  visiting,
+  'POST',
+  '/basket',
+  {
+    Cookie: shopper.cookie,
+    'X-CSRF-Token': shopper.tokens[0],
+    'Sec-Fetch-Site': 'same-origin',
+  },
+  @(request, response) {
+    request.session().set('basket', ['tea'])
+  },
+)
+var basket = pair_of(starting.response, 'zuri_session')
+
+assert starting.reached and basket != nil,
+    'a visitor can start a session with their token'
+assert drops(starting.response, '_csrf'),
+    'and the session takes over from the visitor cookie'
+
+for token in shopper.tokens {
+  assert posts(visiting, basket, token),
+      'the tokens of the forms they had open keep working'
+  assert posts(visiting, '${basket}; ${shopper.cookie}', token),
+      'also while the browser still sends the visitor cookie'
+}
+
+var later = open_form(visiting, basket)
+
+assert posts(visiting, basket, later.tokens[0]) and
+    later.response.cookie_headers().is_empty(),
+    'and new pages get tokens of the same session'
+
+var stranger_basket = pair_of(
+  send(
+    visiting,
+    'POST',
+    '/basket',
+    {
+      Cookie: stranger.cookie,
+      'X-CSRF-Token': stranger.tokens[0],
+      'Sec-Fetch-Site': 'same-origin',
+    },
+    @(request, response) {
+      request.session().set('basket', ['milk'])
+    },
+  )
+      .response,
+  'zuri_session',
+)
+
+assert !posts(visiting, stranger_basket, shopper.tokens[0]),
+    "a session takes over only its own visitor's tokens"
+
+var paying = send(
+  visiting,
+  'POST',
+  '/login',
+  { Cookie: basket, 'X-CSRF-Token': later.tokens[0] },
+  @(request, response) {
+    request.session().regenerate()
+    request.session().set('account', 'ada')
+  },
+)
+var paid = pair_of(paying.response, 'zuri_session')
+
+assert paying.reached and paid != nil, 'signing in from that session works'
+assert !posts(visiting, paid, shopper.tokens[0]) and
+    !posts(visiting, paid, later.tokens[0]),
+    'and ends every token from before'
+ok('a session that starts before sign-in keeps the visitor tokens')
+
+var both_ways = []
+var mixed = send(visiting, 'GET', '/form', nil, @(request, response) {
+  both_ways.append(request.csrf_token())
+  request.session().set('seen', true)
+  both_ways.append(request.csrf_token())
+})
+var mixed_session = pair_of(mixed.response, 'zuri_session')
+
+assert set_cookie_of(mixed.response, '_csrf') == nil,
+    'a visitor whose session starts on the same page gets no visitor cookie'
+assert posts(visiting, mixed_session, both_ways[0]) and
+    posts(visiting, mixed_session, both_ways[1]),
+    'and the tokens from before and after the session started both work'
+ok('a page that starts a session can hand out tokens on either side')
 
 var sessionless = [
   http.csrf({ tokens: true, secret: 'only tokens, and no sessions' }),

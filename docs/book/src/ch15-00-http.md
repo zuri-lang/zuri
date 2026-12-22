@@ -2539,16 +2539,19 @@ server.use(
 
 Pages call `csrf_token()` as before. A request whose session has an
 identifier is held to the session's token, and any other request to the
-token of its cookie. So the token on a sign-in form works for the sign-in
-itself, and stops working once the session exists, the same way it does
-after `regenerate()`. An attacker who plants a cookie on a visitor can't
-carry a token they know into that visitor's session. This also works
+token of its cookie. When a session starts on a visitor's request, because
+the first step of a sign-in or a shopping basket stores something, it takes
+the visitor's tokens over, so the forms they have open keep working.
+`regenerate()` ends them, as it ends any session's tokens. So the token on
+a sign-in form works for the sign-in itself and stops working once the
+visitor is signed in, and an attacker who plants a cookie on a visitor
+can't carry a token they know into that visitor's account. This also works
 without `http.session()`, for an application that has no sessions at all.
 
-The cookie lasts until the browser closes, and is `HttpOnly` and
-`SameSite=Lax`. Over HTTPS, give it a name that starts with `__Host-` and
-set `secure`, so that no other site on the same domain can set it for your
-visitors. Every worker needs the same secret.
+The cookie lasts until the browser closes or a session takes the tokens
+over, and is `HttpOnly` and `SameSite=Lax`. Over HTTPS, give it a name that
+starts with `__Host-` and set `secure`, so that no other site on the same
+domain can set it for your visitors. Every worker needs the same secret.
 
 ### Exemptions
 
