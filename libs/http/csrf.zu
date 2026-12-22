@@ -93,6 +93,38 @@
  *
  * A page that never calls `csrf_token()` doesn't start a session.
  *
+ * ### Visitors without a session
+ *
+ * A token kept in the session means that every visitor who opens a form,
+ * such as a sign-in page, gets a session written to the store. With a
+ * `secret`, a request that has no session gets a token tied to a random
+ * identifier in a cookie of its own instead. The token is that
+ * identifier signed with the secret, so nothing is stored:
+ *
+ * ```zuri,ignore
+ * server.use(http.session({ secret: env.require('SESSION_SECRET') }))
+ * server.use(
+ *   http.csrf({
+ *     tokens: true,
+ *     secret: env.require('CSRF_SECRET'),
+ *     cookie: '__Host-csrf',
+ *     secure: true,
+ *   }),
+ * )
+ * ```
+ *
+ * A request whose session has an identifier is held to the session's
+ * token, and any other request to its cookie's. So a token issued
+ * before sign-in stops working once the session exists, as it does
+ * after `regenerate()`, and a cookie planted on a visitor can't carry a
+ * token the attacker knows into their session. This works without
+ * `http.session()` too, for an application without sessions.
+ *
+ * The cookie lasts until the browser closes, and is `HttpOnly` and
+ * `SameSite=Lax`. Over HTTPS, give it a name that starts with `__Host-`
+ * and set `secure`, so that no other site on the same domain can set it.
+ * Every worker must be given the same secret.
+ *
  * ### Options
  *
  * | Option | Default | Meaning |
@@ -100,6 +132,9 @@
  * | `origins` | `[]` | other origins trusted to send requests that change something, such as `'https://app.example.com'` |
  * | `exempt` | `nil` | a list of path prefixes, or a function that takes the request and returns `true`, for requests the check skips |
  * | `tokens` | `false` | whether to require a token from the session as well |
+ * | `secret` | `nil` | text or bytes that signs the tokens of requests without a session, so that issuing one stores nothing |
+ * | `cookie` | `'_csrf'` | the cookie that holds the identifier those tokens are tied to |
+ * | `secure` | `false` | whether that cookie is only sent over HTTPS |
  * | `field` | `'_csrf'` | the form field a token is read from |
  * | `header` | `'X-CSRF-Token'` | the header a token is read from |
  * | `on_reject` | `nil` | a function of `(request, response, reason)` that writes the response to a refused request |
@@ -125,13 +160,15 @@
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
-import .errors { HttpError }
+import .cookies { Cookie }
+import .errors { HttpError, ProtocolError }
 import .session.store { storage_key }
 import .status
 import .util
 
 import base64
 import crypto
+import hash
 
 /**
  * Raised for a `csrf()` option that isn't one, or holds a value it
@@ -156,6 +193,9 @@ var _DEFAULTS = {
   origins: [],
   exempt: nil,
   tokens: false,
+  secret: nil,
+  cookie: '_csrf',
+  secure: false,
   field: '_csrf',
   header: 'X-CSRF-Token',
   on_reject: nil,
@@ -163,6 +203,10 @@ var _DEFAULTS = {
 
 # Where the token is kept in the session.
 var _SESSION_KEY = '_csrf'
+
+# Where a request notes the identifier of a visitor it issued a token
+# to, for the cookie that goes out once the rest of the chain has run.
+var _ISSUED = '_csrf_visitor'
 
 # The size of the token's secret, in bytes, and the length of a masked
 # copy: the pad and the masked secret together, in base64url without
@@ -175,7 +219,13 @@ var _MASKED_LENGTH = 86
  * sets out.
  *
  * The middleware also makes `request.csrf_token()` available to every
- * handler after it, for a server that has `tokens` on.
+ * handler after it, for a server that has `tokens` on. With a `secret`,
+ * it sets the cookie of a visitor who was given a token, once the
+ * handler has run.
+ *
+ * @note A response that has started being sent can't carry that
+ *    cookie, and the tokens on it are then refused like any other
+ *    without their cookie. Issue a token before you start streaming.
  *
  * @param ?dict options: see the table in the module description
  * @returns function(3)
@@ -195,7 +245,17 @@ def csrf(options: ?dict) {
       return
     }
 
-    next()
+    catch {
+      next()
+    } as error
+
+    guard.give_cookie(request, response)
+
+    # The cookie goes out either way, and then the failure carries on to
+    # whoever handles it.
+    if error {
+      raise error
+    }
   }
 }
 
@@ -212,7 +272,7 @@ class _Guard {
   }
 
   # A masked copy of the session's token, which is created on first
-  # use.
+  # use, or of a visitor's.
   token(request) {
     if !self._config.tokens {
       raise CsrfError(
@@ -220,7 +280,32 @@ class _Guard {
       )
     }
 
+    if self._for_visitor(request) {
+      return _mask(self._visitor_secret(self._visitor_id(request, true)))
+    }
+
     return _mask(self._secret(self._session(request), true))
+  }
+
+  # Sets the cookie of a visitor who was given a token during this
+  # request, and says that the page depended on it.
+  give_cookie(request, response) {
+    var noted = request.context.get(_ISSUED, nil)
+
+    if noted == nil or response.is_committed() {
+      return
+    }
+
+    _vary(response)
+
+    if noted.is_new {
+      response.set_cookie(self._config.cookie, noted.id, {
+        path: '/',
+        http_only: true,
+        same_site: 'Lax',
+        secure: self._config.secure,
+      })
+    }
   }
 
   # Why `request` is refused, or `nil` when it may go on.
@@ -332,7 +417,16 @@ class _Guard {
       return 'missing token'
     }
 
-    var secret = self._secret(self._session(request), false)
+    var secret = nil
+
+    if self._for_visitor(request) {
+      var id = self._visitor_id(request, false)
+
+      secret = id == nil ? nil : self._visitor_secret(id)
+    } else {
+      secret = self._secret(self._session(request), false)
+    }
+
     var presented = _unmask(given)
 
     if secret == nil or presented == nil {
@@ -340,6 +434,61 @@ class _Guard {
     }
 
     return util.secure_equals(presented, secret) ? nil : 'invalid token'
+  }
+
+  # Whether `request` is held to a visitor's token: there's a secret to
+  # sign it with, and no session with an identifier.
+  _for_visitor(request) {
+    if self._config.secret == nil {
+      return false
+    }
+
+    var current = request.context.get('session', nil)
+
+    return current == nil or current.id() == nil
+  }
+
+  # The identifier in a visitor's cookie, or `nil` without a usable one.
+  # With `create`, which only issuing a token does, a visitor without
+  # one gets a new identifier, and the request notes it for
+  # `give_cookie()`.
+  _visitor_id(request, create) {
+    var noted = request.context.get(_ISSUED, nil)
+
+    if noted != nil {
+      return noted.id
+    }
+
+    var presented = request.cookies.get(self._config.cookie, nil)
+    var id = _is_visitor_id(presented) ? presented : nil
+
+    if !create {
+      return id
+    }
+
+    var is_new = id == nil
+
+    if is_new {
+      var source = crypto.random_bytes(_SECRET_BYTES)
+
+      id = _encode(source)
+      source.dispose()
+    }
+
+    request.context[_ISSUED] = { id, is_new }
+
+    return id
+  }
+
+  # The secret behind a visitor's tokens, which only this server can
+  # work out from their identifier.
+  _visitor_secret(id) {
+    var digest = hash.hmac_sha256(self._config.secret, 'csrf ' + id, true)
+    var secret = _encode(digest)
+
+    digest.dispose()
+
+    return secret
   }
 
   _session(request) {
@@ -446,6 +595,35 @@ def _configure(options) {
     raise CsrfError('tokens has to be true or false')
   }
 
+  var secret = config.secret
+
+  if secret != nil {
+    if (!is_string(secret) and !is_bytes(secret)) or secret.length() == 0 {
+      raise CsrfError('secret has to be text or bytes, and not empty')
+    }
+
+    if !config.tokens {
+      raise CsrfError('secret signs tokens, so it needs tokens: true')
+    }
+  }
+
+  var cookie = config.cookie
+
+  if !_is_cookie_name(cookie) {
+    raise CsrfError("cookie has to be the name of a cookie, such as '_csrf'")
+  }
+
+  if !is_bool(config.secure) {
+    raise CsrfError('secure has to be true or false')
+  }
+
+  if !config.secure and
+      (cookie.starts_with('__Host-') or cookie.starts_with('__Secure-')) {
+    raise CsrfError(
+      "browsers only keep a cookie named '${cookie}' with secure: true",
+    )
+  }
+
   for name in ['field', 'header'] {
     var value = config[name]
 
@@ -536,6 +714,65 @@ def _with_port(authority, default_port) {
   }
 
   return authority
+}
+
+# Whether `value` can be the name of a cookie, as a response would
+# judge it when the cookie is set.
+def _is_cookie_name(value) {
+  if !is_string(value) {
+    return false
+  }
+
+  catch {
+    Cookie(value, '', nil)
+  } as error
+
+  if error {
+    if !instance_of(error, ProtocolError) {
+      raise error
+    }
+
+    return false
+  }
+
+  return true
+}
+
+# Whether `value` is an identifier this module could have given a
+# visitor: 32 bytes in base64url, written the way `_encode()` writes
+# them.
+def _is_visitor_id(value) {
+  if !is_string(value) or value.length() != 43 {
+    return false
+  }
+
+  var raw = _decode(value)
+
+  if raw == nil {
+    return false
+  }
+
+  var fits = raw.length() == _SECRET_BYTES and _encode(raw) == value
+
+  raw.dispose()
+
+  return fits
+}
+
+# The answer depended on the cookie, so a shared cache must not hand it
+# to the next visitor.
+def _vary(response) {
+  for value in response.headers.get_all('vary') {
+    for part in value.split(',') {
+      var name = part.trim().lower()
+
+      if name == 'cookie' or name == '*' {
+        return
+      }
+    }
+  }
+
+  response.headers.add('Vary', 'Cookie')
 }
 
 # Whether the body is a form, which is where a token can come from

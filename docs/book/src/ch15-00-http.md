@@ -2517,6 +2517,39 @@ already know.
 A page that never calls `csrf_token()` doesn't start a session, so pages
 without forms cost nothing.
 
+### Visitors Without a Session
+
+A token kept in the session means that everyone who opens a form, such as
+your sign-in page, gets a session written to your store, even if they never
+sign in. Give `csrf()` a `secret`, and a request without a session gets a
+token tied to a random identifier in a cookie of its own instead. The token
+is that identifier signed with the secret, so nothing is stored:
+
+```zuri,ignore
+server.use(http.session({ secret: env.require('SESSION_SECRET') }))
+server.use(
+  http.csrf({
+    tokens: true,
+    secret: env.require('CSRF_SECRET'),
+    cookie: '__Host-csrf',
+    secure: true,
+  }),
+)
+```
+
+Pages call `csrf_token()` as before. A request whose session has an
+identifier is held to the session's token, and any other request to the
+token of its cookie. So the token on a sign-in form works for the sign-in
+itself, and stops working once the session exists, the same way it does
+after `regenerate()`. An attacker who plants a cookie on a visitor can't
+carry a token they know into that visitor's session. This also works
+without `http.session()`, for an application that has no sessions at all.
+
+The cookie lasts until the browser closes, and is `HttpOnly` and
+`SameSite=Lax`. Over HTTPS, give it a name that starts with `__Host-` and
+set `secure`, so that no other site on the same domain can set it for your
+visitors. Every worker needs the same secret.
+
 ### Exemptions
 
 Some requests arrive from other sites by design, such as a payment
@@ -2564,7 +2597,7 @@ these:
 | --- | --- |
 | `'cross-origin'` | The browser said the request came from another origin |
 | `'missing token'` | `tokens` is on and the request carried no token |
-| `'invalid token'` | The token wasn't one this session issued, or the session has ended |
+| `'invalid token'` | The token wasn't one this session issued, or the session has ended, or a visitor's token didn't match their cookie |
 
 ### Behind a Proxy, and with CORS
 
@@ -2590,6 +2623,9 @@ server.use(http.csrf({ origins: ['https://app.example.com'] }))
 | `origins` | `[]` | Other origins allowed to send requests that change something, written as `scheme://host` or `scheme://host:port` |
 | `exempt` | `nil` | Path prefixes, or a function of the request, for requests to skip |
 | `tokens` | `false` | Whether to require a token from the session as well |
+| `secret` | `nil` | Text or bytes that signs the tokens of requests without a session, so that issuing one stores nothing |
+| `cookie` | `'_csrf'` | The cookie that holds the identifier those tokens are tied to |
+| `secure` | `false` | Whether that cookie is only sent over HTTPS |
 | `field` | `'_csrf'` | The form field a token is read from |
 | `header` | `'X-CSRF-Token'` | The header a token is read from |
 | `on_reject` | `nil` | A function of `(request, response, reason)` that writes the response to a refused request |
