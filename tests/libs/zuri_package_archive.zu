@@ -202,7 +202,7 @@ describe('pack', @{
     expect(caught).to_be_instance_of(ArchiveError)
     expect(caught.code).to_equal('bad_archive')
     expect(caught.message).to_contain('more than the 5 allowed')
-    expect(caught.message).to_contain('the largest are index.zu (19 bytes)')
+    expect(caught.message).to_contain('The largest are index.zu (19 bytes)')
     expect(caught.limit).to_equal(5)
     expect(caught.size).to_be_greater_than(5)
     expect(caught.largest[0]).to_equal({ path: 'index.zu', size: 19 })

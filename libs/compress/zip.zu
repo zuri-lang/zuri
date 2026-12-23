@@ -25,15 +25,16 @@
  * ## Large archives
  *
  * Archives and files of more than 4 GB and archives with more than 65,535
- * files need the ZIP64 format. It's used for those automatically, and
+ * files need the ZIP64 format. It is used for those automatically, and
  * detected when an archive is read.
  *
- * Files are written and extracted in pieces, so they don't have to fit into
- * memory. `ZipArchive.read()` is the exception: it returns the contents of all
- * files at once. Use `ZipArchive.entries()` for large archives.
+ * Files are written and extracted in pieces, so they do not have to fit
+ * into memory. `ZipArchive.read()` is the exception: it returns the
+ * contents of all files at once. Use `ZipArchive.entries()` for large
+ * archives.
  *
- * `ZipWriter` hands an archive to a function while it's made, for example to
- * send it over a network without saving it first.
+ * `ZipWriter` passes an archive to a function in pieces while it is written,
+ * for example to send it over a network without saving it first.
  *
  * @copyright 2022, Richard Ore and The Zuri Contributors
  */
@@ -90,7 +91,7 @@ var ZIP_DEFLATE = 8
  */
 var ZIP_BZIP2 = 12
 
-# The version of the format that a program needs to know.
+# The version of the format that a program needs to extract an entry.
 var _Z_DEFAULT_VERSION = 20
 var _Z_64_VERSION = 45
 
@@ -120,7 +121,7 @@ var _IS_UTF8 = 0x0800
 var _EXTRA_64 = 0x0001
 var _EXTRA_TIME = 0x5455
 
-# The part of a Unix mode that tells what kind of file it is.
+# The bits of a Unix mode that give the type of file.
 var _KIND = 0xF000
 var _REGULAR = 0x8000
 var _LINK = 0xA000
@@ -139,7 +140,7 @@ var _LARGE = 0xf0000000
 var _LATEST = 0x7fffffff
 
 /**
- * Error thrown when a ZIP archive is damaged, or isn't a ZIP archive.
+ * Error thrown when a ZIP archive is damaged, or is not a ZIP archive.
  */
 class ZipCorruptedError < Error {}
 
@@ -262,7 +263,7 @@ class ZipItem {
   var error
 
   /**
-   * The decompressed value of the zip item. It's `nil` for the items
+   * The decompressed value of the zip item. It is `nil` for the items
    * of `ZipArchive.entries()`, which read their content from the
    * archive with `read()` and `each()`.
    * @type bytes
@@ -325,8 +326,8 @@ class ZipItem {
    *
    * @returns bytes
    * @throws ZipCorruptedError if the content is damaged
-   * @throws Error if it's encrypted or compressed with a method that
-   *    isn't supported
+   * @throws Error if it is encrypted or compressed with a method that
+   *    is not supported
    */
   read() {
     if self.data != nil {
@@ -344,13 +345,13 @@ class ZipItem {
 
   /**
    * Calls a function with each piece of the content, so that a large
-   * file doesn't have to fit into memory.
+   * file does not have to fit into memory.
    *
    * @param function(1) callback: receives bytes
    * @throws ZipCorruptedError if the content is damaged, which is only
    *    known after the last piece in most cases
-   * @throws Error if it's encrypted or compressed with a method that
-   *    isn't supported
+   * @throws Error if it is encrypted or compressed with a method that
+   *    is not supported
    */
   each(callback: function) {
     if self.data != nil {
@@ -628,7 +629,7 @@ class ZipFile {
 }
 
 /**
- * Writes a ZIP archive in pieces, for example while it's sent to a browser.
+ * Writes a ZIP archive in pieces, for example while it is sent to a browser.
  *
  * ```zuri
  * import compress.zip
@@ -672,7 +673,7 @@ class ZipWriter {
    * @param ?number level: the compression level. `ZIP_DEFLATE` has the
    *    levels from 0 to 9, and 6 is its default. `ZIP_BZIP2` has the ones
    *    from 1 to 9, and 9 is its default.
-   * @param ?bool use_zip_64: whether to use ZIP64 even if it isn't
+   * @param ?bool use_zip_64: whether to use ZIP64 even if it is not
    *    necessary. Default value is `false`.
    * @constructor
    */
@@ -827,8 +828,8 @@ class ZipWriter {
    * - `mtime`: the time of the last change, in seconds since the Unix
    *   epoch. The default is now.
    * - `mode`: the permissions. The default is `0c644`.
-   * - `size`: the size of the content, if it's known. It decides about
-   *   the use of ZIP64, which a few old programs can't read. Without
+   * - `size`: the size of the content, if it is known. It determines
+   *   whether ZIP64 is used, which a few old programs cannot read. Without
    *   a size, ZIP64 is used because the file could become large.
    *
    * The dictionary returned by `file.stats()` has all of them.
@@ -1058,7 +1059,7 @@ class ZipArchive {
    * @param ?number compression_method: Default value is
    *    `ZIP_DEFLATE`
    * @param ?bool use_zip_64: whether to create a ZIP64 archive even if
-   *    that isn't necessary. Default value is `false`.
+   *    that is not necessary. Default value is `false`.
    * @constructor
    */
   @new(path: string, compression_method: ?number, use_zip_64: ?bool) {
@@ -1191,7 +1192,7 @@ class ZipArchive {
    * Links to files are added as files, and links to directories are left
    * out, as is the archive itself.
    *
-   * - If `file_blacklist` isn't empty, every file whose path from `base`
+   * - If `file_blacklist` is not empty, every file whose path from `base`
    *   matches an entry in it is skipped.
    * - If `ext_blacklist` isn't empty, every file whose extension
    *   matches an entry in it is skipped.
@@ -1265,13 +1266,13 @@ class ZipArchive {
 
   /**
    * Reads the zip file and returns a ZipFile describing its contents,
-   * with the `data` of every file. An item that can't be read has an
+   * with the `data` of every file. An item that cannot be read has an
    * `error` instead.
    *
    * Everything is in memory at once. Use `entries()` for large archives.
    *
    * @returns ZipFile
-   * @throws ZipCorruptedError if it isn't a zip file
+   * @throws ZipCorruptedError if it is not a zip file
    */
   read() {
     var zip_file = self.entries()
@@ -1295,7 +1296,7 @@ class ZipArchive {
    * it to a file with `export()`.
    *
    * @returns ZipFile
-   * @throws ZipCorruptedError if it isn't a zip file
+   * @throws ZipCorruptedError if it is not a zip file
    */
   entries() {
     var handle = file(self._file, 'rb')
@@ -1551,7 +1552,7 @@ def _find_end(handle, size) {
  * @param ?string destination: Default value is `os.cwd()`.
  * @param ?bool is_zip64: has no effect, because ZIP64 is detected.
  * @returns bool
- * @throws ZipCorruptedError if it isn't a zip file
+ * @throws ZipCorruptedError if it is not a zip file
  */
 def extract(file: string, destination: ?string, is_zip64: ?bool) {
   return ZipArchive(file).entries().export(destination)
@@ -1571,7 +1572,7 @@ def extract(file: string, destination: ?string, is_zip64: ?bool) {
  * @param ?number compression_method: Default value is
  *    `ZIP_DEFLATE`
  * @param ?bool use_zip64: whether to create a ZIP64 archive even if that
- *    isn't necessary. Default value is `false`.
+ *    is not necessary. Default value is `false`.
  * @returns bool
  */
 def compress(

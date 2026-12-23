@@ -363,7 +363,7 @@ class Model {
    * leaves out every column still nil, so the database's default fills
    * it, then reads those columns back, so the record holds what was
    * stored. A record already saved writes only the columns that
-   * changed, and nothing at all when none did.
+   * changed, and nothing when none did.
    *
    * A record held in a `belongs_to` association sets the column
    * referring to it. When the column was changed instead, it keeps its

@@ -9,24 +9,24 @@
  */
 
 /**
- * Raised when an archive, a package name or a `project.toml` doesn't
+ * Raised when an archive, a package name or a `project.toml` does not
  * meet the rules for a published package.
  *
- * `code` names the kind of problem and doesn't change between versions
+ * `code` names the kind of problem and does not change between versions
  * of Zuri, while the message can. A registry can send it back to the
  * client as it is, which is what Nyssa does:
  *
  * | Code | Meaning |
  * | --- | --- |
- * | `bad_archive` | The archive is damaged, over a limit, or holds an entry that isn't safe to unpack |
+ * | `bad_archive` | The archive is damaged, over a limit, or holds an entry that is not safe to unpack |
  * | `too_large` | The archive is larger than the registry accepts |
- * | `checksum_mismatch` | The archive doesn't match the checksum it was sent with |
- * | `bad_manifest` | `project.toml` is missing, isn't valid TOML, or says something invalid |
+ * | `checksum_mismatch` | The archive does not match the checksum it was sent with |
+ * | `bad_manifest` | `project.toml` is missing, is not valid TOML, or has an invalid value |
  * | `bad_name` | The package name breaks the naming rules |
- * | `bad_version` | The version isn't a valid semantic version |
- * | `missing_description` | `project.toml` doesn't describe the package |
+ * | `bad_version` | The version is not a valid semantic version |
+ * | `missing_description` | `project.toml` does not describe the package |
  * | `metadata_mismatch` | The name or version sent with an upload differs from `project.toml` |
- * | `unpublishable_dependency` | A git or path dependency, which a published package can't have |
+ * | `unpublishable_dependency` | A git or path dependency, which a published package cannot have |
  * | `bad_package` | Any other problem, for a `PackageError` raised without a code |
  */
 class PackageError < Error {
@@ -52,7 +52,8 @@ class PackageError < Error {
 }
 
 /**
- * Raised for an archive that can't be packed or won't be unpacked.
+ * Raised for an archive that cannot be packed, or that is not safe to
+ * unpack.
  */
 class ArchiveError < PackageError {
   /**
@@ -103,8 +104,8 @@ class ArchiveError < PackageError {
 }
 
 /**
- * Raised for a `project.toml` that can't be read, or that says
- * something a project can't say.
+ * Raised for a `project.toml` that cannot be read, or that has a value
+ * that a project cannot have.
  */
 class ManifestError < PackageError {
   /**
@@ -118,7 +119,7 @@ class ManifestError < PackageError {
 }
 
 /**
- * Raised for a name that a package can't have.
+ * Raised for a name that a package cannot have.
  */
 class PackageNameError < PackageError {
   /**

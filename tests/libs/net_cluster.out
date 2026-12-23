@@ -16,5 +16,5 @@ once they were idle: <Cluster 1 workers>
 active at the end: 0
 the worker left serves the next client: true, <Cluster 1 workers>
 stopped with 1 connection left
-close() waited as long as it was told to: true
+close() waited for its timeout: true
 serve() returned

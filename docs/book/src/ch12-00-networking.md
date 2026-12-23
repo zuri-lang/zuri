@@ -301,12 +301,12 @@ A `TlsStream` has the same methods for reading and writing as a `TcpStream`,
 so code written for one works with the other.
 
 On the client side, `tls.TlsStream.connect(socket, config, hostname)`
-performs the handshake and verifies the server's certificate. Certificate
-authorities that the operating system trusts are trusted, including ones that
-your company has added. A machine without any, such as a minimal container,
-uses the list that Zuri comes with. `config.add_ca_pem()` adds another
-certificate authority, and `config.set_root_store('bundled')` ignores the ones
-of the operating system.
+performs the handshake and verifies the server's certificate. The
+certificate authorities in the operating system's trust store are used,
+including any that your company has added. On a machine that has none, such
+as a minimal container, Zuri uses the list it comes with.
+`config.add_ca_pem()` adds another certificate authority, and
+`config.set_root_store('bundled')` uses only Zuri's list.
 
 `config.require_client_cert(true)` turns on mutual TLS. Once the handshake
 has finished, `peer_certificate()` returns the other side's certificate.
@@ -419,8 +419,9 @@ built on any of these can already be stopped with Ctrl+C.
 
 ### Serving Many Connections at Once
 
-A loop that serves each connection before it accepts the next has one client
-at a time. For a protocol where clients stay connected, such as FTP or SSH,
+A loop that serves each connection before it accepts the next one can only
+serve one client at a time. For a protocol where clients stay connected,
+such as FTP or SSH,
 `net.cluster` puts a pool of isolates behind one listening socket. The main
 isolate accepts the connections, and each worker serves one of them until it
 ends:
@@ -459,15 +460,16 @@ this:
 | `port` | `0` | The port to listen on, where `0` means any free one |
 | `workers` | `4` | How many connections are served at once |
 | `min_workers` | As `workers` | How many workers start with the pool and stay |
-| `refuse` | None | A function that tells a client why it's turned away |
+| `refuse` | None | A function that writes the reply to a client that is turned away |
 | `max_per_address` | None | How many connections one IP address can have at once. It needs `refuse`. |
 | `proxy_protocol` | None | Addresses and ranges of load balancers that send a PROXY protocol header first |
 | `stop` | None | A channel that stops the pool when it's closed |
 
-Every worker keeps a server of its own in memory. If the pool has to take
+Each worker keeps a server of its own in memory. If the pool has to take
 many clients now and then but is usually quiet, set `min_workers` to a small
-number. Another worker then starts when a client needs one, and the extra
-ones end once the pool has managed without them for about 10 seconds.
+number. Another worker then starts when a client needs one. Every 10
+seconds, the workers beyond the most that were busy at once in that time
+stop.
 
 `refuse` is called with the socket and either `busy`, when all the workers
 have a client, or `address`, when this client's address has reached
@@ -501,10 +503,11 @@ worker in milliseconds.
 ### Behind a Load Balancer
 
 A load balancer that passes TCP connections on, such as HAProxy, the
-`stream` module of nginx or Amazon's Network Load Balancer, connects to your
-server itself. Every client then seems to come from the balancer's address,
-which breaks `max_per_address`, logs and anything else that goes by the
-address. With the PROXY protocol, the balancer starts each connection with a
+`stream` module of nginx or Amazon's Network Load Balancer, opens its own
+connection to your server. Each client then appears to connect from the
+balancer's address, so `max_per_address`, logs and anything else that uses
+the client's address get the wrong one. With the PROXY protocol, the
+balancer starts each connection with a
 short header that gives the addresses of the connection it took. Version 1
 of the header is a line of text and version 2 is binary.
 
@@ -530,11 +533,11 @@ A header with the `LOCAL` command, which balancers send for health checks,
 leaves the addresses as they are.
 
 `net.proxy_protocol` reads and writes the headers. `read(socket, timeout)`
-waits for one on a blocking socket, `HeaderReader` takes one in pieces on a
-socket in non-blocking mode, and `encode()` writes one, which is how a test
-can play the balancer. Either way, only the bytes of the header are taken
-off the socket, so what the client sends after it, such as the start of a
-TLS handshake, is still there:
+waits for a header on a blocking socket, and `HeaderReader` reads one in
+pieces from a socket in non-blocking mode. Both take only the bytes of the
+header off the socket, so what the client sends after it, such as the start
+of a TLS handshake, is left for the server to read. `encode()` writes a
+header, so a test can send one the way a balancer would:
 
 ```zuri
 import net

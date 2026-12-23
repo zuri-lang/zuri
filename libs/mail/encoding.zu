@@ -352,10 +352,10 @@ def decode_quoted_printable(text) {
  * valid in the character set becomes U+FFFD, the replacement character,
  * and so does a byte left over at the end of UTF-16.
  *
- * Pass `true` for _strict_ to raise an error for text that can't be
+ * Pass `true` for _strict_ to raise an error for text that cannot be
  * decoded without loss. An unknown character set then raises one, and
- * so does a byte sequence that isn't valid in the character set: bytes
- * that aren't UTF-8, a byte above 127 in US-ASCII, and an odd number of
+ * so does a byte sequence that is not valid in the character set: bytes
+ * that are not UTF-8, a byte above 127 in US-ASCII, and an odd number of
  * bytes or a lone surrogate in UTF-16. Every byte has a meaning in the
  * ISO 8859 sets and in windows-1252.
  *
@@ -378,10 +378,10 @@ def decode_quoted_printable(text) {
  *
  * @param string|bytes raw
  * @param ?string charset: `utf-8` if it isn't given
- * @param ?bool strict: `false` if it isn't given
+ * @param ?bool strict: `false` if it is not given
  * @returns string
  * @throws MessageError when _strict_ is `true` and the character set is
- *    unknown, or the bytes aren't valid in it.
+ *    unknown, or the bytes are not valid in it.
  */
 def decode_text(raw, charset: ?string, strict: ?bool) {
   var data = _raw_bytes(raw)

@@ -7,7 +7,7 @@
  * You can parse a page, walk through it, query it with CSS selectors,
  * change it, and write it out again. Nothing here fetches anything over
  * the network or runs any scripts. The content of a `<script>` element
- * is just text. The same tree also holds XML documents, as described in
+ * is kept as text. The same tree also holds XML documents, as described in
  * "XML documents" below.
  *
  * ### A first example
@@ -115,8 +115,8 @@
  * ### Character encoding
  *
  * An HTML document is parsed from text that has already been decoded,
- * which a Zuri string always is. There's no character set detection, no
- * byte order mark handling and no `<meta charset>` processing. If you're
+ * which a Zuri string always is. There is no character set detection, no
+ * byte order mark handling and no `<meta charset>` processing. If you are
  * reading bytes from a socket, decode them before passing them here. An
  * XML document can be given as bytes instead, and its encoding is found
  * the way XML specifies.
@@ -157,7 +157,7 @@
  * echo feed.content_type()   # application/xml
  * ```
  *
- * XML has fatal errors, unlike HTML. A document that isn't well-formed
+ * XML has fatal errors, unlike HTML. A document that is not well-formed
  * raises an `XmlError` with the line and column of the problem. The
  * source can be bytes as well as a string, and the encoding is found
  * from the byte order mark or the encoding declaration.

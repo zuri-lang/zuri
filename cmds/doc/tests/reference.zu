@@ -166,7 +166,7 @@ describe('generate', @{
     expect(summary).not.to_contain('test')
   })
 
-  it('says which import reaches a module inside one the root does not re-export', @{
+  it('names the import of a module inside one the root does not re-export', @{
     write_project()
     put(
       'extras/index.zu',

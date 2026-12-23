@@ -343,17 +343,17 @@ class Schema {
    * number in it.
    *
    * Call it after inserting rows with IDs of their own, for example when
-   * copying a table from another database. PostgreSQL doesn't move the
+   * copying a table from another database. PostgreSQL does not move the
    * counter of an `id()` column then, so the next row without an ID
-   * would get one that's taken. SQLite, MySQL and MariaDB move it as the
+   * would get one that is taken. SQLite, MySQL and MariaDB move it as the
    * rows go in, and there this does nothing.
    *
-   * A counter never moves back, so an ID that a deleted row had isn't
+   * A counter never moves back, so an ID that a deleted row had is not
    * given out again, and an empty table is left as it is. Columns made
    * with `serial` in SQL count as well.
    *
    * @param string table
-   * @throws QueryError if the table doesn't exist.
+   * @throws QueryError if the table does not exist.
    */
   reset_identity(table: string) {
     self._change(@(ddl) {

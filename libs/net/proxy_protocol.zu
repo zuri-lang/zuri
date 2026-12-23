@@ -1,7 +1,8 @@
 /**
  * @module proxy_protocol
  *
- * The PROXY protocol, which load balancers use to say who connected.
+ * The PROXY protocol, which load balancers use to pass on the addresses
+ * of the client's connection.
  *
  * A load balancer that passes TCP connections on, such as HAProxy,
  * nginx's `stream` module or Amazon's Network Load Balancer, makes a
@@ -24,10 +25,10 @@
  * ```
  *
  * To read a header yourself, `read()` waits for it on a blocking
- * socket, and `HeaderReader` takes it in pieces on a socket in
- * non-blocking mode. Either way, only the bytes of the header are read.
- * What the client sends after it, such as the start of a TLS
- * handshake, stays on the socket. Once the header is read,
+ * socket, and `HeaderReader` reads it in pieces from a socket in
+ * non-blocking mode. Both read only the bytes of the header, so what the
+ * client sends after it, such as the start of a TLS handshake, stays on
+ * the socket. Once the header is read,
  * `peer_address()` and `local_address()` of the `TcpStream` give the
  * addresses in it, and `proxy_address()` gives the balancer's:
  *
@@ -66,7 +67,7 @@ var _LONGEST_TEXT = 107
 var _FIELDS = 5
 
 /**
- * The connection didn't start with a valid PROXY protocol header, or
+ * The connection did not start with a valid PROXY protocol header, or
  * ended or ran out of time before the header was complete.
  *
  * @printable
@@ -106,14 +107,14 @@ class ProxyHeader {
   var is_local = false
 
   /**
-   * Where the client connected from, or `nil` when the header doesn't
+   * Where the client connected from, or `nil` when the header does not
    * say.
    * @type ?SocketAddr
    */
   var source
 
   /**
-   * Where the client connected to, or `nil` when the header doesn't say.
+   * Where the client connected to, or `nil` when the header does not say.
    * @type ?SocketAddr
    */
   var destination
@@ -164,7 +165,7 @@ class Networks {
 
   /**
    * @param list items
-   * @throws ValueError if an item isn't an address or a range
+   * @throws ValueError if an item is not an address or a range
    */
   @new(items: list) {
     self._ranges = []
@@ -322,8 +323,8 @@ def _within(units, range) {
 
 /**
  * How many more bytes of a header can be read without reading past it:
- * `0` once the header is complete. Text that can't start a header raises
- * an error as soon as that's clear.
+ * `0` once the header is complete. Text that cannot start a header raises
+ * an error as soon as that is clear.
  *
  * @param bytes data: what has been read so far
  * @returns number
@@ -455,7 +456,7 @@ def _text_wanted(data) {
  * @param bytes data: the whole header and nothing after it, as `wanted()`
  *    measures it
  * @returns ProxyHeader
- * @throws ProxyProtocolError if it isn't valid
+ * @throws ProxyProtocolError if it is not valid
  */
 def parse(data: bytes) {
   if wanted(data) != 0 {
@@ -519,7 +520,7 @@ def _parse_binary(data) {
 
   if version != 2 {
     raise ProxyProtocolError(
-      'the PROXY protocol header has version ${version}, not 2',
+      'a binary PROXY protocol header must have version 2, and this one has ${version}',
     )
   }
 
@@ -604,8 +605,8 @@ def _fields(data, at) {
 }
 
 /**
- * Takes a header off a socket in non-blocking mode a piece at a time, for
- * a loop that waits for the socket to be readable between calls.
+ * Reads a header from a socket in non-blocking mode, a piece at a time,
+ * for a loop that waits for the socket to be readable between calls.
  *
  * ```zuri,ignore
  * var reader = proxy_protocol.HeaderReader(client)
@@ -614,7 +615,7 @@ def _fields(data, at) {
  * var header = reader.step()
  *
  * if header != nil {
- *   # Done. The rest of the connection is the client's.
+ *   # The header is complete. What follows is the client's data.
  * }
  * ```
  *
@@ -635,9 +636,9 @@ class HeaderReader {
   /**
    * Reads what has arrived of the header, without waiting.
    *
-   * @returns ?ProxyHeader: the header once it's complete, after which the
+   * @returns ?ProxyHeader: the header once it is complete, after which the
    *    socket has its addresses, or `nil` until then
-   * @throws ProxyProtocolError if the header isn't valid, or the connection
+   * @throws ProxyProtocolError if the header is not valid, or the connection
    *    closed first
    */
   step() {
@@ -674,13 +675,13 @@ class HeaderReader {
 }
 
 /**
- * Reads a header off a socket in blocking mode.
+ * Reads a header from a socket in blocking mode.
  *
  * @param TcpStream socket
  * @param number timeout: how long to wait for the whole header, in
  *    milliseconds
  * @returns ProxyHeader: the socket has its addresses from then on
- * @throws ProxyProtocolError if the header isn't valid, or it didn't arrive
+ * @throws ProxyProtocolError if the header is not valid, or it did not arrive
  *    in time
  */
 def read(socket, timeout: number) {
@@ -751,7 +752,7 @@ def _apply(socket, header) {
  * @param ?SocketAddr destination: where it connected to
  * @param ?number version: `1` or `2`, by default `2`
  * @returns bytes
- * @throws ValueError if only one address is given, or they're of
+ * @throws ValueError if only one address is given, or they are of
  *    different families
  */
 def encode(source, destination, version: ?number) {

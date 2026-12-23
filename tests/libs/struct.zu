@@ -75,7 +75,7 @@ assert short != nil and
     short.contains('2 byte'),
     'data that is too short must be reported with its position'
 assert message_of(@() => struct.unpack('V1:a', bytes(10), 11)) != nil,
-    'an offset after the data must be refused'
+    'an offset after the data must raise an error'
 ok('data that is too short is reported with the position')
 
 echo ''

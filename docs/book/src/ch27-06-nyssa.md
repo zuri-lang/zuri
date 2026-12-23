@@ -284,7 +284,7 @@ os.remove_dir(root, true)
 
 ```console
 web-tools 1.4.0: Helpers for building web services.
-metadata_mismatch: the upload says web-tools 2.0.0, and its project.toml says web-tools 1.4.0
+metadata_mismatch: the upload was sent as web-tools 2.0.0, but its project.toml has web-tools 1.4.0
 ```
 
 The error's `code` is one of the codes that Nyssa's API answers with, so

@@ -161,14 +161,14 @@ class HttpRequest {
    * `HttpServer.transfer()`. `body` is empty there.
    *
    * In every other handler the body has already been read into `body`,
-   * and there's nothing left to read here.
+   * and there is nothing left to read here.
    * @type ?BodyReader
    */
   var body_reader
 
   /**
    * Whether the route for this request is one for transfers, or `nil`
-   * until the server has looked.
+   * until the route has been matched.
    *
    * @internal Set by the server.
    * @type ?bool

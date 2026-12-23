@@ -28,9 +28,10 @@ mod system_v {
     fn __register_frame(entry: *const u8);
   }
 
-  /// Taken to add entries, and for good when the process exits. Compile
-  /// workers go on until the very end, while libgcc releases its table of
-  /// entries on the way out, and adding one to it at that moment crashes.
+  /// Held while an entry is added, and held for good once the process
+  /// exits. Compile workers keep running until the process ends, while
+  /// libgcc frees its table of entries on the way out, and adding an entry
+  /// at that moment crashes.
   static TABLE: Mutex<()> = Mutex::new(());
 
   /// Functions given to `atexit` run before any library cleans up. A worker
@@ -39,7 +40,7 @@ mod system_v {
     std::mem::forget(TABLE.lock());
   }
 
-  /// Whether the table gets closed in time. `atexit` refuses once the
+  /// Whether the table gets closed in time. `atexit` fails once the
   /// process is past the point where it would call the function.
   fn closes_on_exit() -> bool {
     static CLOSES: OnceLock<bool> = OnceLock::new();

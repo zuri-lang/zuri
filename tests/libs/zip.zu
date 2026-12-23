@@ -417,9 +417,9 @@ for damaged in [
   assert corrupted(@() => zip.ZipArchive(damaged_path).read()) and
       corrupted(@() => zip.ZipArchive(damaged_path).entries()) and
       corrupted(@() => zip.extract(damaged_path, _root)),
-      'a file that is not a whole archive must be refused'
+      'a file that is not a whole archive must raise an error'
 }
-ok('a file that is not a zip file, or only a part of one, is refused')
+ok('a file that is not a zip file, or only a part of one, raises an error')
 
 var crc_out = os.join_paths(_root, 'crc_out')
 
@@ -510,8 +510,8 @@ idle.close()
 assert raises(@() => idle.start_file('b')) and raises(@() => idle.close()),
     'a closed writer must stay closed'
 assert raises(@() => zip.ZipWriter(@(piece) {}, 14)),
-    'an unknown compression method must be refused'
-ok('ZipWriter refuses calls in the wrong order')
+    'an unknown compression method must raise an error'
+ok('ZipWriter raises an error for calls in the wrong order')
 
 # More files than a classic archive can count.
 var many_path = streamed(@(writer) {
@@ -541,7 +541,7 @@ for escaping in ['../escaped.txt', 'a/../../escaped.txt', '/escaped.txt'] {
       !file('/escaped.txt').exists(),
       '"${escaping}" must not be written outside of the output directory'
 }
-ok('names that lead out of the output directory are refused')
+ok('names that lead out of the output directory are not extracted')
 
 if os.platform != 'windows' {
   def with_link(target, name) {
@@ -580,7 +580,7 @@ if os.platform != 'windows' {
     fresh_dir(out)
     assert !zip.extract(with_link(target, 'links/one/new.txt'), out) and
         !file('${outside}/new.txt').exists(),
-        'a link to "${target}" must be refused'
+        'a link to "${target}" must not be extracted'
   }
 
   # A link that was there before must not be followed out either.

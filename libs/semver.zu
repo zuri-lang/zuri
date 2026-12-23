@@ -40,9 +40,10 @@
  * | `*` | Any release |
  * | `>1.2.3`, `>=1.2`, `<2`, `<=2.1` | The versions above or below |
  *
- * A caret accepts every version that isn't allowed to break anything. Below
- * `1.0.0`, that's decided by the first number that isn't zero. A version
- * without an operator is a caret range, and `=` pins it.
+ * A caret accepts the versions that should be compatible with the one it
+ * names: those with the same major version, or below `1.0.0`, with the
+ * same first number that is not zero. A version without an operator is a
+ * caret range, and `=` pins it.
  *
  * A pre-release is only accepted by a set that names a pre-release of the
  * same `major.minor.patch`. `^1.2.3-beta.1` accepts `1.2.3-beta.4`, but not
@@ -52,7 +53,7 @@
  */
 
 /**
- * Raised for a text that isn't a version or a range.
+ * Raised for a text that is not a version or a range.
  */
 class SemverError < ValueError {}
 

@@ -138,5 +138,5 @@ catch {
 } as problem
 
 assert problem != nil and problem.message.contains("'system'"),
-    'an unknown mode is refused'
-echo '  [PASS] an unknown mode is refused'
+    'an unknown mode raises an error'
+echo '  [PASS] an unknown mode raises an error'

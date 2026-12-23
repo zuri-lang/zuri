@@ -257,8 +257,8 @@ class HttpServer {
    * The addresses and ranges of load balancers, such as `10.0.0.0/8`,
    * that start each connection with a PROXY protocol header. The header
    * is read before TLS and HTTP, and the client's address in it becomes
-   * the `remote_address` of every request on the connection. Other
-   * addresses connect as usual. See `net.proxy_protocol`.
+   * the `remote_address` of every request on the connection. Connections
+   * from other addresses are served as usual. See `net.proxy_protocol`.
    *
    * Set it before the server starts. `serve()` takes it as an option.
    * @type list
@@ -474,17 +474,17 @@ class HttpServer {
   }
 
   /**
-   * Registers a handler for requests that carry more than you want to
-   * hold in memory, or take longer than others should have to wait for,
-   * such as large uploads and downloads.
+   * Registers a handler for requests with bodies too large to hold in
+   * memory, or that take too long to serve beside other requests, such as
+   * large uploads and downloads.
    *
-   * Two things are different from `handle()`. The body isn't read first,
-   * however large it is, and `max_body_size` doesn't apply to it. The
-   * handler reads it from `request.body_reader` as it arrives. And under
-   * `http.serve()`, the handler doesn't run on the worker that accepted
-   * the connection, so it can take its time. The connection moves to an
-   * isolate that serves nothing else meanwhile, and goes back to a worker
-   * afterwards.
+   * A transfer differs from `handle()` in two ways. The body is not read
+   * before the handler runs, and `max_body_size` does not apply to it.
+   * The handler reads it from `request.body_reader` as it arrives. Under
+   * `http.serve()`, the handler also does not run on the worker that
+   * accepted the connection, so a slow transfer does not hold up other
+   * requests. The connection moves to an isolate that serves only this
+   * transfer, and goes back to a worker afterwards.
    *
    * ```zuri
    * server.transfer('PUT', '/files/:name', @(request, response) {
@@ -505,11 +505,12 @@ class HttpServer {
    *
    * The `transfers` option of `http.serve()` limits how many run at once,
    * and `max_waiting_transfers` how many more can wait their turn. Past
-   * that, `busy()` decides the response. Under `listen()`, a transfer runs on the calling thread like
-   * any other handler, and the other connections wait until it's done.
+   * that, the handler set with `busy()` writes the response. Under
+   * `listen()`, a transfer runs on the calling thread like any other
+   * handler, and the other connections wait until it is done.
    *
-   * Middleware runs around a transfer as it does around everything else.
-   * Whether a request is one is decided from its method and path as they
+   * Middleware runs around a transfer as it does around other handlers.
+   * A request is matched as a transfer by its method and path as they
    * arrived, before any middleware runs.
    *
    * @param string method
@@ -527,12 +528,12 @@ class HttpServer {
 
   /**
    * Sets the handler for a request whose body is larger than
-   * `max_body_size`. None of the body is there for it to read, and the
-   * response starts out as a `413`. Middleware runs around it as it does
-   * around every other handler.
+   * `max_body_size`. The body is not read, and the response starts out
+   * as a `413`. Middleware runs around it as it does around other
+   * handlers.
    *
-   * Without one, the response is a plain line of text that no middleware
-   * sees.
+   * Without one, the response is a line of plain text, and middleware
+   * does not run for it.
    *
    * @param function(2) handler
    * @returns HttpServer: this same instance, for chaining
@@ -543,9 +544,9 @@ class HttpServer {
   }
 
   /**
-   * Sets the handler for a transfer that came while as many were running
-   * and waiting as `http.serve()` allows. The response starts out as a
-   * `503` that asks the client to try again in 30 seconds.
+   * Sets the handler for a transfer that arrives when as many transfers
+   * are running and waiting as `http.serve()` allows. The response starts
+   * out as a `503` with `Retry-After: 30`.
    *
    * @param function(2) handler
    * @returns HttpServer: this same instance, for chaining
@@ -672,8 +673,8 @@ class HttpServer {
    * Adds a listener called with the `Connection` when a client
    * disconnects.
    *
-   * Under `http.serve()`, it's called on whichever isolate has the
-   * connection by then. For one that closes during a transfer, that isn't
+   * Under `http.serve()`, it is called on whichever isolate has the
+   * connection by then. For one that closes during a transfer, that is not
    * the isolate that called the `on_connect()` listeners.
    *
    * @param function(1) listener
@@ -1496,12 +1497,12 @@ class HttpServer {
   }
 
   /**
-   * Gives a connection to another isolate, for the transfer it's asking
+   * Gives a connection to another isolate, for the transfer it is asking
    * for.
    *
    * @internal Called by the connection loop, which has let go of it.
    * @param Connection connection: with nothing left to send
-   * @param number served: how many requests it has been answered
+   * @param number served: how many requests have been answered on it
    * @param ?Http2Connection session: what is spoken on it, or `nil` for
    *    HTTP/1.1
    * @param ?HttpRequest request: the transfer, for HTTP/1.1
@@ -1647,7 +1648,7 @@ class HttpServer {
   }
 
   /**
-   * The response to a transfer there's no room for.
+   * The response to a transfer there is no room for.
    *
    * @param HttpRequest request
    * @returns HttpResponse
@@ -1704,7 +1705,7 @@ class HttpServer {
   }
 
   /**
-   * What drives a connection that's about to close until its client has
+   * What drives a connection that is about to close until its client has
    * stopped sending, or `nil` when it can close right away.
    *
    * @internal Called by the connection loop.
@@ -1715,7 +1716,7 @@ class HttpServer {
     return transfer.is_still_sending(request) ? transfer.Lingering() : nil
   }
 
-  # Looks at the route once, since this is asked every time part of a
+  # Looks at the route once, since this is called every time part of a
   # body arrives.
   _is_transfer(request) {
     if request.transfer == nil {
@@ -1762,9 +1763,9 @@ class HttpServer {
     return usable
   }
 
-  # Whether a transfer's connection can be used again, which it can't
-  # with more of the body still to come than is worth reading, or with a
-  # client that was never told to send it.
+  # Whether a transfer's connection can be used again. It cannot when
+  # more than `max_body_size` of the body is still to come, or when the
+  # client never got `100 Continue` and so never sent the body.
   _can_go_on(request) {
     var reader = request.body_reader
 
@@ -2135,8 +2136,8 @@ class HttpServer {
     return true
   }
 
-  # Any expectation other than 100-continue is one we do not know how to
-  # meet, and RFC 9110 §10.1.1 says to say so rather than ignore it.
+  # 100-continue is the only expectation the server can meet, and RFC
+  # 9110 §10.1.1 calls for a 417 response to any other.
   _can_meet_expectation(request, response) {
     var expectation = request.headers.get('expect', '')
 
@@ -2151,8 +2152,9 @@ class HttpServer {
     return false
   }
 
-  # A client that asked is only told to go ahead once the handler wants
-  # the body, so that one refused for another reason never sends it.
+  # A client that sent `Expect: 100-continue` only gets `100 Continue`
+  # once the handler reads the body, so a request that fails for another
+  # reason never sends its body.
   _prepare_transfer(connection, request, response) {
     if !request.expects_continue() {
       return true

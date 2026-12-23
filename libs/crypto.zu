@@ -857,12 +857,12 @@ var x25519 = _X25519()
  * Encrypts data for the owner of an X25519 key pair.
  *
  * Anyone who has the public key can seal a box, and only the private key
- * opens it. The sender stays anonymous: a box doesn't show who sealed
- * it, and the sender can't open it again either. A box is 48 bytes
+ * opens it. The sender stays anonymous: a box does not show who sealed
+ * it, and the sender cannot open it again either. A box is 48 bytes
  * longer than its content.
  *
  * The format is the one of libsodium's `crypto_box_seal()`, so boxes can
- * be exchanged with every program that uses libsodium.
+ * be exchanged with any program that uses libsodium.
  *
  * ### Example
  *
@@ -884,7 +884,7 @@ var x25519 = _X25519()
 class _SealedBox {
 
   /**
-   * Generates a key pair. It's the same as `x25519.generate()`.
+   * Generates a key pair. It is the same as `x25519.generate()`.
    *
    * @return dict{private_pem: string, public_pem: string,
    *    private_key: bytes, public_key: bytes} The key as PEM and as

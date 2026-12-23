@@ -204,8 +204,8 @@ class Http2Stream {
  * window opens, and so is a body held open with `HttpResponse.hold()`,
  * which is sent as the application fills it.
  *
- * A request for a route registered with `HttpServer.transfer()` isn't
- * answered with the others. `has_transfers()` says when one is waiting,
+ * A request for a route registered with `HttpServer.transfer()` is not
+ * answered with the others. `has_transfers()` is true when one is waiting,
  * and `serve_transfers()` answers it, reading and writing as it goes.
  * That can happen in another isolate: `pack()` takes the session apart
  * and `unpack()` puts it together again there. Other requests that come
@@ -406,7 +406,7 @@ class Http2Connection {
 
   /**
    * Whether a response is still on its way out. One held open with
-   * `HttpResponse.hold()` doesn't count, since it might never end.
+   * `HttpResponse.hold()` does not count, since it might never end.
    *
    * @returns bool
    */
@@ -456,8 +456,8 @@ class Http2Connection {
   }
 
   /**
-   * Answers the transfers that are waiting with what `server` says when
-   * there's no room for them.
+   * Answers the transfers that are waiting with the response that
+   * `server` gives when there is no room for them.
    *
    * @param HttpServer server
    */
@@ -569,11 +569,11 @@ class Http2Connection {
   }
 
   /**
-   * Waits for part of a body that's read as it arrives.
+   * Waits for part of a body that is read as it arrives.
    *
    * @internal Called by `Http2BodyReader`.
    * @param Http2Stream stream
-   * @returns bytes: empty once there's no more
+   * @returns bytes: empty once there is no more
    */
   take_body(stream) {
     while stream.data.length() == 0 {
@@ -606,7 +606,7 @@ class Http2Connection {
   }
 
   /**
-   * Tells the peer to go ahead and send the body it asked about.
+   * Sends `100 Continue`, so that the peer sends the body it asked about.
    *
    * @internal Called by `Http2BodyReader`.
    * @param Http2Stream stream
@@ -650,13 +650,13 @@ class Http2Connection {
   }
 
   /**
-   * Takes the session apart so it can carry on in another isolate, with
-   * the connection itself left to the caller. This one can't be used
-   * afterwards.
+   * Packs the session so that it can continue in another isolate. The
+   * connection itself is left to the caller, and this session cannot be
+   * used afterwards.
    *
-   * A response held open ends here, since what fills it can't come
-   * along. An event stream's client asks again and carries on from the
-   * last event it saw.
+   * A response held open ends here, because what fills it stays in this
+   * isolate. The client of an event stream then reconnects and continues
+   * from the last event it received.
    *
    * @returns dict
    */
@@ -694,7 +694,8 @@ class Http2Connection {
   }
 
   /**
-   * Carries on from what `pack()` returned, in place of the handshake.
+   * Continues the session from what `pack()` returned, in place of the
+   * handshake.
    *
    * @param dict state
    */
@@ -784,7 +785,7 @@ class Http2Connection {
    * Whether a body that's waiting could make progress if the connection
    * had room for more output, or a transfer is only waiting for that
    * output to go. This tells a readiness loop to call `resume()` again
-   * once it has sent what's queued.
+   * once it has sent what is queued.
    *
    * @returns bool
    */
@@ -1525,8 +1526,8 @@ class Http2Connection {
   # Parks the body of a response held open with `HttpResponse.hold()`,
   # which the application fills as it goes.
   _hold_open(stream, writer) {
-    # There's no loop to keep it open while transfers are served. The
-    # peer is told it can safely ask again.
+    # No loop keeps it open while transfers are served. REFUSED_STREAM
+    # tells the peer that it can send the request again.
     if self._server != nil {
       self._reset(stream.id, frames.REFUSED_STREAM)
       writer.ended()
@@ -1877,8 +1878,9 @@ class Http2Connection {
       }
     } as error
 
-    # A server can refuse a body without waiting for all of it. What it
-    # answered matters then, and not that the rest couldn't be sent.
+    # A server can reject a body before it has read all of it. Its
+    # response is returned then, and the failure to send the rest is
+    # ignored.
     if error != nil {
       if !stream.ended {
         raise error
@@ -1896,7 +1898,7 @@ class Http2Connection {
 
   /**
    * Reads frames until `stream` is finished and returns the response
-   * it carried. If the response is streamed, it's returned once its
+   * it carried. If the response is streamed, it is returned once its
    * headers are there. Client side.
    *
    * @param Http2Stream stream
@@ -1942,8 +1944,8 @@ class Http2Connection {
     frame.payload.dispose()
 
     if completed != nil and completed.id != stream.id {
-      # A server that opens a stream of its own has pushed, which
-      # this endpoint disabled; ignoring it is the safe reading.
+      # A stream that the server opens is a push, which this endpoint
+      # disabled, so it is ignored.
       self._streams.remove(completed.id)
     }
   }
@@ -2054,20 +2056,20 @@ class Http2Connection {
 
 /**
  * Reads the body of a transfer, or of a streamed response, as its DATA
- * frames arrive. Same shape as `BodyReader`, so what reads it never has to
- * know which version it's dealing with.
+ * frames arrive. It has the same methods as `BodyReader`, so code that
+ * reads a body works with either version of HTTP.
  */
 class Http2BodyReader {
 
   /**
    * `'length'` when the message said how long its body is, `'empty'` when
-   * it has none, and `'chunked'` for one that ends when it ends.
+   * it has none, and `'chunked'` when its length is not known in advance.
    * @type string
    */
   var mode
 
   /**
-   * The declared length, or `-1` when it isn't known.
+   * The declared length, or `-1` when it is not known.
    * @type number
    */
   var length
@@ -2136,8 +2138,9 @@ class Http2BodyReader {
    *
    * @param ?number length: the most to return. Defaults to 64 KiB.
    * @returns bytes: empty once the body is exhausted
-   * @throws ProtocolError if the body isn't as long as the message said
-   * @throws ConnectionError if the peer gives up
+   * @throws ProtocolError if the body is not as long as the message said
+   * @throws ConnectionError if the peer resets the stream or closes the
+   *    connection
    */
   read(length) {
     var most = length == nil ? 65536 : length
@@ -2234,9 +2237,9 @@ class Http2BodyReader {
   }
 
   /**
-   * Reads and discards what's left of the body. There's no need to call
-   * this. The body of a request that nobody reads to its end is stopped
-   * once the request has been answered, and the connection goes on.
+   * Reads and discards what is left of the body. Calling it is optional.
+   * When a request body is not read to its end, it is stopped once the
+   * request has been answered, and the connection stays open.
    * `HttpClient.finish()` calls it for a response.
    *
    * @param ?number limit: the most bytes to drain. Defaults to 1 MiB.

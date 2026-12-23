@@ -289,8 +289,8 @@ class Session {
 
   /**
    * Whether `regenerate()` gave the session a new identifier during
-   * this request. After `destroy()`, the session that a later write
-   * starts is a new one, and this is `false` again.
+   * this request. After `destroy()`, this is `false` again, and a later
+   * write starts a new session.
    *
    * @returns bool
    */

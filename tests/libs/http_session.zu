@@ -433,7 +433,7 @@ var rotated = visit(plain, first.cookie, @(s) {
 
   s.regenerate()
 
-  assert s.is_regenerated(), 'and says so once regenerate() replaced it'
+  assert s.is_regenerated(), 'and is true once regenerate() has replaced it'
 })
 
 assert rotated.cookie != nil, 'regenerating sends the new identifier'
@@ -474,14 +474,15 @@ ok('destroy() ends a session and expires its cookie')
 var restarted = visit(plain, nil, @(s) {
   s.set('user', 'alan')
 
-  assert !s.is_regenerated(), 'a first write gives an identifier, not a new one'
+  assert !s.is_regenerated(),
+      'a first write gives the session its first identifier'
 
   s.regenerate()
   s.destroy()
   s.set('user', 'anonymous')
 
   assert !s.is_regenerated(),
-      'and the session that starts after destroy() is a new one'
+      'and is false for the session that starts after destroy()'
 })
 
 assert restarted.cookie != nil,

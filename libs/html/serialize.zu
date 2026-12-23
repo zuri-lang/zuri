@@ -173,7 +173,7 @@ def _to_tree(source, options: dict) {
  * - `xml`, a bool that defaults to `false`: read a string, or bytes, as
  *   XML. A node of an XML document is always written as XML.
  *
- * For XML, text is data, so it's never collapsed. This removes comments,
+ * For XML, text is data, so it is never collapsed. This removes comments,
  * and the white space between elements of an element that holds only
  * elements. An element that holds text as well keeps all of it, and so
  * does everything under `xml:space="preserve"`. The nodes at the top of
@@ -195,7 +195,7 @@ def _to_tree(source, options: dict) {
  * @param {Node|string|bytes} source
  * @param ?dict options
  * @returns string
- * @throws XmlError when `xml` is `true` and _source_ isn't well-formed
+ * @throws XmlError when `xml` is `true` and _source_ is not well-formed
  *   XML.
  */
 def minify(source, options: ?dict) {
@@ -253,9 +253,8 @@ def _strip_xml(host, keep_comments: bool, collapse: bool, preserve: bool) {
 }
 
 /**
- * Whether _host_'s content keeps its white space: what its
- * `xml:space` attribute says, or what _inherited_ says when it has
- * none.
+ * Whether _host_'s content keeps its white space, as set by its
+ * `xml:space` attribute, or by _inherited_ when it has none.
  *
  * @param Node host
  * @param bool inherited
@@ -545,7 +544,7 @@ def _is_whitespace(c: string) {
  * @param {Node|string|bytes} source
  * @param ?dict options
  * @returns string
- * @throws XmlError when `xml` is `true` and _source_ isn't well-formed
+ * @throws XmlError when `xml` is `true` and _source_ is not well-formed
  *   XML.
  */
 def format(source, options: ?dict) {

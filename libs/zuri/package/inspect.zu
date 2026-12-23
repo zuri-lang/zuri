@@ -24,7 +24,8 @@ def _utf8(data: bytes) {
   return text.to_bytes() == data ? text : nil
 }
 
-# What the upload says for `key`, or `fallback` when it says nothing.
+# The value sent with the upload for `key`, or `fallback` when there is
+# none.
 def _stated(options: dict, key: string, fallback: string) {
   return options.contains(key) ? options.get(key) : fallback
 }
@@ -45,7 +46,7 @@ def _stated(options: dict, key: string, fallback: string) {
  *    match `name` and `version` if those were given.
  * 5. It has a description, and its `zuri` range and dependencies are
  *    valid. A published package can only depend on packages from a
- *    registry, so git and path dependencies are refused.
+ *    registry, so a git or path dependency fails this check.
  *
  * What a registry decides for itself, such as who can publish a name or
  * whether a version already exists, is left to the registry.
@@ -89,7 +90,7 @@ def _stated(options: dict, key: string, fallback: string) {
  * @param bytes data: The archive.
  * @param ?dict options: Any of these:
  *    `checksum`, the checksum the archive was sent with;
- *    `name` and `version`, what the upload says it is;
+ *    `name` and `version`, the name and version sent with the upload;
  *    `max_size`, the largest archive accepted, in bytes;
  *    `stdlib`, what `stdlib_names()` returned, when the caller has
  *    already read it.
@@ -99,11 +100,11 @@ def _stated(options: dict, key: string, fallback: string) {
  *    `v1.0.0` becomes `1.0.0`), `description`, `zuri` (the range from
  *    `project.toml`, or `nil`), `dependencies` (a list of `Dependency`,
  *    runtime ones only), `readme` (the text of the file that `readme`
- *    names, `README.md` by default, or `nil` when it's missing, larger
+ *    names, `README.md` by default, or `nil` when it is missing, larger
  *    than `MAX_README` or not UTF-8), `manifest` (the `Manifest`), and
  *    `files` (a dict from each file's path to its bytes).
- * @throws PackageError for the first check that fails. Its `code` says
- *    which: `too_large`, `checksum_mismatch`, `bad_archive`,
+ * @throws PackageError for the first check that fails. Its `code` is
+ *    one of `too_large`, `checksum_mismatch`, `bad_archive`,
  *    `bad_manifest`, `bad_name`, `bad_version`, `metadata_mismatch`,
  *    `missing_description` or `unpublishable_dependency`.
  */
@@ -125,7 +126,8 @@ def inspect(data: bytes, options: ?dict) {
 
   if options.contains('checksum') and options.get('checksum') != sum {
     raise ArchiveError(
-      'the archive does not match the checksum it was sent with; it was damaged on the way',
+      'the archive does not match the checksum it was sent with, and may have been ' +
+          'damaged on the way',
       { code: 'checksum_mismatch' },
     )
   }
@@ -183,7 +185,7 @@ def inspect(data: bytes, options: ?dict) {
     var said_version = stated_version == nil ? '?' : stated_version
 
     raise ManifestError(
-      'the upload says ${said_name} ${said_version}, and its project.toml says ' +
+      'the upload was sent as ${said_name} ${said_version}, but its project.toml has ' +
           '${name} ${version}',
       'metadata_mismatch',
     )
@@ -204,7 +206,7 @@ def inspect(data: bytes, options: ?dict) {
   for dependency in dependencies {
     if dependency.kind != 'registry' {
       raise ManifestError(
-        '${dependency.name} is a ${dependency.kind} dependency; a published package can only ' +
+        '${dependency.name} is a ${dependency.kind} dependency. A published package can only ' +
             'depend on packages from a registry',
         'unpublishable_dependency',
       )

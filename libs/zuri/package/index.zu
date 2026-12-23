@@ -4,7 +4,7 @@
  * The rules for Zuri packages: how an archive is packed and checked,
  * what a package can be called, and how `project.toml` is read. The
  * `zuri` commands and Nyssa use this module, so a program that uses it
- * accepts and refuses the same packages they do. `import zuri` doesn't
+ * accepts the same packages they do. `import zuri` does not
  * load it, so import it as `zuri.package`.
  *
  * ```zuri
@@ -28,10 +28,10 @@
  *
  * A name uses lowercase letters, digits, hyphens and underscores, starts
  * with a letter and ends with a letter or digit, and is at most
- * `NAME_LIMIT` characters long. It can't be one of the `RESERVED` names
+ * `NAME_LIMIT` characters long. It cannot be one of the `RESERVED` names
  * or the name of a standard library module. `check_name()` raises a
- * `PackageNameError` that says which rule a name breaks, and `is_valid()`
- * only answers yes or no. `normalized()` gives the form names are
+ * `PackageNameError` that names the rule a name breaks, and `is_valid()`
+ * returns `true` or `false`. `normalized()` gives the form names are
  * compared in.
  *
  * ## Manifests

@@ -243,7 +243,7 @@ class TcpStream {
    *
    * Once a PROXY protocol header has been read from the stream, this is
    * the client's address as the header gives it, and `proxy_address()`
-   * is the address the stream is really connected to.
+   * is the address of the load balancer at the other end of the stream.
    *
    * @returns SocketAddr the peer's address
    * @throws Error if this instance is not a connected stream

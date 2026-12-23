@@ -381,7 +381,7 @@ catch {
 } as error
 
 check(
-  'a bad list is refused before anything starts',
+  'a bad list raises an error before anything starts',
   error.message,
   "'nonsense' isn't an IP address or a range",
 )

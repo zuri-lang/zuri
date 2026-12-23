@@ -61,7 +61,7 @@ def routes(server) {
     server.close()
   })
 
-  # Says how much came, what was in it, and whether any of it was there
+  # Answers with how much came, what was in it, and whether any of it was there
   # before the handler read it.
   server.transfer('PUT', '/files/:name', @(request, response) {
     var reader = request.body_reader
@@ -137,7 +137,7 @@ def routes(server) {
 /**
  * Runs `http.serve()` until a request to `/quit`.
  *
- * @param Channel channel: told the bound address
+ * @param Channel channel: receives the bound address
  * @param dict options
  */
 def serve(channel, options) {
@@ -153,7 +153,7 @@ def serve(channel, options) {
 /**
  * The same routes on a single `HttpServer`, with `listen()`.
  *
- * @param Channel channel: told the bound address
+ * @param Channel channel: receives the bound address
  */
 def listen(channel) {
   var server = http.HttpServer(0, '127.0.0.1')

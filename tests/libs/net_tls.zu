@@ -288,7 +288,7 @@ assert reply6 == 'ok',
 ok('TLS handshake completes correctly over a non-blocking socket')
 
 # ---------------------------------------------------------------------------
-# A certificate authority that can't be read is refused when it's added
+# A certificate authority that cannot be read raises an error when it is added
 # ---------------------------------------------------------------------------
 for text in [
   'not a certificate',
@@ -304,11 +304,11 @@ for text in [
   }
 
   assert refused != nil,
-      'add_ca_pem must refuse text without a readable certificate'
+      'add_ca_pem must raise an error for text without a readable certificate'
 }
 
 tls.TlsConfig().add_ca_pem(ca_cert + ca_cert)
-ok('add_ca_pem refuses text without a readable certificate')
+ok('add_ca_pem raises an error for text without a readable certificate')
 
 # ===========================================================================
 # Final summary

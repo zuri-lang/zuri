@@ -93,7 +93,7 @@ class AttributeTest {
   var name = ''
 
   /**
-   * The attribute name as the selector wrote it, which is what an
+   * The attribute name as written in the selector, which is what an
    * element of an XML document is matched against.
    */
   var written_name = ''
@@ -272,7 +272,7 @@ class CompoundSelector {
   var tag_name = nil
 
   /**
-   * The type selector's tag name as the selector wrote it, which is
+   * The type selector's tag name as written in the selector, which is
    * what the local name of an element of an XML document is matched
    * against.
    */

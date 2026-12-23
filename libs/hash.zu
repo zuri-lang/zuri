@@ -526,7 +526,7 @@ def shake256(data, as_bytes) {
  * Returns the BLAKE2B cryptographic hash of the given string or bytes.
  * It has 512 bits, or the number of bytes in `size`.
  *
- * The size is part of the hash, so a shorter one isn't the start of a
+ * The size is part of the hash, so a shorter one is not the start of a
  * longer one.
  *
  * ```zuri

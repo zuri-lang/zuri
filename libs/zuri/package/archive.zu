@@ -15,7 +15,7 @@
  * when any entry
  *
  * - is absolute, goes up with `..`, or has an empty or `.` part;
- * - is a link, a device or anything else that isn't a file or a
+ * - is a link, a device or anything else that is not a file or a
  *   directory;
  * - uses `\`, a control character, or `<>:"|?*`, has a part that ends
  *   in a dot or a space, or uses a name that Windows reserves (`CON`,
@@ -74,7 +74,7 @@ var _RESERVED = [
 ]
 
 /**
- * The checksum of `data`, or of the file at `data` when it's a path,
+ * The checksum of `data`, or of the file at `data` when it is a path,
  * written as `sha256:` and 64 hexadecimal digits. This is the form
  * registries and lock files use.
  *
@@ -99,7 +99,7 @@ def checksum(data, is_path: ?bool) {
 }
 
 /**
- * Why `path` can't be the path of an entry in a package archive, or
+ * Why `path` cannot be the path of an entry in a package archive, or
  * `nil` when it can.
  *
  * ```zuri
@@ -300,7 +300,7 @@ def _check_totals(
   var named = largest.map(@(item) => '${item.path} (${item.size} bytes)')
 
   raise ArchiveError(
-    'the files come to ${total} bytes, more than the ${limit} allowed; the largest ' +
+    'the files come to ${total} bytes, more than the ${limit} allowed. The largest ' +
         'are ${", ".join(named)}. Leave them out with exclude in [project]',
     { size: total, limit, largest },
   )
@@ -336,16 +336,16 @@ def _check_totals(
  *
  * @param string root
  * @param list files: Paths relative to `root`, with `/` between their
- *    parts. List files only. The directories they're in are added as
+ *    parts. List files only. The directories they are in are added as
  *    needed.
  * @param string destination
  * @param ?number limit: The most bytes the files can add up to.
  *    `MAX_UNPACKED_SIZE` by default, which is the limit for a package.
- *    An archive that isn't a package, such as a bundle, can use a
+ *    An archive that is not a package, such as a bundle, can use a
  *    higher one.
  * @returns dict: `{ checksum, size, entries, unpacked_size }`, where
  *    `size` is the size of the archive itself in bytes.
- * @throws ArchiveError when a path isn't safe, a file is a symbolic
+ * @throws ArchiveError when a path is not safe, a file is a symbolic
  *    link, or the files add up to more than `limit`. For the last, the
  *    error's `size` and `limit` are set, and `largest` lists the three
  *    largest files as `{ path, size }`.
@@ -574,7 +574,7 @@ def _is_blank(block: bytes) {
  *    entry can still make the archive fail.
  * @returns list[dict]: `{ path, kind, size, mode }` for each entry,
  *    where `kind` is `'file'` or `'dir'`.
- * @throws ArchiveError at the first entry that isn't safe, or when the
+ * @throws ArchiveError at the first entry that is not safe, or when the
  *    archive is damaged or over a limit.
  */
 def read(source, each: ?function) {
@@ -753,7 +753,7 @@ def _read(raw: bytes, label: string, each: ?function) {
  *    itself.
  * @param string destination
  * @returns list[dict]: The entries, as `read()` returns them.
- * @throws ArchiveError when `destination` exists, or the archive isn't
+ * @throws ArchiveError when `destination` exists, or the archive is not
  *    safe to unpack.
  */
 def extract(source, destination: string) {

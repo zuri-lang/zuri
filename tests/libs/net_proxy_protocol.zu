@@ -288,7 +288,7 @@ def binary_with(second, third, length, body) {
 refused(
   'version 1 in a binary header',
   binary_with(17, 17, 12, bytes(12)),
-  'the PROXY protocol header has version 1, not 2',
+  'a binary PROXY protocol header must have version 2, and this one has 1',
 )
 refused(
   'an unknown command',
@@ -396,7 +396,7 @@ check(
 
 for item in ['nonsense', '10.0.0.0/33', '10.0.0.0/x', 'fd00::/129', 42] {
   check(
-    '${item} is refused',
+    '${item} raises an error',
     failure(@() {
           proxy_protocol.Networks([item])
         }) !=
@@ -540,7 +540,7 @@ ends[0].write_all(proxy_protocol.encode(nil, nil))
 header = proxy_protocol.read(ends[1], 2000)
 check('a health check is local', header.is_local, true)
 check('and keeps the real peer', ends[1].peer_address().to_string(), real_peer)
-check('with no balancer to tell apart', ends[1].proxy_address(), nil)
+check('with no balancer address', ends[1].proxy_address(), nil)
 ends[0].close()
 ends[1].close()
 listener.close()

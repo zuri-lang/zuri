@@ -209,9 +209,10 @@ class PostgresDdl < DdlAdapter {
    * Holds a session advisory lock keyed by `name` while `body` runs,
    * waiting for another session holding it to let go.
    *
-   * The lock is asked for without waiting, and again after a short
-   * pause until it's granted. A wait inside one statement would end
-   * in a timed out read once it outlasted the connection's timeout.
+   * The lock is requested without waiting, and again after a short pause
+   * until it is granted, because a wait inside one statement would fail
+   * with a read timeout once it lasted longer than the connection's
+   * timeout.
    *
    * @param Connection connection
    * @param string name

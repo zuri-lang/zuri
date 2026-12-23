@@ -1,7 +1,7 @@
 /**
  * `net.cluster`: connections served by worker isolates, a client turned
  * away when every worker is busy, a limit on connections from one
- * address, workers that start when they're needed and end when they're
+ * address, workers that start when they are needed and end when they are
  * idle, and a channel that stops the pool. The loop is driven one
  * connection at a time with `accept_one()`, so the outcome of each step
  * is known.
@@ -160,7 +160,7 @@ var waited = time()
 
 stopped.close(200)
 waited = time() - waited
-echo 'close() waited as long as it was told to: ${waited >= 0.2 and waited < 5}'
+echo 'close() waited for its timeout: ${waited >= 0.2 and waited < 5}'
 staying.close()
 
 var closed = isolate.channel()

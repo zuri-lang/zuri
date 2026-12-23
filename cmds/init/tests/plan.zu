@@ -274,7 +274,7 @@ describe('inside_git_repo', @{
     expect(inside_git_repo(os.dir_name(__file__))).to_be_true()
   })
 
-  it('knows a worktree and a submodule, where .git is a file', @{
+  it('recognizes a worktree and a submodule, where .git is a file', @{
     var directory = create_temp_dir('zuri-init-')
     var inner = os.join_paths(directory, 'app')
     var found = [inside_git_repo(directory)]

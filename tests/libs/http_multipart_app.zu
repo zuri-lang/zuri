@@ -16,7 +16,7 @@ def routes(server) {
   server.compression = false
   server.max_body_size = 65536
 
-  # Reads an upload as it arrives, and says what was in it.
+  # Reads an upload as it arrives, and answers with what was in it.
   server.transfer('POST', '/upload', @(request, response) {
     var boundary = multipart.boundary_of(request.header('content-type', ''))
     var form = multipart.read(request.body_reader, boundary, {

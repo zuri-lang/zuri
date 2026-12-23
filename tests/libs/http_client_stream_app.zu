@@ -40,7 +40,7 @@ def routes(server) {
 
   server.compression = false
 
-  # Says in a file how much it has sent.
+  # Writes to a file how much it has sent.
   server.transfer('GET', '/large', @(request, response) {
     var progress = request.query.get('progress', [nil])[0]
 
@@ -116,7 +116,7 @@ def routes(server) {
 /**
  * Runs the server until a request to `/quit`.
  *
- * @param Channel channel: told the bound address
+ * @param Channel channel: receives the bound address
  * @param dict options
  */
 def serve(channel, options) {
@@ -133,7 +133,7 @@ def serve(channel, options) {
 /**
  * Runs a proxy in front of a server until a request to `/stop`.
  *
- * @param Channel channel: told the bound address
+ * @param Channel channel: receives the bound address
  * @param string upstream
  */
 def forward(channel, upstream) {
@@ -281,7 +281,7 @@ var _ANSWERS = {
 /**
  * Accepts connections and answers each request in the way of the next name.
  *
- * @param Channel channel: told the bound address, and then gives the names. `nil`
+ * @param Channel channel: receives the bound address, and then gives the names. `nil`
  *    ends it.
  * @param Channel names
  */

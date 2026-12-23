@@ -6,8 +6,8 @@
  * the connection.
  *
  * Most servers here have a single worker. An upload is running for as
- * long as the client hasn't finished its body, so a page that's
- * answered in the meantime can only have come from a worker that isn't
+ * long as the client has not finished its body, so a page that is
+ * answered in the meantime can only have come from a worker that is not
  * waiting for the upload.
  */
 
@@ -168,12 +168,13 @@ encoded.close()
 ok('a transfer is recognised however its path is written')
 
 # ===========================================================================
-# Bodies nobody wants
+# Bodies that are never read
 # ===========================================================================
 
 var asking = Peer.dial(address)
 asking.ask('PUT', '/files/asked', ['Content-Length: 5', 'Expect: 100-continue'])
-assert asking.response().status == 100, 'a client that asks is told to go on'
+assert asking.response().status == 100,
+    'a client that sends Expect: 100-continue gets 100 Continue'
 asking.send('hello')
 assert as_json(asking.response()).total == 5, 'and its body is read'
 assert_usable(asking, 'and the connection goes on')
@@ -185,8 +186,9 @@ refused.ask('PUT', '/refused', [
   'Expect: 100-continue',
 ])
 assert refused.response().status == 403,
-    'a client the handler turns away is never told to go on'
-assert refused.closes(), 'and has to ask again on another connection'
+    'a client whose request the handler rejects never gets 100 Continue'
+assert refused.closes(),
+    'and has to send the request again on another connection'
 refused.close()
 ok('100 Continue goes out when the handler first reads')
 
@@ -197,7 +199,7 @@ strange.ask('PUT', '/files/x', [
 ])
 assert strange.response().status == 417, 'another expectation is turned down'
 strange.close()
-ok('an expectation nobody knows is turned down')
+ok('an unknown expectation gets a 417')
 
 var eager = Peer.dial(address)
 eager.ask('PUT', '/refused', ['Content-Length: ${large.length()}'])
@@ -223,7 +225,7 @@ too_large.ask('POST', '/echo', ['Content-Length: ${large.length()}'])
 too_large.send(large)
 var over = too_large.response()
 assert over.status == 413,
-    'another route keeps to max_body_size, and its refusal arrives'
+    'another route keeps to max_body_size, and its 413 arrives'
 assert over.body.to_string() == 'keep it under a megabyte',
     'in the words of too_large()'
 assert over.fields['x-around'] == '/echo', 'inside the middleware'
@@ -236,7 +238,7 @@ too_large.send(large)
 assert too_large.response().body.to_string() == 'keep it under a megabyte',
     'and so is a body that never said how long it would be'
 too_large.close()
-ok('a body too large for an ordinary route is refused legibly')
+ok('a body too large for an ordinary route gets a complete 413 response')
 
 # ===========================================================================
 # Downloads
@@ -263,7 +265,7 @@ assert_usable(following, 'and the connection goes on')
 following.close()
 ok('each piece of a download goes out when it is written')
 
-# Windows has no `ps` to ask.
+# Windows has no `ps`.
 if os.platform != 'windows' {
   var memory = @() {
     return os.exec('ps -o rss= -p ${os.pid()}').output.trim().to_number() / 1024
@@ -312,7 +314,7 @@ while listener.replies[news].body.length() == 0 {
 }
 
 assert listener.replies[news].body.to_string() == 'data: hello\n\n',
-    'and heard at the worker'
+    'and is received at the worker'
 speaker.close()
 listener.close()
 ok('what a transfer publishes reaches the workers')
@@ -328,7 +330,7 @@ iter var i = 0; i < 12; i++ {
   crowd.append(member)
 }
 
-# Each is told to go on by the handler reading it, and none has its body
+# Each gets 100 Continue when the handler reads it, and none has its body
 # yet, so all twelve are running by the end of this.
 for member in crowd {
   assert member.response().status == 100, 'a transfer in a crowd is running'
@@ -458,7 +460,7 @@ ok('a body nobody reads is called off without ending the session')
 var big = session.ask('POST', '/echo')
 session.data(big, large[0, MEGABYTE + 1])
 over = session.response(big)
-assert over.status == 413, 'a body too large for its route is refused'
+assert over.status == 413, 'a body too large for its route gets a 413'
 assert over.body.to_string() == 'keep it under a megabyte', 'in the same words'
 assert over.fields['x-around'] == '/echo', 'inside the middleware'
 page = session.ask('GET', '/ping', nil, true)
@@ -475,7 +477,7 @@ while session.replies[hinted].hints.is_empty() {
 }
 session.data(hinted, 'hello'.to_bytes(), true)
 assert as_json(session.response(hinted)).total == 5,
-    'a client that asks is told to go on'
+    'a client that sends Expect: 100-continue gets 100 Continue'
 ok('100 Continue works over HTTP/2')
 
 var cancelled = session.ask('PUT', '/files/cancelled')
@@ -518,7 +520,7 @@ assert session.response(events).reset == nil,
 
 var early = session.ask('GET', '/events', nil, true)
 assert session.response(early).reset == 7,
-    'and one opened during a transfer is told to ask again'
+    'and one opened during a transfer is reset with REFUSED_STREAM'
 session.data(moving, 'x'.to_bytes(), true)
 assert session.response(moving).status == 200, 'the transfer is fine'
 
@@ -560,7 +562,7 @@ assert as_json(sealed.response()).total == 4,
 assert sealed.response().body.to_string() == 'pong', 'loses neither'
 sealed.ask('PUT', '/refused', ['Content-Length: ${large.length()}'])
 sealed.send(large)
-assert sealed.response().status == 403, 'a refusal is legible'
+assert sealed.response().status == 403, 'the 403 response arrives'
 assert sealed.closes(), 'and then the connection closes'
 sealed.close()
 ok('a TLS session moves with its connection')
@@ -599,7 +601,7 @@ catch {
 } as error {
   goodbye = error.message
 }
-assert goodbye == 'the server ended the session', 'which then says goodbye'
+assert goodbye == 'the server ended the session', 'which then ends the session'
 parting.close()
 secure[0].join(60)
 ok('an HTTP/2 transfer finishes after its server is stopped')
@@ -668,7 +670,7 @@ third.ask('PUT', '/files/third', ['Content-Length: ${large.length()}'])
 third.send(large)
 var full = third.response()
 assert full.status == 503, 'one more has no room'
-assert full.fields['retry-after'] == '30', 'and is told when to try again'
+assert full.fields['retry-after'] == '30', 'and has a Retry-After header'
 assert full.body.to_string() == 'come back later', 'in the words of busy()'
 assert full.fields['x-around'] == '/files/third', 'inside the middleware'
 third.close()
@@ -690,7 +692,7 @@ assert also_waiting.response().status == 200, 'and the next'
 running.close()
 waiting.close()
 also_waiting.close()
-ok('a transfer there is no room for is told to come back later')
+ok('a transfer without room gets a 503 with Retry-After')
 
 # ===========================================================================
 # Stopping
@@ -730,7 +732,7 @@ for at in [alone[1], listen_channel.recv(60)] {
   assert_usable(peer, 'too')
   peer.ask('PUT', '/refused', ['Content-Length: ${large.length()}'])
   peer.send(large)
-  assert peer.response().status == 403, 'a refusal is legible'
+  assert peer.response().status == 403, 'the 403 response arrives'
   peer.close()
 
   var both = Session.dial(at)

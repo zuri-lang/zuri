@@ -164,5 +164,5 @@ for wrong in [0, -1, 'lots'] {
   assert refused, 'max_buffer ${wrong} was accepted'
 }
 
-echo 'a wrong max_buffer is refused'
+echo 'a wrong max_buffer raises an error'
 os.remove_dir(scratch, true)

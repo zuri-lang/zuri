@@ -845,7 +845,7 @@ impl Bzip2Decoder {
 
   /// The counterpart of `DeflateDecoder::feed()`: adds input that
   /// continues the current stream, and returns everything that it makes
-  /// available, or `None` if that's more than `limit`.
+  /// available, or `None` if that is more than `limit`.
   pub fn feed(&mut self, data: &[u8], limit: Option<usize>) -> Result<Option<Vec<u8>>, Bzip2Error> {
     if self.input_pos > 0 {
       self.input.drain(..self.input_pos);

@@ -103,8 +103,8 @@
  *
  * ## Lines of values
  *
- * `parse_with_lines()` also tells where each value is, so that a program can
- * point to the line with a mistake in someone's file:
+ * `parse_with_lines()` also returns the line of each value, so that a program
+ * can point to the line of a mistake in a file:
  *
  * ```zuri
  * import yaml
@@ -578,7 +578,7 @@ class _Parser {
   }
 
   # Remember the line of an entry, and the entries of its value. `lines` is nil
-  # if nobody asked for lines.
+  # when lines were not requested.
   _keep(lines, key, line) {
     if lines != nil {
       lines[key] = { line, lines: self._inside }
@@ -2507,8 +2507,8 @@ class Document {
 
   /**
    * The keys that a mapping has more than once, each with its `path`, its
-   * `name` and the `line` where it's defined again. The last definition is the
-   * one in `value`.
+   * `name` and the `line` where it is defined again. The last definition
+   * is the one in `value`.
    * @type list
    */
   var repeated = []
@@ -2524,9 +2524,9 @@ class Document {
   }
 
   /**
-   * Finds the line of a value: where its key is, or its entry in a sequence.
-   * A value that was merged with `<<` or repeated with an alias is where it's
-   * written in the file.
+   * Finds the line of a value: where its key is, or its entry in a
+   * sequence. A value that was merged with `<<` or repeated with an alias
+   * is where it is written in the file.
    *
    * ```zuri
    * import yaml
@@ -2540,7 +2540,7 @@ class Document {
    *
    * @param list path The keys and the positions in sequences that lead to the
    *    value, the first one at the top of the document.
-   * @return number The line, starting at 1. If the value doesn't exist, it's
+   * @return number The line, starting at 1. If the value does not exist, it is
    *    the line of the closest one around it that does.
    */
   line_of(path: list) {

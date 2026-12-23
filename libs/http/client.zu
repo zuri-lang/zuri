@@ -376,7 +376,7 @@ class HttpClient {
    * | `stream` | leave the body unread on `response.body_reader` |
    * | `decode_content` | overrides the client setting |
    *
-   * A large body doesn't have to be in memory. A file is sent from its
+   * A large body does not have to be in memory. A file is sent from its
    * start, and a function is called with a `BodyWriter`, whose `write()`
    * sends the next part:
    *
@@ -392,8 +392,9 @@ class HttpClient {
    *
    * A function's body is sent in chunks over HTTP/1.1, unless
    * `content_length` is given. The function is only called once, so a
-   * request with one isn't repeated: a redirect that asks for the same body
-   * at another address is returned instead of followed.
+   * request with a function as its body is not sent again. A redirect
+   * that asks for the same body at another address is returned without
+   * being followed.
    *
    * @param string method
    * @param string target
@@ -610,8 +611,8 @@ class HttpClient {
     if error == nil {
       response = h1.read_response(connection, request, settings)
     } else {
-      # A server can refuse a body without waiting for all of it, and close
-      # the connection. What it answered says more than the failed write.
+      # A server can reject a body before it has read all of it, and close
+      # the connection. Its response explains more than the failed write.
       if instance_of(error, ConnectionError) {
         catch {
           response = h1.read_response(connection, request, settings)

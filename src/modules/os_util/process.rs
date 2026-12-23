@@ -9,9 +9,9 @@
 //! each pipe gets its own background thread draining it into a
 //! shared buffer as fast as the child produces output, and
 //! `read_stdout`/`read_stderr` just pull from that buffer — the
-//! script's own read timing can never back-pressure the child, unless
-//! `max_buffer` asks for that: the thread then stops reading once that
-//! much output is waiting, and the child waits on its own pipe.
+//! script's own read timing never holds the child back. The exception is
+//! `max_buffer`: with it set, the thread stops reading once that much
+//! output is waiting, and the child then blocks on its own pipe.
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -100,8 +100,8 @@ struct DrainState {
   finished: bool,
   /// The most bytes to keep before the reader thread waits for a read.
   limit: Option<usize>,
-  /// Set once nothing can read this anymore. The reader thread then
-  /// keeps the pipe flowing, so the child runs on, and drops the output.
+  /// Set once nothing can read this anymore. The reader thread then keeps
+  /// reading the pipe and drops the output, so the child keeps running.
   abandoned: bool,
 }
 

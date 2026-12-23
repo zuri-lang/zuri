@@ -98,9 +98,9 @@ same reason as the imports above.
 ## pcre2
 
 The bindings to PCRE2, with a working `RegexBuilder::disable_utf_check()`.
-Unless told not to, PCRE2 checks that the whole subject is valid UTF-8
-before each match, so finding every match in a long text takes quadratic
-time. Zuri strings are always valid UTF-8. Upstream turned the method into
-a no-op, because its subjects can be any bytes.
+By default, PCRE2 checks that the subject is valid UTF-8 before each match,
+so finding every match in a long text takes quadratic time. Zuri strings are
+always valid UTF-8. Upstream turned the method into a no-op, because its
+subjects can be any bytes.
 
 The patch changes `src/bytes.rs`.

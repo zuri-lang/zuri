@@ -61,8 +61,8 @@ echo yaml.parse('name: zuri\ntags:\n  - fast\n  - small')
 Anchors, aliases, tags, documents with several parts and block scalars are
 all supported.
 
-`parse_with_lines()` also tells on which line each value is, for pointing to a
-mistake in a file:
+`parse_with_lines()` also returns the line of each value, so that you can
+point to a mistake in a file:
 
 ```zuri
 import yaml
@@ -511,8 +511,8 @@ false
 
 A range accepts pre-releases only if it names one. [Version
 Ranges](ch27-01-projects.md#version-ranges) lists every way to write a range.
-`parse()` raises a `SemverError` if a text isn't a version, and `is_valid()`
-and `is_valid_range()` tell you in advance.
+`parse()` raises a `SemverError` if a text isn't a version. To check a text
+first, use `is_valid()` or `is_valid_range()`.
 
 ### `array`
 

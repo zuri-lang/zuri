@@ -798,7 +798,7 @@ class LiveBody {
  * @param Connection connection
  * @param HttpRequest request
  * @param ?dict options: `body` (`bytes` or a `StreamedBody`, which is sent
- *    in chunks if its length isn't known), and `origin_form` (default
+ *    in chunks if its length is not known), and `origin_form` (default
  *    `true`), which controls whether the target is written as a path or
  *    as an absolute URL, as a request to a forward proxy needs
  * @throws ConnectionError, TimeoutError

@@ -436,19 +436,19 @@ cut_short.feed(sample[0, 1100])
 assert !cut_short.is_done(), 'is_done() must be false in the middle'
 assert raises(@() => cut_short.close()),
     'close() must raise in the middle of an entry'
-ok('TarReader notices an archive that ends too early')
+ok('TarReader raises an error for an archive that ends too early')
 
 var strict = tar.TarWriter(@(piece) {})
 
 strict.start({ filename: 'a', size: 3 })
 assert raises(@() => strict.write('four'.to_bytes())),
-    'more content than announced must be refused'
+    'more content than announced must raise an error'
 strict.write('tw'.to_bytes())
 assert raises(@() => strict.start({ filename: 'b' })),
     'the next entry must wait for the whole content'
 assert raises(@() => strict.close()),
-    'close() must refuse an entry with missing content'
-ok('TarWriter insists on the size in the header')
+    'close() must raise an error for an entry with missing content'
+ok('TarWriter keeps to the size in the header')
 
 # Numbers that don't fit into the digits of their fields.
 var large = nil
@@ -568,7 +568,7 @@ assert raises(@() {
   )
 }),
     'a damaged pax header must raise'
-ok('a damaged pax header is refused')
+ok('a damaged pax header raises an error')
 
 # ---------------------------------------------------------------------------
 # Links
@@ -684,10 +684,10 @@ if os.platform != 'windows' {
   ] {
     catch {
       extract_all(entries)
-      assert false, 'a link that leads out must be refused'
+      assert false, 'a link that leads out must raise an error'
     } as e {
       assert instance_of(e, tar.TarCorruptedError),
-          'a link that leads out must be refused with TarCorruptedError'
+          'a link that leads out must raise a TarCorruptedError'
     }
   }
 
@@ -751,7 +751,9 @@ if os.platform != 'windows' {
       'an existing link that leads out must not be followed'
   assert file(outside).read() == 'untouched',
       'nothing outside of the directory may change'
-  ok('extract() refuses links that lead out of the output directory')
+  ok(
+    'extract() raises an error for links that lead out of the output directory',
+  )
 }
 
 # ---------------------------------------------------------------------------

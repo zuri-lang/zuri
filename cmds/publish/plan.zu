@@ -187,7 +187,7 @@ def prepare(root: string, options: ?dict) {
     for dependency in found.dependencies(false) {
       if dependency.kind != 'registry' {
         problems.append(
-          '${dependency.name} is a ${dependency.kind} dependency; a published package can only ' +
+          '${dependency.name} is a ${dependency.kind} dependency. A published package can only ' +
               'depend on packages from a registry',
         )
       }

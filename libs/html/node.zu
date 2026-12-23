@@ -193,8 +193,8 @@ class Node {
    *
    * The XML parser sets it on every node it creates. A node inserted
    * into another one takes that node's value, and so does everything
-   * under it. The value decides how the node is serialized, and whether
-   * names keep their case: an XML document is case-sensitive
+   * under it. The value controls how the node is serialized, and
+   * whether names keep their case: an XML document is case-sensitive
    * throughout, even for elements in the HTML namespace.
    */
   var xml = false
@@ -686,7 +686,7 @@ class Node {
   /**
    * The text of every `Text` and `CDATASection` node under this one,
    * joined together in document order. Comments, processing
-   * instructions and doctypes don't contribute anything.
+   * instructions and doctypes are left out.
    *
    * `Text` and `Comment` override this to return their own data.
    *
@@ -732,7 +732,7 @@ class Node {
    *
    * The children of a node of an XML document are written as XML
    * instead. Each child declares the namespaces it uses, so the result
-   * reads correctly on its own.
+   * can be parsed on its own.
    *
    * @returns string
    */
@@ -773,7 +773,7 @@ class Node {
    *
    * @param string source
    * @returns Node
-   * @throws XmlError on a node of an XML document, when _source_ isn't
+   * @throws XmlError on a node of an XML document, when _source_ is not
    *   well-formed.
    */
   set_inner_html(source: string) {
@@ -793,7 +793,7 @@ class Node {
    * The markup of this node, including its own tags.
    *
    * For a `Document`, this is the whole document. For a `Text` node,
-   * it's the escaped text, and for a `Comment`, it's `<!--...-->`. A
+   * it is the escaped text, and for a `Comment`, it is `<!--...-->`. A
    * node of an XML document is written as XML.
    *
    * @returns string
@@ -822,7 +822,7 @@ class Node {
    * @returns list
    * @throws HierarchyError when this node has no parent, since there
    *   would be nowhere to put the result.
-   * @throws XmlError on a node of an XML document, when _source_ isn't
+   * @throws XmlError on a node of an XML document, when _source_ is not
    *   well-formed.
    */
   set_outer_html(source: string) {
@@ -1155,7 +1155,7 @@ class Text < Node {
 /**
  * A CDATA section, `<![CDATA[...]]>`, which only an XML document has.
  *
- * The text inside one is read as it's written, so `<` and `&`
+ * The text inside one is read as it is written, so `<` and `&`
  * need no escaping there. A `CDATASection` is a kind of `Text`, as in
  * the DOM, so `text_content()` includes it. `is_text()` is `false` for
  * one, because `is_text()` compares the node type.
@@ -1197,14 +1197,15 @@ class CDATASection < Text {
  * has.
  *
  * The XML declaration at the start of a document looks like one, but it
- * isn't a node. The document keeps it in `xml_declaration`.
+ * is not a node. The document keeps it in `xml_declaration`.
  *
  * @printable
  */
 class ProcessingInstruction < Node {
 
   /**
-   * The name right after `<?`, which says what the instruction is for.
+   * The name right after `<?`, which identifies the application that
+   * the instruction is for.
    */
   var target = ''
 
@@ -1356,8 +1357,8 @@ class DocumentType < Node {
   /**
    * The declarations between `[` and `]` in the doctype of an XML
    * document, as they were written, or an empty string when
-   * there are none. They're written back out with the doctype, so a
-   * document that's read and written again keeps its entities and
+   * there are none. They are written back out with the doctype, so a
+   * document that is read and written again keeps its entities and
    * attribute defaults.
    */
   var internal_subset = ''
@@ -1511,11 +1512,11 @@ class Document < Node {
    * The XML declaration an XML document started with, or `nil` when it
    * had none, which is always the case for an HTML document.
    *
-   * It's a dictionary with `version`, `encoding` and `standalone`.
+   * It is a dictionary with `version`, `encoding` and `standalone`.
    * `version` is the string the declaration gave, such as `'1.0'`.
    * `encoding` is the encoding name it gave, or `nil`. `standalone` is
    * `true` for `standalone="yes"`, `false` for `standalone="no"` and
-   * `nil` when it isn't there. Serializing the document writes the
+   * `nil` when it is not there. Serializing the document writes the
    * declaration back with the same values, except that an encoding
    * other than UTF-8 is written as `UTF-8`, which is what the serialized
    * string is saved as.
@@ -1524,13 +1525,14 @@ class Document < Node {
 
   /**
    * The entity references an XML document left out because their text
-   * wasn't read, in the order they appeared. General entities are listed
+   * was not read, in the order they appeared. General entities are listed
    * by name, such as `'sender'`, and parameter entities in the
-   * internal subset as `'%name'`. It's always empty for an HTML
+   * internal subset as `'%name'`. It is always empty for an HTML
    * document.
    *
-   * XML lets a processor that doesn't read the external DTD skip these
-   * references, and asks it to tell you which ones it skipped. See
+   * The XML specification allows a processor that does not read the
+   * external DTD to skip these references, as long as it reports which
+   * ones it skipped. See
    * {html.xml} for when a reference is skipped and when it raises an
    * `XmlError`.
    */
@@ -1660,9 +1662,9 @@ class Document < Node {
   }
 
   /**
-   * A copy of the document, carrying its quirks mode, parse errors, XML
-   * declaration and skipped entities across. As with any node the copy
-   * is shallow unless _deep_ is `true`.
+   * A copy of the document, with its quirks mode, parse errors, XML
+   * declaration and skipped entities. As with any node, the copy is
+   * shallow unless _deep_ is `true`.
    *
    * @returns Document
    */
@@ -1907,10 +1909,10 @@ class Element < Node {
   var tag_name = ''
 
   /**
-   * The namespace this element lives in. In an HTML document that's one
+   * The namespace of this element. In an HTML document that is one
    * of `HTML_NAMESPACE`, `SVG_NAMESPACE` or `MATHML_NAMESPACE`.
    *
-   * In an XML document it's the namespace URI that the element's prefix,
+   * In an XML document it is the namespace URI that the element's prefix,
    * or the default namespace, is bound to, or `nil` for an element in no
    * namespace.
    *
@@ -1942,8 +1944,8 @@ class Element < Node {
 
   /**
    * Namespace URIs for the attributes that have one, keyed by the same
-   * qualified name used in `attributes`. `nil` until a namespaced
-   * attribute is actually seen, which for ordinary HTML is never.
+   * qualified name used in `attributes`. `nil` when the element has no
+   * namespaced attribute, as is the case for ordinary HTML elements.
    *
    * In an XML document a prefixed attribute is in the namespace its
    * prefix is bound to, and a namespace declaration is in
@@ -2030,10 +2032,10 @@ class Element < Node {
    * not carry it.
    *
    * The lookup folds ASCII case for HTML elements of an HTML document,
-   * so `get_attribute('HREF')` and `get_attribute('href')` are the same
-   * question. For foreign elements and in an XML document the name is
-   * matched exactly, because SVG really does distinguish `viewBox` from
-   * `viewbox`.
+   * so `get_attribute('HREF')` and `get_attribute('href')` find the same
+   * attribute. For foreign elements and in an XML document the name is
+   * matched exactly, because SVG treats `viewBox` and `viewbox` as
+   * different names.
    *
    * @param string name
    * @returns ?string
@@ -2162,7 +2164,7 @@ class Element < Node {
    * `xs:element`, or `nil` when the name has no prefix.
    *
    * Only an element of an XML document can have a prefix. In an HTML
-   * document a colon is just part of the name, as in the DOM.
+   * document a colon is part of the name, as in the DOM.
    *
    * @returns ?string
    */
@@ -2379,7 +2381,7 @@ class Element < Node {
    */
   _clone_self() {
     # The constructor reads `nil` as the HTML namespace, and an element of
-    # an XML document can be in no namespace at all.
+    # an XML document can be in no namespace.
     var copy = Element(
       self.tag_name,
       self.namespace == nil ? '' : self.namespace,

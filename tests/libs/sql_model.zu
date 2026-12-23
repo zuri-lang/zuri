@@ -815,7 +815,7 @@ def test_associations() {
   assert moved.author == ada
   assert db.model(Post).find(engines.id).author_id == ada.id
 
-  # A key the checks refused is still the one saved once they pass.
+  # A key that failed the checks is the one saved once they pass.
   moved.author_id = grace.id
   moved.title = ''
 

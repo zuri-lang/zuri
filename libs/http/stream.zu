@@ -1021,7 +1021,7 @@ class Connection {
   }
 
   /**
-   * Whether `transport()` has changed since this was last asked, which
+   * Whether `transport()` has changed since the last call, which
    * happens once when a TLS handshake starts after a PROXY protocol
    * header. A readiness loop then watches the new transport instead.
    *
@@ -1072,7 +1072,7 @@ class Connection {
 
   /**
    * Queues `data` as one chunk of a chunked body, the same way `write()`
-   * queues anything else. It's framed where it's queued, so a large body
+   * queues anything else. It is framed where it is queued, so a large body
    * sent in many chunks needs no memory besides the queue.
    *
    * @param bytes data: not empty, since an empty chunk ends the body
@@ -1505,7 +1505,7 @@ def _tls_accept_safe(client, config) {
  *    timeout
  * @returns Connection
  * @throws ConnectionError if the TLS handshake fails, or the PROXY
- *    protocol header doesn't arrive or isn't valid
+ *    protocol header does not arrive or is not valid
  */
 def accept(client, options: ?dict) {
   var settings = options == nil ? {} : options

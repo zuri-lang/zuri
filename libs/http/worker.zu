@@ -48,8 +48,8 @@ var _MAX_PER_WORKER = 256
 # is not the only thing that can ever run in its own process.
 var _POOL_HEADROOM = 2
 
-# How many transfers can run at once, unless the `transfers` option says
-# something else.
+# How many transfers can run at once, unless the `transfers` option sets
+# another number.
 var _TRANSFERS = 16
 
 # How long an isolate added for a burst of transfers stays with nothing
@@ -97,21 +97,21 @@ def _build(setup, options, halt, relay, inbox) {
  * passes to it.
  *
  * This is in a module because it uses imported modules of its own
- * (`HttpServer` and `net`). A module can't be passed to an isolate, but
+ * (`HttpServer` and `net`). A module cannot be passed to an isolate, but
  * a function in a module is looked up by name inside the isolate, and
  * its imports are resolved again there.
  *
  * @param Channel connections: accepted sockets arrive here, and so do
  *    the parcels of connections whose transfer is over. The channel
- *    closes once there won't be any more.
+ *    closes once there will not be any more.
  * @param Channel halt: closed when the server is stopped, at which
  *    point every connection is closed
  * @param function(1) setup: called once with this worker's server
  * @param dict options
  * @param Channel relay: where this worker's `publish()` sends
  * @param Channel inbox: what the relay passes on to this worker
- * @param Channel ready: told once `setup` has run, with whether there
- *    are any routes for transfers
+ * @param Channel ready: gets a message once `setup` has run, saying
+ *    whether there are any routes for transfers
  * @param Channel transfers: where connections go for a transfer
  * @param Channel places: holds a message for each transfer that's running
  *    or waiting
@@ -186,16 +186,17 @@ def _take(loop, client) {
  * and nothing else meanwhile.
  *
  * @param Channel transfers: parcels arrive here, and the channel closes
- *    once there won't be any more
+ *    once there will not be any more
  * @param Channel connections: where a connection goes when its transfer
  *    is over
- * @param Channel places: gives up a message for each transfer that's over
+ * @param Channel places: one message is taken from it for each transfer
+ *    that ends
  * @param Channel halt: closed when the server is stopped
  * @param function(1) setup: called once with this isolate's server
  * @param dict options
  * @param Channel relay: where this isolate's `publish()` sends
- * @param Channel started: told once `setup` has run, with whether it went
- *    well
+ * @param Channel started: gets a message once `setup` has run, saying
+ *    whether it succeeded
  * @param ?number patience: how many seconds to wait for a transfer before
  *    ending, or `nil` to stay
  */
@@ -457,9 +458,10 @@ def _admit_waiting(loop, connections) {
  * `HttpServer.transfer()` can run at once, each in an isolate of its own
  * beside the workers. `setup` runs in those isolates too. One is there
  * from the start if there are any such routes, others are added when
- * transfers are waiting, and those end again after a minute with nothing
- * to do. `max_waiting_transfers` is how many more can wait their turn. Any
- * past that get the response `HttpServer.busy()` decides. With `transfers`
+ * transfers are waiting, and those stop again after a minute without a
+ * transfer. `max_waiting_transfers` is how many more can wait their turn.
+ * Any past that get the response that the handler set with
+ * `HttpServer.busy()` writes. With `transfers`
  * set to `0`, they run on the workers, where each one holds up the other
  * connections of its worker. Without the option, there are at most as many
  * as the pool has threads to spare when the server starts, which can be
@@ -506,7 +508,7 @@ def _admit_waiting(loop, connections) {
  *    `HttpServer` field to apply to every worker, such as
  *    `proxy_protocol`
  * @throws HttpError if the socket can't be bound
- * @throws ValueError if `proxy_protocol` lists something that isn't an
+ * @throws ValueError if `proxy_protocol` lists something that is not an
  *    address or a range
  * @throws IsolateError if `setup` raises an error in a worker, with the
  *    worker's own stack trace

@@ -34,7 +34,7 @@ describe('message_of', @{
     })
 
     expect(message_of(error)).to_equal(
-      'the files come to 3 MiB, more than the 1 MiB allowed; the largest are ' +
+      'the files come to 3 MiB, more than the 1 MiB allowed. The largest are ' +
           'data/big.bin (2 MiB), index.zu (2 KiB). Leave them out with exclude in [project]',
     )
   })

@@ -179,8 +179,8 @@ class.
 | `html.serialize` | Writing a document back out, minified or pretty |
 | `html.xml` | Reading and writing XML documents, and `XmlError` |
 | `html.entities` | Named character references, both directions |
-| `html.elements` | The element tables tree construction consults |
-| `html.namespaces` | The six namespace URIs the parsers deal in |
+| `html.elements` | The element tables used in tree construction |
+| `html.namespaces` | The six namespace URIs that the parsers use |
 
 ### `http`
 

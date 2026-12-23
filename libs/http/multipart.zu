@@ -6,7 +6,7 @@
  * A parsed upload arrives as `MultipartData` and `UploadedFile`
  * objects, and `MultipartBuilder` builds a body for sending.
  *
- * `parse()` reads a body that's already in memory, which is what
+ * `parse()` reads a body that is already in memory, which is what
  * `request.form()` and `request.files()` use. `read()` reads a body as
  * it arrives, from `request.body_reader` in a transfer, and writes each
  * file to disk as it comes in, so an upload can be larger than the
@@ -310,7 +310,7 @@ class MultipartData {
 
   /**
    * Deletes every file that `read()` wrote and that is still where it
-   * was written. Call it once you've moved the files you keep.
+   * was written. Call it once you have moved the files you keep.
    */
   discard() {
     for _name, uploads in self.files {
@@ -323,7 +323,7 @@ class MultipartData {
 
 /**
  * The boundary from a `Content-Type` value such as
- * `multipart/form-data; boundary=x8f2`, or `nil` when the value isn't a
+ * `multipart/form-data; boundary=x8f2`, or `nil` when the value is not a
  * multipart type or has no boundary.
  *
  * @param string content_type
@@ -446,7 +446,7 @@ def _read_part(result, body, start, end, max_file_size) {
   # A part is a file when it carries a filename, even an empty one:
   # that is what an <input type="file"> with nothing chosen sends, and
   # treating it as a text field would put an empty string where the
-  # application expects a file or nothing at all.
+  # application expects a file or nothing.
   if filename != nil {
     if max_file_size != nil and content.length() > max_file_size {
       content.dispose()
@@ -573,7 +573,7 @@ def _add_field(result, name, text) {
  *    (unlimited by default), `max_field_size` (1 MiB by default) and
  *    `folder` (the system's folder for temporary files by default)
  * @returns MultipartData
- * @throws ProtocolError if the body isn't a valid multipart message
+ * @throws ProtocolError if the body is not a valid multipart message
  * @throws TooLargeError if a limit is exceeded
  */
 def read(reader, boundary: ?string, options: ?dict) {

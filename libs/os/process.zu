@@ -541,7 +541,7 @@ class Process {
  *   to something slower, such as a network client.
  *
  *   With `max_buffer`, read the output before you call `wait()`, because
- *   a program that can't write its output doesn't exit. For the same
+ *   a program that cannot write its output does not exit. For the same
  *   reason, read the output in between when you send a large input with
  *   `write_stdin()` to a program that writes while it reads.
  *

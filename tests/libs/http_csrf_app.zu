@@ -71,7 +71,7 @@ def csrf_server(port_channel) {
   _run(server, port_channel)
 }
 
-# A store that counts what it's asked to write.
+# A session store that counts its writes.
 class _CountingStore < MemoryStore {
   var writes = 0
 
@@ -82,10 +82,10 @@ class _CountingStore < MemoryStore {
 }
 
 /**
- * A server whose visitors get tokens without a session: `/form` hands
- * one out, `/sign-in` starts a session, a post to `/form` is accepted
- * only with the right token, and `/writes` says how often the session
- * store was written to.
+ * A server whose visitors get tokens without a session. `/form`
+ * returns a token, `/sign-in` starts a session, a post to `/form`
+ * passes only with the right token, and `/writes` returns how many
+ * times the session store was written to.
  *
  * @param Channel port_channel
  */

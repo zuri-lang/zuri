@@ -48,9 +48,9 @@
  * ## Archives that arrive in pieces
  *
  * `TarReader` reads an archive while it arrives, for example from another
- * program or over a network, and `TarWriter` hands an archive to a function
- * as it's written. Neither needs a file, and they only keep a small part of
- * the archive in memory:
+ * program or over a network, and `TarWriter` passes an archive to a
+ * function in pieces as it is written. Neither needs a file, and they
+ * only keep a small part of the archive in memory:
  *
  * ```zuri
  * import compress.tar
@@ -537,7 +537,7 @@ class TarReader {
   /**
    * Call this when nothing more arrives.
    *
-   * @throws TarCorruptedError if the archive isn't complete
+   * @throws TarCorruptedError if the archive is not complete
    */
   close() {
     if self._left > 0 or self._skip > 0 or !self._rest.is_empty() {
@@ -614,7 +614,7 @@ class TarWriter {
    * are in `link`.
    *
    * @param dict header
-   * @throws TarIOError if the content of the last entry isn't complete
+   * @throws TarIOError if the content of the last entry is not complete
    */
   start(header: dict) {
     self._finish()
@@ -663,7 +663,7 @@ class TarWriter {
    * Writes a part of the content.
    *
    * @param bytes data
-   * @throws TarIOError if it's more than the size in the header
+   * @throws TarIOError if it is more than the size in the header
    */
   write(data: bytes) {
     if data.length() > self._left {
@@ -690,7 +690,7 @@ class TarWriter {
   /**
    * Ends the archive.
    *
-   * @throws TarIOError if the content of the last entry isn't complete
+   * @throws TarIOError if the content of the last entry is not complete
    */
   close() {
     self._finish()
@@ -1281,8 +1281,8 @@ class Tar {
    * Adds the specified `directory` recursively to the archive
    * and set's it path in the archive to `dir`.
    *
-   * Symbolic links are added as links. What they lead to isn't added,
-   * and neither is the archive itself if it's in the directory.
+   * Symbolic links are added as links. What they lead to is not added,
+   * and neither is the archive itself if it is in the directory.
    *
    * @param {string} directory
    * @param {list} file_blacklist if not empty, this function

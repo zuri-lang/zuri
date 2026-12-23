@@ -77,11 +77,11 @@ the networks to trust
   [PASS] just past it
   [PASS] none
   [PASS] none contain nothing
-  [PASS] nonsense is refused
-  [PASS] 10.0.0.0/33 is refused
-  [PASS] 10.0.0.0/x is refused
-  [PASS] fd00::/129 is refused
-  [PASS] 42 is refused
+  [PASS] nonsense raises an error
+  [PASS] 10.0.0.0/33 raises an error
+  [PASS] 10.0.0.0/x raises an error
+  [PASS] fd00::/129 raises an error
+  [PASS] 42 raises an error
 reading off a socket
   [PASS] nothing arrived yet
   [PASS] a piece of it
@@ -104,5 +104,5 @@ reading off a socket
   [PASS] without a balancer
   [PASS] a health check is local
   [PASS] and keeps the real peer
-  [PASS] with no balancer to tell apart
+  [PASS] with no balancer address
 101 passed

@@ -29,5 +29,5 @@ serve_connection()
   [PASS] and then the TLS handshake
   [PASS] a connection without a header is closed
   [PASS] and reported
-  [PASS] a bad list is refused before anything starts
+  [PASS] a bad list raises an error before anything starts
 27 passed

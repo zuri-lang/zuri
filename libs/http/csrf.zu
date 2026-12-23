@@ -95,11 +95,12 @@
  *
  * ### Visitors without a session
  *
- * A token kept in the session means that every visitor who opens a form,
+ * When tokens are kept in the session, each visitor who opens a form,
  * such as a sign-in page, gets a session written to the store. With a
  * `secret`, a request that has no session gets a token tied to a random
- * identifier in a cookie of its own instead. The token is that
- * identifier signed with the secret, so nothing is stored:
+ * identifier instead, and the identifier is kept in a cookie of its
+ * own. The token is the identifier signed with the secret, so the
+ * server stores nothing:
  *
  * ```zuri,ignore
  * server.use(http.session({ secret: env.require('SESSION_SECRET') }))
@@ -113,21 +114,24 @@
  * )
  * ```
  *
- * A request whose session has an identifier is held to the session's
- * token, and any other request to its cookie's. A session that starts
- * on a visitor's request takes their tokens over, so a form they have
- * open keeps working when, say, the first step of a sign-in stores
- * something. `regenerate()` ends them, as it ends a session's tokens.
- * So a token issued before sign-in stops working once the visitor is
- * signed in, and a cookie planted on a visitor can't carry a token the
- * attacker knows into their account. This works without
- * `http.session()` too, for an application without sessions.
+ * A request is checked against its session's token when the session
+ * has an identifier, and against the token of its cookie otherwise. A
+ * session that starts on a visitor's request takes over the visitor's
+ * tokens, so a form that they already have open still works after the
+ * first step of a sign-in stores something in the session.
+ * `regenerate()` replaces these tokens, as it does for any session. A
+ * token issued before sign-in therefore stops working once the visitor
+ * is signed in, and an attacker who plants the cookie on a visitor
+ * cannot use a token they know in that visitor's account.
  *
- * The cookie lasts until the browser closes or a session takes the
- * tokens over, and is `HttpOnly` and `SameSite=Lax`. Over HTTPS, give
- * it a name that starts with `__Host-` and set `secure`, so that no
- * other site on the same domain can set it. Every worker must be given
- * the same secret.
+ * Tokens for visitors also work without `http.session()`, in an
+ * application that has no sessions.
+ *
+ * The cookie lasts until the browser closes or a session takes over its
+ * tokens. It is `HttpOnly` and `SameSite=Lax`. Over HTTPS, give it a
+ * name that starts with `__Host-` and set `secure`, so that other sites
+ * on the same domain cannot set it. All workers must use the same
+ * secret.
  *
  * ### Options
  *
@@ -136,8 +140,8 @@
  * | `origins` | `[]` | other origins trusted to send requests that change something, such as `'https://app.example.com'` |
  * | `exempt` | `nil` | a list of path prefixes, or a function that takes the request and returns `true`, for requests the check skips |
  * | `tokens` | `false` | whether to require a token from the session as well |
- * | `secret` | `nil` | text or bytes that signs the tokens of requests without a session, so that issuing one stores nothing |
- * | `cookie` | `'_csrf'` | the cookie that holds the identifier those tokens are tied to |
+ * | `secret` | `nil` | text or bytes used to sign the tokens of requests without a session, so that these tokens are not stored |
+ * | `cookie` | `'_csrf'` | the name of the cookie that holds the identifier these tokens are tied to |
  * | `secure` | `false` | whether that cookie is only sent over HTTPS |
  * | `field` | `'_csrf'` | the form field a token is read from |
  * | `header` | `'X-CSRF-Token'` | the header a token is read from |
@@ -208,8 +212,8 @@ var _DEFAULTS = {
 # Where the token is kept in the session.
 var _SESSION_KEY = '_csrf'
 
-# Where a request notes the identifier of a visitor it issued a token
-# to, for the cookie that goes out once the rest of the chain has run.
+# The key in `request.context` that holds the identifier of a visitor
+# who was given a token, so that `finish()` can set their cookie.
 var _ISSUED = '_csrf_visitor'
 
 # The size of the token's secret, in bytes, and the length of a masked
@@ -224,13 +228,14 @@ var _MASKED_LENGTH = 86
  *
  * The middleware also makes `request.csrf_token()` available to every
  * handler after it, for a server that has `tokens` on. With a `secret`,
- * it sets the cookie of a visitor who was given a token once the
- * handler has run, or hands their tokens to a session that started on
- * that request.
+ * once the handler has run, it sets the cookie of a visitor who was
+ * given a token, or passes the visitor's tokens to a session that
+ * started during the request.
  *
- * @note A response that has started being sent can't carry that
- *    cookie, and the tokens on it are then refused like any other
- *    without their cookie. Issue a token before you start streaming.
+ * @note The cookie cannot be added to a response that has already
+ *    started being sent. Tokens issued on such a response then fail the
+ *    check, like any other token without its cookie. Issue tokens
+ *    before you start streaming.
  *
  * @param ?dict options: see the table in the module description
  * @returns function(3)
@@ -256,8 +261,8 @@ def csrf(options: ?dict) {
 
     guard.finish(request, response)
 
-    # The cookie goes out either way, and then the failure carries on to
-    # whoever handles it.
+    # The cookie is set even when the handler raised an error, which is
+    # then raised again.
     if error {
       raise error
     }
@@ -277,7 +282,7 @@ class _Guard {
   }
 
   # A masked copy of the session's token, which is created on first
-  # use, or of a visitor's.
+  # use, or of the visitor's token.
   token(request) {
     if !self._config.tokens {
       raise CsrfError(
@@ -295,10 +300,10 @@ class _Guard {
     return _mask(adopted == nil ? self._secret(current, true) : adopted)
   }
 
-  # Runs once the rest of the chain is done. A session that started on
-  # this request takes over the visitor's tokens, and their cookie goes
-  # once a session holds them. Otherwise a visitor who was given a token
-  # gets the cookie it is tied to.
+  # Runs after the rest of the chain. A session that started during
+  # this request takes over the visitor's tokens, and the visitor's
+  # cookie is then cleared. Otherwise a visitor who was given a token
+  # gets the cookie that the token is tied to.
   finish(request, response) {
     if self._config.secret == nil {
       return
@@ -311,8 +316,8 @@ class _Guard {
       return
     }
 
-    # Asking makes the response vary by cookie, and it does: what
-    # happens to the visitor cookie depends on the session.
+    # What happens to the visitor cookie depends on whether the session
+    # has an identifier.
     var current = request.context.get('session', nil)
     var in_session = current != nil and current.id() != nil
 
@@ -470,8 +475,8 @@ class _Guard {
     return util.secure_equals(presented, secret) ? nil : 'invalid token'
   }
 
-  # Whether `request` is held to a visitor's token: there's a secret to
-  # sign it with, and no session with an identifier.
+  # Whether `request` is checked against a visitor's token, which is the
+  # case when there is a secret and no session with an identifier.
   _for_visitor(request) {
     if self._config.secret == nil {
       return false
@@ -482,10 +487,10 @@ class _Guard {
     return current == nil or current.id() == nil
   }
 
-  # The identifier in a visitor's cookie, or `nil` without a usable one.
-  # With `create`, which only issuing a token does, a visitor without
-  # one gets a new identifier, and the request notes it for
-  # `finish()`.
+  # The identifier in the visitor's cookie, or `nil` when there is no
+  # valid one. With `create`, which is only passed when a token is
+  # issued, a visitor without an identifier gets a new one, which is kept
+  # in `request.context` for `finish()`.
   _visitor_id(request, create) {
     var noted = request.context.get(_ISSUED, nil)
 
@@ -516,9 +521,9 @@ class _Guard {
 
   # Binds the secret of a visitor's tokens to a session that started on
   # their request and has no tokens yet, so the pages they have open
-  # keep working, and returns it. A session that `regenerate()` gave a
-  # new identifier gets tokens of its own, which is how signing in ends
-  # the visitor's.
+  # keep working, and returns the secret. A session that `regenerate()`
+  # gave a new identifier gets tokens of its own, so the visitor's
+  # tokens stop working at sign-in.
   _adopt(request, current) {
     if self._config.secret == nil or
         current.id() == nil or
@@ -541,8 +546,8 @@ class _Guard {
     return secret
   }
 
-  # The secret behind a visitor's tokens, which only this server can
-  # work out from their identifier.
+  # The secret of a visitor's tokens: an HMAC of their identifier, keyed
+  # with the server's secret.
   _visitor_secret(id) {
     var digest = hash.hmac_sha256(self._config.secret, 'csrf ' + id, true)
     var secret = _encode(digest)
@@ -664,7 +669,7 @@ def _configure(options) {
     }
 
     if !config.tokens {
-      raise CsrfError('secret signs tokens, so it needs tokens: true')
+      raise CsrfError('secret is only used with tokens: true')
     }
   }
 
@@ -777,8 +782,8 @@ def _with_port(authority, default_port) {
   return authority
 }
 
-# Whether `value` can be the name of a cookie, as a response would
-# judge it when the cookie is set.
+# Whether `value` is a valid cookie name, by the check that setting a
+# cookie on a response makes.
 def _is_cookie_name(value) {
   if !is_string(value) {
     return false
@@ -799,9 +804,8 @@ def _is_cookie_name(value) {
   return true
 }
 
-# Whether `value` is an identifier this module could have given a
-# visitor: 32 bytes in base64url, written the way `_encode()` writes
-# them.
+# Whether `value` has the form of a visitor identifier: 32 bytes in
+# base64url, as `_encode()` writes them.
 def _is_visitor_id(value) {
   if !is_string(value) or value.length() != 43 {
     return false
@@ -820,8 +824,8 @@ def _is_visitor_id(value) {
   return fits
 }
 
-# The answer depended on the cookie, so a shared cache must not hand it
-# to the next visitor.
+# The response depends on the cookie, so a shared cache must not reuse
+# it for other visitors.
 def _vary(response) {
   for value in response.headers.get_all('vary') {
     for part in value.split(',') {

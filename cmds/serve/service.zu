@@ -162,7 +162,7 @@ def publish(nyssa, token: dict, data: bytes, metadata: dict, address: string) {
   }
 
   # The archive is checked by the same module the zuri commands use, so
-  # anything that wouldn't install safely is refused here too.
+  # an archive that would not install safely fails here too.
   var inspected
 
   catch {

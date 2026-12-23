@@ -43,7 +43,7 @@
  * `extract()`, for the common case of archiving a whole file or
  * directory, or extracting a whole archive. `tar.TarWriter`,
  * `tar.TarReader` and `zip.ZipWriter` are for archives that are sent or
- * received while they're made, without a file.
+ * received while they are made, without a file.
  *
  * Extracting refuses to write outside the destination directory, even if
  * the archive contains entry names with `../` in them, which is the "Zip

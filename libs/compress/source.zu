@@ -85,7 +85,7 @@ class CompressedSource {
 
   /**
    * Returns the next bytes: exactly `length` of them, or fewer at the end of
-   * the stream. Without a length, it returns everything that's left.
+   * the stream. Without a length, it returns everything that is left.
    *
    * @param ?number length
    * @returns bytes

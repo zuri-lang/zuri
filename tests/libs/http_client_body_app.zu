@@ -6,7 +6,7 @@
 import hash
 import http
 
-# Says what arrived as the body of a request.
+# Answers with what arrived as the body of a request.
 def _describe(request, response) {
   var content = bytes(0)
   var piece = request.body_reader.read()
@@ -60,7 +60,7 @@ def routes(server) {
     })
   })
 
-  # Wants other credentials than the first ones.
+  # Asks for other credentials than the first ones.
   server.transfer('PUT', '/guarded', @(request, response) {
     if request.headers.get('authorization', '') != 'second' {
       request.body_reader.drain(100000000)
@@ -79,7 +79,7 @@ def routes(server) {
 /**
  * Runs the server until a request to `/quit`.
  *
- * @param Channel channel: told the bound address
+ * @param Channel channel: receives the bound address
  * @param dict options
  */
 def serve(channel, options) {

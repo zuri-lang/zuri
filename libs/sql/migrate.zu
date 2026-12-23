@@ -711,8 +711,8 @@ class Migrator {
   }
 
   # Creates the record's table the first time it is needed. It holds the
-  # lock for this, because PostgreSQL can refuse a table that two
-  # sessions create at once, even with `if not exists`.
+  # lock for this, because PostgreSQL can fail to create a table that
+  # two sessions create at once, even with `if not exists`.
   _prepare() {
     if self.connection.schema.has_table(self.table) {
       return

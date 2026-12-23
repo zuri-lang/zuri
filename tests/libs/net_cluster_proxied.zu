@@ -264,7 +264,7 @@ catch {
 } as error
 
 check(
-  'a bad range is refused at the start',
+  'a bad range raises an error at the start',
   error.message,
   "'10.0.0.0/40' has a prefix longer than 32 bits",
 )

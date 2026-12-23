@@ -216,7 +216,7 @@ var cut = file(large_path, 'rb').read()
 file(cut_path, 'wb').write(cut[0, cut.length() - 100])
 assert raises(@() => bzip2.BzFile(cut_path).read()),
     'a file that ends too early must raise'
-ok('BzFile notices a file that ends too early')
+ok('BzFile raises an error for a file that ends too early')
 
 # Files can have several parts, for example from compressing them on several
 # processors.

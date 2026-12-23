@@ -995,7 +995,7 @@ pub fn big_shr(a: BigInt, b: BigInt) -> Result<BigInt, String> {
   shift_right(a, b, ">>")
 }
 
-/// `>>>`. A bigint has no highest bit to fill with zeros, so it's the same
+/// `>>>`. A bigint has no highest bit to fill with zeros, so it is the same
 /// as `>>`.
 pub fn big_ushr(a: BigInt, b: BigInt) -> Result<BigInt, String> {
   shift_right(a, b, ">>>")

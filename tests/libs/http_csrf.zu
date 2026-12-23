@@ -4,8 +4,8 @@
  * `http.csrf`: the origin check over every combination of the headers
  * a browser sends, the exemptions, WebSocket handshakes, session
  * tokens from each place a token can come from, tokens for visitors
- * without a session, the refusal, the options, and rounds over a real
- * socket.
+ * without a session, the 403 response, the options, and requests over
+ * a real socket.
  */
 
 import http
@@ -533,7 +533,7 @@ ok('a WebSocket handshake is held to the origin check alone')
 # Visitors without a session
 # ---------------------------------------------------------------------------
 
-# A store that counts what it's asked to write.
+# A session store that counts its writes.
 class CountingStore < MemoryStore {
   var writes = 0
 
@@ -600,30 +600,30 @@ assert set.length() == 1, 'and no session cookie'
 assert set[0].contains('HttpOnly') and
     set[0].contains('SameSite=Lax') and
     set[0].contains('Path=/'),
-    'the cookie is HttpOnly and SameSite=Lax, for the whole site'
+    'the cookie is HttpOnly and SameSite=Lax, with the path /'
 assert !set[0].contains('Secure') and
     !set[0].contains('Max-Age') and
     !set[0].contains('Expires'),
-    'it is sent over HTTP too, and ends with the browser'
+    'it has no Secure flag and no expiry'
 assert visitor.tokens[0] != visitor.tokens[1] and
     visitor.tokens[0].length() == 86,
-    'its tokens are masked like the ones of a session'
+    'its tokens are masked like session tokens'
 assert varies_by_cookie(visitor.response), 'the page varies by cookie'
 ok('a visitor who opens a form gets a cookie, and nothing is stored')
 
 var again = open_form(visiting, visitor.cookie)
 
 assert again.response.cookie_headers().is_empty(),
-    'a visitor who has the cookie keeps it'
-assert varies_by_cookie(again.response), 'and the page still varies by it'
+    'a visitor who already has the cookie is not sent a new one'
+assert varies_by_cookie(again.response), 'and the page still varies by cookie'
 
 for token in visitor.tokens + again.tokens {
   assert posts(visiting, visitor.cookie, token),
-      'every token of that cookie is accepted'
+      'each token tied to that cookie passes the check'
 }
 
-assert counted.writes == 0, 'and checking them writes nothing either'
-ok("a visitor's tokens are accepted with their cookie")
+assert counted.writes == 0, 'and checking them writes nothing to the store'
+ok("a visitor's tokens pass the check with their cookie")
 
 visitor_reasons.clear()
 
@@ -633,17 +633,17 @@ var changed = visitor.tokens[0][0, 85] +
 var made_up = '_csrf=' + 'A' * 43
 
 assert !posts(visiting, stranger.cookie, visitor.tokens[0]),
-    'a token of another cookie is refused'
+    'a token tied to another cookie fails the check'
 assert !posts(visiting, nil, visitor.tokens[0]),
-    'a token without its cookie is refused'
+    'a token without its cookie fails the check'
 assert !posts(visiting, visitor.cookie, changed),
-    'a token with one character changed is refused'
+    'a token with one character changed fails the check'
 assert !posts(visiting, made_up, visitor.tokens[0]),
-    'a cookie that this server never gave is refused'
+    'a token fails the check with a cookie this server did not set'
 assert !posts(visiting, '_csrf=short', visitor.tokens[0]),
-    'and so is one that is not an identifier'
+    'and with a cookie that is not an identifier'
 assert !posts(visiting, visitor.cookie, nil),
-    'a post without a token is refused'
+    'a post without a token fails the check'
 assert visitor_reasons ==
     [
       'invalid token',
@@ -653,10 +653,10 @@ assert visitor_reasons ==
       'invalid token',
       'missing token',
     ],
-    'and each says why'
-ok("a visitor's token is refused without its own cookie")
+    'and on_reject gets the reason for each'
+ok("a visitor's token fails the check without its own cookie")
 
-# The sign-in carries a visitor's token, and starts the session.
+# A sign-in sends a visitor's token and starts a session.
 var joining = send(
   visiting,
   'POST',
@@ -674,26 +674,26 @@ var joining = send(
 var session_cookie = pair_of(joining.response, 'zuri_session')
 var both = '${session_cookie}; ${visitor.cookie}'
 
-assert joining.reached, 'a sign-in carries the token of a visitor'
+assert joining.reached, 'a sign-in with a visitor token passes the check'
 assert session_cookie != nil, 'and starts a session'
 assert drops(joining.response, '_csrf'),
-    'and the visitor cookie goes, since the session holds the tokens now'
+    'and the visitor cookie is cleared, since the session now holds the tokens'
 assert !posts(visiting, both, visitor.tokens[0]),
-    'a visitor token is refused once the visitor is signed in'
+    'a visitor token fails the check once the visitor is signed in'
 assert !posts(visiting, session_cookie, visitor.tokens[0]),
     'with or without the visitor cookie'
 
 var member = open_form(visiting, session_cookie)
 
 assert member.response.cookie_headers().is_empty(),
-    'a signed-in page gives no visitor cookie'
+    'a page for a signed-in user sets no visitor cookie'
 assert posts(visiting, session_cookie, member.tokens[0]),
-    "and the session's token is accepted"
+    "and the session's token passes the check"
 assert !posts(visiting, visitor.cookie, member.tokens[0]),
-    "the session's token is refused without the session"
-ok('once a visitor signs in, only the session token is accepted')
+    "the session's token fails the check without the session"
+ok('once a visitor signs in, only the session token passes the check')
 
-# A step before sign-in stores something, and so starts a session.
+# A step before sign-in stores something in the session, which starts it.
 var shopper = open_form(visiting, nil)
 var starting = send(
   visiting,
@@ -713,13 +713,13 @@ var basket = pair_of(starting.response, 'zuri_session')
 assert starting.reached and basket != nil,
     'a visitor can start a session with their token'
 assert drops(starting.response, '_csrf'),
-    'and the session takes over from the visitor cookie'
+    'and the session takes over the tokens of the visitor cookie'
 
 for token in shopper.tokens {
   assert posts(visiting, basket, token),
-      'the tokens of the forms they had open keep working'
+      'the tokens of the forms they had open still pass the check'
   assert posts(visiting, '${basket}; ${shopper.cookie}', token),
-      'also while the browser still sends the visitor cookie'
+      'also when the browser still sends the visitor cookie'
 }
 
 var later = open_form(visiting, basket)
@@ -747,7 +747,7 @@ var stranger_basket = pair_of(
 )
 
 assert !posts(visiting, stranger_basket, shopper.tokens[0]),
-    "a session takes over only its own visitor's tokens"
+    "a session only takes over the tokens of its own visitor"
 
 var paying = send(
   visiting,
@@ -764,7 +764,7 @@ var paid = pair_of(paying.response, 'zuri_session')
 assert paying.reached and paid != nil, 'signing in from that session works'
 assert !posts(visiting, paid, shopper.tokens[0]) and
     !posts(visiting, paid, later.tokens[0]),
-    'and ends every token from before'
+    'and the tokens issued before sign-in stop working'
 ok('a session that starts before sign-in keeps the visitor tokens')
 
 var both_ways = []
@@ -779,8 +779,8 @@ assert set_cookie_of(mixed.response, '_csrf') == nil,
     'a visitor whose session starts on the same page gets no visitor cookie'
 assert posts(visiting, mixed_session, both_ways[0]) and
     posts(visiting, mixed_session, both_ways[1]),
-    'and the tokens from before and after the session started both work'
-ok('a page that starts a session can hand out tokens on either side')
+    'and the tokens issued before and after the session started both pass'
+ok('tokens issued before and after a session starts on a page both work')
 
 var sessionless = [
   http.csrf({ tokens: true, secret: 'only tokens, and no sessions' }),
@@ -806,7 +806,7 @@ var tls_cookie = over_tls.response.cookie_headers()[0]
 assert tls_cookie.starts_with('__Host-csrf=') and tls_cookie.contains('Secure'),
     'with secure, the cookie is only sent over HTTPS'
 assert posts(secured, over_tls.cookie, over_tls.tokens[0]),
-    'and a secret in bytes signs the tokens'
+    'and a secret given as bytes signs the tokens'
 ok('the cookie takes its name and secure from the options')
 
 var sent_early = send(visiting, 'GET', '/form', nil, @(request, response) {
@@ -815,8 +815,8 @@ var sent_early = send(visiting, 'GET', '/form', nil, @(request, response) {
 })
 
 assert sent_early.response.cookie_headers().is_empty(),
-    'a response that is already on its way gets no cookie'
-ok('a cookie only goes out on a response that can still carry it')
+    'a response that has already started gets no cookie'
+ok('the cookie is only set on a response that has not started')
 
 # ---------------------------------------------------------------------------
 # Options and misuse
@@ -854,39 +854,39 @@ assert raises_csrf(@() => http.csrf({ header: '' })),
 assert raises_csrf(@() => http.csrf({ on_reject: 'page' })),
     'on_reject that is not a function is refused'
 assert raises_csrf(@() => http.csrf({ tokens: true, secret: 42 })),
-    'a secret that is neither text nor bytes is refused'
+    'a secret that is neither text nor bytes raises a CsrfError'
 assert raises_csrf(@() => http.csrf({ tokens: true, secret: '' })),
-    'an empty secret is refused'
+    'an empty secret raises a CsrfError'
 assert message_of(@() => http.csrf({ secret: 'shh' })) ==
-    'secret signs tokens, so it needs tokens: true',
-    'a secret without tokens is refused'
+    'secret is only used with tokens: true',
+    'a secret without tokens raises a CsrfError'
 assert raises_csrf(
   @() => http.csrf({ tokens: true, secret: 'shh', cookie: 'a name' }),
 ),
-    'a cookie name with a space is refused'
+    'a cookie name with a space raises a CsrfError'
 assert raises_csrf(
   @() => http.csrf({ tokens: true, secret: 'shh', cookie: '' }),
 ),
-    'an empty cookie name is refused'
+    'an empty cookie name raises a CsrfError'
 assert raises_csrf(
   @() => http.csrf({ tokens: true, secret: 'shh', cookie: 'csrf\r\nX-Set: 1' }),
 ),
-    'a cookie name with a line break is refused'
+    'a cookie name with a line break raises a CsrfError'
 assert raises_csrf(
   @() => http.csrf({ tokens: true, secret: 'shh', cookie: 'jeton_é' }),
 ),
-    'a cookie name outside ASCII is refused'
+    'a cookie name outside ASCII raises a CsrfError'
 assert raises_csrf(
   @() => http.csrf({ tokens: true, secret: 'shh', cookie: 42 }),
 ),
-    'a cookie name that is not text is refused'
+    'a cookie name that is not text raises a CsrfError'
 assert raises_csrf(@() => http.csrf({ secure: 'yes' })),
-    'secure that is not a bool is refused'
+    'secure that is not a bool raises a CsrfError'
 assert message_of(
       @() => http.csrf({ tokens: true, secret: 'shh', cookie: '__Host-csrf' }),
     ) ==
     "browsers only keep a cookie named '__Host-csrf' with secure: true",
-    'a __Host- cookie without secure is refused'
+    'a __Host- cookie without secure raises a CsrfError'
 ok('options that cannot be meant are refused when the middleware is made')
 
 assert raises_csrf(@() {
@@ -965,34 +965,34 @@ reader.enable_cookies()
 
 var handed = reader.get(site + '/form').as_text()
 
-assert handed.length() == 86, "a visitor's form page hands out a token"
+assert handed.length() == 86, "a visitor's form page has a token"
 assert reader.get(site + '/writes').as_text() == '0',
-    'and the session store is never written to'
+    'and nothing is written to the session store'
 
 var kept = reader.post(site + '/form', nil, {
   form: { _csrf: handed, title: 'hello' },
 })
 
 assert kept.status == 200 and kept.as_text() == 'saved hello',
-    'the form comes back with its token and is saved'
+    'a form posted with its token is saved'
 assert reader.post(site + '/form', nil, {
       form: { title: 'x' },
     }).status ==
     403,
-    'and is refused without it'
+    'and gets a 403 without it'
 
 var entered = reader.post(site + '/sign-in', nil, {
   form: { _csrf: handed, login: 'ada' },
 })
 
-assert entered.status == 200, 'signing in takes the same token'
+assert entered.status == 200, 'signing in works with the same token'
 assert reader.get(site + '/writes').as_text() == '1',
-    'and is the first write to the store'
+    'and is the first write to the session store'
 assert reader.post(site + '/form', nil, {
       form: { _csrf: handed, title: 'x' },
     }).status ==
     403,
-    'the visitor token is refused after the sign-in'
+    'the visitor token fails the check after the sign-in'
 
 var member_token = reader.get(site + '/form').as_text()
 
@@ -1000,7 +1000,7 @@ assert reader.post(site + '/form', nil, {
       form: { _csrf: member_token, title: 'again' },
     }).as_text() ==
     'saved again',
-    "and the session's token is accepted"
+    "and the session's token passes the check"
 ok('a visitor signs in over a real socket, and only then is anything stored')
 
 reader.close()

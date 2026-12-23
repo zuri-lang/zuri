@@ -600,8 +600,8 @@ today.txt: 8 bytes
 ```
 
 Files are read and written in pieces, so they can be larger than the memory.
-`tar.TarWriter`, `tar.TarReader` and `zip.ZipWriter` don't even need a file. They
-work with the next bytes of an archive while it's sent or received:
+`tar.TarWriter`, `tar.TarReader` and `zip.ZipWriter` also work without a file,
+on the next bytes of an archive while it's sent or received:
 
 ```zuri
 import compress.tar
@@ -628,9 +628,9 @@ hello.txt: 5 bytes
 hello
 ```
 
-> Extracting an archive from somebody else is safe in one regard: an entry
-> whose name or link leads out of the directory is refused. `zip.extract()`
-> returns `false` then, and `tar.extract()` raises a `TarCorruptedError`.
+> When you extract an archive from somebody else, an entry whose name or link
+> leads out of the directory isn't written. `zip.extract()` then returns
+> `false`, and `tar.extract()` raises a `TarCorruptedError`.
 
 `compress.checksum` provides `crc32()` and `adler32()`:
 

@@ -1,19 +1,19 @@
 /**
  * @module transfer
  *
- * Requests that carry more than anyone wants to hold in memory, and the
- * isolates that serve them.
+ * Requests with bodies too large to hold in memory, and the isolates that
+ * serve them.
  *
  * A worker serves many connections on one thread, so a request that
  * takes minutes, such as a large upload or download, would hold up all
- * of them. A route registered with `HttpServer.transfer()` doesn't run
+ * of them. A route registered with `HttpServer.transfer()` does not run
  * there. As soon as the head of a request for it has arrived, the worker
  * lets go of the connection and sends it to a transfer isolate, which
- * has nothing else to do and reads and writes at whatever pace the
- * client keeps. Once the request has been answered, the connection goes
- * back to a worker. The client notices none of this.
+ * serves only that request and reads and writes at the client's pace.
+ * Once the request has been answered, the connection goes back to a
+ * worker.
  *
- * What travels between the isolates is a parcel: the socket, with its
+ * The isolates pass each other a parcel: the socket, with its
  * TLS session if it has one, whatever was read from it and not used yet,
  * and the state of the protocol spoken on it.
  *
@@ -29,8 +29,8 @@ import .loop { Timer }
 import .request { HttpRequest }
 import .stream { Connection }
 
-# How much of a request nobody wants is read and thrown away before
-# giving up on the client, in bytes.
+# How much of an unread request body is read and discarded before the
+# connection is closed, in bytes.
 var _LINGER_SIZE = 67108864
 
 # How long that may take, in seconds.
@@ -44,11 +44,11 @@ var _LINGER_PIECE = 65536
 var _LINGER_INTERVAL = 0.05
 
 /**
- * Takes a connection apart so it can be sent to another isolate. This
- * one can't use it afterwards.
+ * Packs a connection so that it can be sent to another isolate. This
+ * isolate cannot use it afterwards.
  *
  * @param Connection connection: with nothing left to send
- * @param number served: how many requests it has been answered
+ * @param number served: how many requests have been answered on it
  * @returns dict
  */
 def pack(connection, served: number) {
@@ -84,8 +84,8 @@ def unpack(parcel: dict, read_timeout: ?number) {
 }
 
 /**
- * The part of an HTTP/1.1 request another isolate needs to answer it,
- * none of its body having been read.
+ * The parts of an HTTP/1.1 request that another isolate needs to answer
+ * it, before any of its body has been read.
  *
  * @param HttpRequest request
  * @returns dict
@@ -129,7 +129,7 @@ def unpack_request(connection, head: dict) {
 }
 
 /**
- * Closes a parcel nobody is going to open.
+ * Closes the connection in a parcel that will not be unpacked.
  *
  * @param dict parcel
  */
@@ -140,13 +140,13 @@ def discard(parcel: dict) {
 }
 
 /**
- * Whether the client is still sending something that nobody has read,
- * on a connection that's about to close.
+ * Whether the client is still sending data that has not been read, on a
+ * connection that is about to close.
  *
- * Closing right away makes the operating system throw the response away
- * along with what's still arriving, so the client sees a connection that
- * broke instead of the reason it was refused. What's left is read and
- * dropped for a while first.
+ * If the connection closed at once, the operating system would discard
+ * the response along with the data that is still arriving, and the
+ * client would see a broken connection without the response that
+ * explains it. The rest is read and discarded for a while first.
  *
  * @param ?HttpRequest request
  * @returns bool
@@ -174,7 +174,7 @@ def _finish_sending(connection) {
 }
 
 /**
- * Drives a connection that's closing in a `ConnectionLoop` until its
+ * Drives a connection that is closing in a `ConnectionLoop` until its
  * client has stopped sending. See `is_still_sending()`.
  */
 class Lingering {

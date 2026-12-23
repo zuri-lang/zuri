@@ -284,7 +284,7 @@ def refused(action) {
 }
 
 show(
-  'sealed_box refuses another key',
+  'sealed_box.open() fails with another key',
   refused(
     @() => crypto.sealed_box.open(
       crypto.sealed_box.generate().private_key,
@@ -298,21 +298,21 @@ for position in [0, 31, 32, 47, 48, 59] {
 
   damaged[position] = damaged[position] ^ 1
   show(
-    'sealed_box refuses a change at ${position}',
+    'sealed_box.open() fails when byte ${position} is changed',
     refused(@() => crypto.sealed_box.open(receiver.private_key, damaged)) !=
         nil,
   )
 }
 
 show(
-  'sealed_box refuses a short box',
+  'sealed_box.open() fails for a short box',
   refused(@() => crypto.sealed_box.open(receiver.private_key, sealed[0, 47])),
 )
 show(
-  'sealed_box refuses a short key',
+  'sealed_box.seal() fails for a short key',
   refused(@() => crypto.sealed_box.seal(sealed[0, 31], 'a')),
 )
 show(
-  'sealed_box refuses a small-order key',
+  'sealed_box.seal() fails for a small-order key',
   refused(@() => crypto.sealed_box.seal(bytes(32), 'a')),
 )

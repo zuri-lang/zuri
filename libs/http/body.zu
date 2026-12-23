@@ -211,8 +211,7 @@ class BodyReader {
 
   /**
    * Runs `action` once, right before the first read. A server uses it
-   * to tell a client that's waiting for `100 Continue` to go ahead only
-   * if somebody wants the body.
+   * to send `100 Continue` only when the body is read.
    *
    * @param function(0) action
    */
@@ -221,7 +220,7 @@ class BodyReader {
   }
 
   /**
-   * Whether an action given to `before_reading()` hasn't run yet.
+   * Whether an action given to `before_reading()` has not run yet.
    *
    * @returns bool
    */
@@ -464,7 +463,7 @@ class BodyReader {
   }
 
   /**
-   * Whether what's left of the body is known to be no more than `limit`
+   * Whether what is left of the body is known to be no more than `limit`
    * bytes.
    *
    * @param number limit
@@ -647,13 +646,13 @@ def encode_last_chunk(trailers) {
 var _FILE_PIECE = 262144
 
 /**
- * A request body that's sent while it's read from a file or made by a
- * function, so that it never has to be in memory as a whole.
+ * A request body that is sent while it is read from a file or made by a
+ * function, so that it does not have to be held in memory at once.
  */
 class StreamedBody {
 
   /**
-   * How many bytes the body has, or `nil` if that isn't known before its
+   * How many bytes the body has, or `nil` if that is not known before its
    * end.
    * @type ?number
    */
@@ -666,8 +665,8 @@ class StreamedBody {
    * @param {file|function(1)} source: a file, which is read from its
    *    start, or a function that receives a `BodyWriter`
    * @param ?number length: the number of bytes the function writes, if
-   *    it's known. A file's size is used for a file.
-   * @throws HttpError if the file doesn't exist
+   *    it is known. A file's size is used for a file.
+   * @throws HttpError if the file does not exist
    */
   @new(source, length: ?number) {
     self._source = source
@@ -684,7 +683,7 @@ class StreamedBody {
 
   /**
    * Whether the body can be sent now. A function can read from something
-   * that only returns its data once, so it's never called a second time.
+   * that only returns its data once, so it is never called a second time.
    *
    * @returns bool
    */
@@ -705,7 +704,8 @@ class StreamedBody {
    * Sends the body.
    *
    * @param function(1) transmit: receives each piece, as bytes
-   * @throws HttpError if the body has another length than announced
+   * @throws HttpError if the length of the body differs from the one
+   *    announced
    */
   send(transmit: function) {
     var writer = BodyWriter(transmit, self.length)
@@ -776,7 +776,7 @@ class BodyWriter {
    * Sends the next part of the body.
    *
    * @param {bytes|string} data
-   * @throws HttpError if it's more than the length that was announced
+   * @throws HttpError if it is more than the length that was announced
    */
   write(data: bytes|string) {
     var piece = is_string(data) ? data.to_bytes() : data

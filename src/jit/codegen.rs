@@ -246,7 +246,7 @@ impl Span {
     )
   }
 
-  /// `//` by a divisor that's never zero.
+  /// `//` by a divisor that is never zero.
   fn floor_div(self, divisor: Span) -> Span {
     if divisor.nan || divisor.lo < 1.0 && divisor.lo != divisor.hi {
       return Span::ANY;
@@ -315,7 +315,7 @@ impl Span {
     self.lo != f64::NEG_INFINITY && self.hi != f64::INFINITY
   }
 
-  /// Whether it's a number no further than `limit` from zero.
+  /// Whether it is a number no further than `limit` from zero.
   fn within(&self, limit: f64) -> bool {
     !self.nan && self.lo >= -limit && self.hi <= limit
   }
@@ -2204,7 +2204,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     self.int_facts.is_int(ip, r) && self.int_tracked.get(r as usize).copied().unwrap_or(false)
   }
 
-  /// `proven_int`, and the integer view stands for the number: it's an
+  /// `proven_int`, and the integer view stands for the number: it is an
   /// integer no further than 2^63 from zero, and neither NaN nor an
   /// infinity. Only there do the two compare alike and have the same bits.
   #[inline]
@@ -16611,7 +16611,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
   /// depends on it. Everywhere else the plain wrapping op is enough.
   ///
   /// The views of `operands` have to stand for their numbers for any of
-  /// that to hold. Where that isn't known, the view is the double
+  /// that to hold. Where that is not known, the view is the double
   /// converted: `i64::MAX` minus `i64::MAX` says nothing about two numbers
   /// past 2^63, or two infinities.
   fn arith_int_view(&mut self, ip: usize, op: IntOp, operands: &[u8], f: IrValue) -> IrValue {

@@ -1,9 +1,9 @@
 /**
  * @module manifest
  *
- * Reading and changing `project.toml`, the file that says what a
- * project is, what it depends on, and how it's installed, published and
- * bundled.
+ * Reading and changing `project.toml`, the file that describes a
+ * project: its name and version, its dependencies, and how it is
+ * installed, published and bundled.
  *
  * ```toml
  * [project]
@@ -317,9 +317,7 @@ def parse_dependency(
 
   for key in value.keys() {
     if !known.contains(key) {
-      raise ManifestError(
-        "${context}: '${key}' is not something a dependency can say",
-      )
+      raise ManifestError("${context}: '${key}' is not a dependency setting")
     }
   }
 
@@ -736,7 +734,7 @@ class Manifest {
  * @param ?string path: Where the text came from, for error messages and
  *    `save()`.
  * @returns Manifest
- * @throws ManifestError when the text isn't valid TOML.
+ * @throws ManifestError when the text is not valid TOML.
  */
 def parse_manifest(text: string, path: ?string) {
   catch {
@@ -753,7 +751,7 @@ def parse_manifest(text: string, path: ?string) {
  *
  * @param string path
  * @returns Manifest
- * @throws ManifestError when the file doesn't exist or isn't valid
+ * @throws ManifestError when the file does not exist or is not valid
  *    TOML.
  */
 def load_manifest(path: string) {

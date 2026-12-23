@@ -248,7 +248,7 @@ fn hash_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
 }
 
 /// `_hash.blake2b(data, size)`: a BLAKE2b digest of 1 to 64 bytes. The size is
-/// part of the hash, so a shorter one isn't the start of a longer one.
+/// part of the hash, so a shorter one is not the start of a longer one.
 fn blake2b_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   use blake2::digest::{Update, VariableOutput};
 

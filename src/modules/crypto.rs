@@ -1300,7 +1300,7 @@ fn x25519_shared(
 }
 
 // Sealed boxes, in the format of libsodium's `crypto_box_seal()`: the public
-// key of a pair that's made for the one message, the 16-byte authenticator,
+// key of a pair made for this message only, the 16-byte authenticator,
 // and the data encrypted with XSalsa20.
 
 const SEALED_BOX_EXTRA: usize = 48;

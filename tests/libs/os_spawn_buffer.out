@@ -2,4 +2,4 @@ a program waits once max_buffer is reached
 a notifier keeps working with max_buffer
 output is still there after the program ended
 without max_buffer everything is kept
-a wrong max_buffer is refused
+a wrong max_buffer raises an error

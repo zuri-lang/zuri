@@ -31,14 +31,14 @@ import ..errors {
 # index whole and gives a default only as an expression.
 var _UNBOUNDED = ['text', 'binary', 'json']
 
-# How long, in seconds, one GET_LOCK call waits before it is asked
-# again on a connection whose reads have no time limit. MariaDB refuses
-# the negative timeout MySQL reads as no limit, so the wait is a long
+# How long, in seconds, one GET_LOCK call waits before it is repeated on
+# a connection whose reads have no time limit. MariaDB rejects the
+# negative timeout that MySQL reads as no limit, so the wait is a long
 # one, repeated.
 var _LOCK_WAIT = 3600
 
 # How long, in seconds, to pause between attempts when the read timeout
-# is too short for GET_LOCK to wait at all.
+# is too short for GET_LOCK to wait.
 var _LOCK_PAUSE = 0.1
 
 # The longest lock name MySQL takes.
@@ -376,10 +376,10 @@ class MySqlDdl < DdlAdapter {
    *
    * A `GET_LOCK` name covers the whole server, so the lock taken is
    * `name` for the connection's current database, and runs in other
-   * databases on the same server don't wait for each other. Each
+   * databases on the same server do not wait for each other. Each
    * `GET_LOCK` call waits at most half of the connection's read
-   * timeout and is then asked again, so a long wait never ends in a
-   * timed out read.
+   * timeout and is then repeated, so a long wait does not fail with a
+   * read timeout.
    *
    * @param Connection connection
    * @param string name
@@ -440,7 +440,7 @@ class MySqlDdl < DdlAdapter {
 }
 
 # The lock named `name` for the connection's current database. MySQL
-# refuses a name longer than 64 characters, so a longer one is a digest
+# rejects a name longer than 64 characters, so a longer one is a digest
 # of it, which still differs from one database to the next.
 def _lock_name(connection, name: string) {
   var database = connection.fetch_value('select database()', nil, nil)
@@ -461,7 +461,7 @@ def _lock_name(connection, name: string) {
 # How long one GET_LOCK call may wait, in whole seconds, since MySQL
 # rounds a fraction to the nearest second. It must answer before the
 # connection stops reading, so it waits at most half of the read
-# timeout, and not at all when that is under two seconds.
+# timeout, and does not wait when that is under two seconds.
 def _lock_wait(connection) {
   var timeout = connection.driver_connection().read_timeout()
 

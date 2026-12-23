@@ -115,12 +115,12 @@ class GzipEncoder {
   }
 
   /**
-   * Returns the compressed data that's ready, and removes it from the
+   * Returns the compressed data that is ready, and removes it from the
    * encoder's output buffer.
    *
    * Unlike `flush()`, it leaves what the encoder is still working on, so
-   * calling it after every `write()` doesn't make the result larger. It
-   * keeps the buffer small when there's more output than fits into
+   * calling it after every `write()` does not make the result larger. It
+   * keeps the buffer small when there is more output than fits into
    * memory.
    *
    * @returns bytes

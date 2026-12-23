@@ -24,16 +24,16 @@
  * as the settings of the server.
  *
  * The number of workers is the number of clients served at once. They
- * all start with the pool, unless `min_workers` says how many should.
- * The rest then start when a client needs one, and end again once the
- * pool has managed without them for about 10 seconds. A worker holds a
- * server of its own in memory, so this suits a pool that is usually
- * quiet but has to take a lot of clients now and then.
+ * all start with the pool, unless `min_workers` sets how many do. The
+ * rest start when a client needs one. Every 10 seconds, the workers
+ * beyond the most that were busy at once in that time stop. A worker
+ * holds a server of its own in memory, so this suits a pool that is
+ * usually quiet but has to take a lot of clients now and then.
  *
  * With a `refuse` function, a client that arrives when every worker is
- * busy is turned away at once with whatever the protocol says for that,
- * instead of waiting in a queue while nothing reads from it. Without
- * one, up to 16 connections wait for a worker.
+ * busy gets the protocol's reply for that case at once, and does not wait
+ * in a queue where nothing reads from it. Without one, up to 16
+ * connections wait for a worker.
  *
  * `serve()` only returns once the pool is closed. To stop it from
  * somewhere else, such as another isolate or a signal handler, pass a
@@ -55,7 +55,7 @@
  * connection from them before anything else, so `refuse` and
  * `max_per_address` see the client's address, and so does the server,
  * through `peer_address()` of the socket. A connection from a listed
- * address that doesn't send a valid header within 5 seconds is closed.
+ * address that does not send a valid header within 5 seconds is closed.
  * See `net.proxy_protocol`.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
@@ -586,11 +586,11 @@ def _drop(client) {
  * | `host` | `127.0.0.1` | The address to listen on |
  * | `port` | `0` | The port to listen on, `0` for any free one |
  * | `workers` | `4` | How many connections are served at once |
- * | `min_workers` | as `workers` | How many workers start with the pool and stay. The rest start when they're needed and end when they're idle. |
+ * | `min_workers` | as `workers` | How many workers start with the pool and stay. The rest start when they are needed and end when they are idle. |
  * | `refuse` | none | A function called with a socket and the reason it is being turned away, `busy` or `address`, to send the protocol's refusal before it closes |
  * | `max_per_address` | none | How many connections one IP address can have at once. It needs `refuse`. |
  * | `proxy_protocol` | none | Addresses and ranges of load balancers, such as `['10.0.0.0/8']`, that send a PROXY protocol header first. See `net.proxy_protocol`. |
- * | `stop` | none | A channel. Once it's closed, `run()` returns. |
+ * | `stop` | none | A channel. Once it is closed, `run()` returns. |
  *
  * @param function(0) build: Returns a worker's server.
  * @param ?dict options

@@ -227,7 +227,8 @@ var names = isolate.channel(1)
 var peer = isolate.spawn(http_client_stream_app.answer, channel, names)
 var home = 'https://${channel.recv(60)}'
 
-# Asks a new connection, whose other end answers in the way of `name`.
+# Sends a request on a new connection, whose other end answers in the way of
+# `name`.
 def answered(name, is_streamed) {
   names.send(name)
 

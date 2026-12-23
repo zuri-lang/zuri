@@ -7,7 +7,7 @@
  * You normally reach this module through the rest of `html`.
  * `html.parse()`, `html.parse_file()` and `html.parse_fragment()` read
  * XML when you pass `{ xml: true }`, and any node of an XML document
- * writes itself out as XML. The tree is the one HTML documents use, with
+ * is written out as XML. The tree is the one HTML documents use, with
  * two more kinds of node: `CDATASection` and `ProcessingInstruction`.
  *
  * ```zuri
@@ -25,25 +25,25 @@
  *
  * XML has no error recovery. The first well-formedness error raises an
  * `XmlError` with a `code`, and the `line` and `column` where it was
- * found, so there's never a partial tree.
+ * found, so there is never a partial tree.
  *
  * ## The document type declaration
  *
  * The internal subset of a `<!DOCTYPE>` is read as section 5.1 of the
  * specification requires: entity declarations, attribute defaults and
  * attribute types are used, and element and notation declarations are
- * checked for syntax. Nothing is ever fetched, so external entities and
- * the external subset aren't read.
+ * checked for syntax. Nothing is fetched, so external entities and
+ * the external subset are not read.
  *
- * A reference to an entity that isn't declared raises an `XmlError` when
+ * A reference to an entity that is not declared raises an `XmlError` when
  * the document has no external subset and no parameter entity
  * references, or when it says `standalone="yes"`. In any other document
- * the declaration could be in a part of the DTD that wasn't read, so
+ * the declaration could be in a part of the DTD that was not read, so
  * XML treats the reference as a validity error, which a non-validating
- * processor doesn't report. The reference is left out of the tree and
+ * processor does not report. The reference is left out of the tree and
  * its name is added to the document's `skipped_entities`. A reference
  * to an external entity in content is left out and listed the same way.
- * In an attribute value it raises an `XmlError`, because XML doesn't
+ * In an attribute value it raises an `XmlError`, because XML does not
  * allow external entities there.
  *
  * ```zuri
@@ -85,9 +85,9 @@
  * A string is already text, so its encoding declaration is checked for
  * syntax and otherwise ignored. Bytes are decoded as Appendix F of the
  * specification describes: from the byte order mark, then from the
- * encoding declaration, and as UTF-8 when there's neither. UTF-8,
+ * encoding declaration, and as UTF-8 when there is neither. UTF-8,
  * UTF-16, US-ASCII, ISO 8859-1, ISO 8859-15 and windows-1252 can be read.
- * Any other encoding raises an `XmlError`, and so do bytes that aren't
+ * Any other encoding raises an `XmlError`, and so do bytes that are not
  * valid in the encoding.
  *
  * ## Writing XML
@@ -96,13 +96,13 @@
  * `inner_html()` and `to_string()`, following the XML serialization
  * algorithm of the DOM Parsing specification. Elements without children
  * are written as `<name/>`, CDATA sections and processing instructions
- * are kept, and namespaces are declared where they're needed, so the
+ * are kept, and namespaces are declared where they are needed, so the
  * output reads back as the same tree. The output is a string, which is
  * saved as UTF-8, so the XML declaration of a document read from another
  * encoding is written with `encoding="UTF-8"`.
  *
  * Namespace declarations are only added where the tree needs one that
- * isn't in scope. That happens for nodes you created or moved yourself,
+ * is not in scope. That happens for nodes you created or moved yourself,
  * and for `inner_html()`, which writes the children on their own.
  *
  * An element keeps its prefix, or its lack of one, so its `tag_name` is
@@ -125,31 +125,31 @@ import .node
 import ._entities_data { NAMED_REFERENCES }
 
 /**
- * Raised for XML that isn't well-formed, and for input this module
- * doesn't read, such as an unsupported encoding or a reference to an
+ * Raised for XML that is not well-formed, and for input this module
+ * does not read, such as an unsupported encoding or a reference to an
  * external entity.
  *
- * `code` says what went wrong. `line` and `column` count from 1 and point
+ * `code` identifies the problem. `line` and `column` count from 1 and point
  * to where the problem was found. For a problem inside the text of an
  * entity, they point to the reference to that entity.
  *
  * | Code | Meaning |
  * | --- | --- |
- * | `bad_encoding` | Bytes that aren't valid in the document's encoding |
- * | `unsupported_encoding` | An encoding this module can't read |
+ * | `bad_encoding` | Bytes that are not valid in the document's encoding |
+ * | `unsupported_encoding` | An encoding this module cannot read |
  * | `encoding_mismatch` | A byte order mark or byte pattern that contradicts the encoding declaration |
- * | `invalid_character` | A character, or a character reference, that XML doesn't allow |
+ * | `invalid_character` | A character, or a character reference, that XML does not allow |
  * | `bad_declaration` | A malformed or misplaced XML declaration |
  * | `bad_doctype` | A malformed `<!DOCTYPE>` or internal subset |
- * | `dtd_not_allowed` | A `<!DOCTYPE>`, when the options don't allow one |
- * | `bad_name` | A name that isn't allowed where it appears |
+ * | `dtd_not_allowed` | A `<!DOCTYPE>`, when the options do not allow one |
+ * | `bad_name` | A name that is not allowed where it appears |
  * | `bad_tag` | A malformed start or end tag |
- * | `mismatched_tag` | An end tag that doesn't match the open element |
+ * | `mismatched_tag` | An end tag that does not match the open element |
  * | `unclosed_element` | An element that is never closed |
  * | `duplicate_attribute` | An attribute that appears twice on one element |
  * | `bad_attribute_value` | An attribute value without quotes, or with `<` in it |
  * | `bad_reference` | A malformed `&...;` or `%...;` reference |
- * | `undeclared_entity` | A reference to an entity that isn't declared, where XML requires a declaration |
+ * | `undeclared_entity` | A reference to an entity that is not declared, where XML requires a declaration |
  * | `external_entity` | A reference to an external entity in an attribute value |
  * | `unparsed_entity` | A reference to an unparsed (`NDATA`) entity |
  * | `recursive_entity` | An entity that refers to itself |
@@ -159,7 +159,7 @@ import ._entities_data { NAMED_REFERENCES }
  * | `bad_comment` | A malformed comment |
  * | `bad_cdata` | A CDATA section that is never closed |
  * | `bad_processing_instruction` | A malformed processing instruction |
- * | `bad_text` | Text where XML doesn't allow it, or `]]>` in text |
+ * | `bad_text` | Text where XML does not allow it, or `]]>` in text |
  * | `bad_namespace` | An unbound prefix, or a reserved prefix or namespace used wrongly |
  * | `no_root` | A document without a root element |
  * | `content_after_root` | Anything but comments, processing instructions and white space after the root element |
@@ -281,7 +281,7 @@ def parse(source: string|bytes, options: ?dict) {
  * The namespace prefixes in scope at _context_, from its own name and
  * from the declarations on it and its ancestors, are in scope for
  * _source_ too. A string or `nil` for _context_ means no namespaces but
- * `xml`. There's no document type declaration, so only the five
+ * `xml`. There is no document type declaration, so only the five
  * predefined entities and character references can be used.
  *
  * @param string|bytes source
@@ -311,7 +311,7 @@ def parse_fragment(source: string|bytes, context, options: ?dict) {
  * join. `outer_html()` calls this for a node of an XML document.
  *
  * The XML declaration and the nodes at the top of a document are
- * separated by _separator_, which is a line feed when it isn't given.
+ * separated by _separator_, which is a line feed when it is not given.
  *
  * @param Node target
  * @param list out
@@ -1552,8 +1552,8 @@ class _Reader {
       )
     }
 
-    # Section 4.4.3 lets a non-validating processor leave an external
-    # entity out, as long as it says which one.
+    # Section 4.4.3 allows a non-validating processor to leave an external
+    # entity out, as long as it reports which one.
     if entity.external {
       self.context.skipped.append(name)
       return

@@ -359,7 +359,7 @@ dictionary:
 
 | Option | Sends | Content-Type |
 | --- | --- | --- |
-| `body` | A string or bytes, exactly as given, or a file or function, as [below](#streaming-a-request-body) | None, unless `content_type` is set |
+| `body` | A string or bytes, sent as given, or a file or function, as [below](#streaming-a-request-body) | None, unless `content_type` is set |
 | `json` | Any value, encoded as JSON | `application/json` |
 | `form` | A dictionary | `application/x-www-form-urlencoded` |
 | `multipart` | A `MultipartBuilder` | `multipart/form-data`, including the boundary |
@@ -450,8 +450,7 @@ api.post('/photos', nil, { body, content_type: form.content_type() })
 > `build()` assembles the entire body in memory. For an upload that's large
 > enough for this to matter, send the file as a
 > [raw body](#streaming-a-request-body) with its own content type instead.
-> `multipart/form-data` is only worth its overhead when there are other
-> fields alongside the file.
+> Use `multipart/form-data` when other fields go with the file.
 
 The boundary is generated from the platform's secure random number
 generator, not from a timestamp or a counter. If someone else could predict
@@ -459,8 +458,8 @@ the boundary, they could include it in a field value to forge extra parts.
 
 ### Streaming a Request Body
 
-You don't have to hold a large request body in memory either. Give the client
-a file, and it sends the file in pieces, from its start to its end:
+A large request body doesn't have to be held in memory either. If you give
+the client a file, it sends the file in pieces:
 
 ```zuri,ignore
 api.put('/backups/today', file('backup.tar', 'rb'), {
@@ -505,8 +504,9 @@ be read again. That has two consequences:
 
 A file doesn't have these limits, since it can be sent again.
 
-If the server refuses a body without reading all of it, for example with a
-`413`, you get its response, not an error about the interrupted upload.
+If the server answers before it has read the whole body, for example with a
+`413`, you get that response, and no error is raised for the upload that was
+cut short.
 
 ### Reading a Response
 
@@ -695,11 +695,11 @@ way of knowing when you've finished reading.
 
 ### TLS and Certificates
 
-Certificates are verified against the certificate authorities that the
-operating system trusts. A machine without any, such as a minimal container,
-uses the list that Zuri comes with. To connect to a service with an internal or
-self-signed certificate that the machine doesn't trust, add its certificate
-authority:
+Certificates are verified against the certificate authorities in the
+operating system's trust store. On a machine that has none, such as a minimal
+container, Zuri uses the list it comes with. To connect to a service with an
+internal or self-signed certificate that the machine doesn't trust, add its
+certificate authority:
 
 ```zuri,ignore
 api.add_ca(file('/etc/ssl/internal-ca.pem').read())
@@ -762,7 +762,7 @@ A literal segment always takes priority over a parameter, and a parameter
 always takes priority over a catch-all. So `/users/new` and `/users/:id` can
 both exist, and the more specific route wins, whichever was registered
 first. Routes are matched using a trie, so a router with a thousand routes
-costs the same per request as one with ten. Every route gets its parameters
+costs the same per request as one with ten. Each route gets its parameters
 under its own names, so `/:name` and `/:scope/:name` can exist together.
 
 `get()`, `post()`, `put()`, `patch()`, `delete()`, `head()` and `options()`
@@ -1016,10 +1016,10 @@ against the limit and either responds with `100 Continue` or rejects the
 request straight away, so a rejected upload only costs one round trip
 instead of a whole transfer.
 
-For an upload that's too large to hold in memory, accept it as a raw body
-rather than as a form field, and read it as it arrives. [Large Uploads and
-Downloads](#large-uploads-and-downloads) shows how. `multipart/form-data` is
-only worth its overhead when there are other fields alongside the file.
+For an upload that's too large to hold in memory, register its route as a
+transfer and read the body as it arrives. [Large Uploads and
+Downloads](#large-uploads-and-downloads) shows how, for a raw body and for a
+form with files in it.
 
 ### Request Validation
 
@@ -1422,9 +1422,9 @@ stream, as [Server-Sent Events](#server-sent-events) shows.
 ### Large Uploads and Downloads
 
 An ordinary handler runs once the whole body has arrived, and holds up the
-other connections of its worker until it returns. Neither suits a request
-that carries gigabytes or goes on for minutes. Register those with
-`server.transfer()`:
+other connections of its worker until it returns. For a request that carries
+gigabytes or lasts for minutes, register the route with `server.transfer()`
+instead:
 
 ```zuri,ignore
 import os
@@ -1464,12 +1464,12 @@ memory use stays the same however large the body is.
 
 Under `http.serve()`, a transfer doesn't run on the worker that accepted the
 connection. The connection moves to an isolate that serves only that
-transfer, and goes back to a worker once it's done, with its TLS and HTTP/2
-state intact. The client doesn't notice. Other requests that come in on the
-same HTTP/2 connection are answered while the transfer runs, and transfers on
-one connection run one after the other.
+transfer, and goes back to a worker once the transfer is done, with its TLS
+and HTTP/2 state intact. Other requests on the same HTTP/2 connection are
+answered while the transfer runs, and transfers on one connection run one
+after the other.
 
-Two options of `http.serve()` decide how many there can be:
+Two options of `http.serve()` set how many there can be:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -1499,15 +1499,16 @@ A few things work differently for transfers:
   serves it, but can't turn another request into one.
 - `setup` also runs in each isolate that serves transfers, so what it opens
   is opened there too.
-- A client that sends `Expect: 100-continue` is told to go ahead when the
-  handler first reads the body. A handler that responds without reading it
-  never has it sent.
+- A client that sends `Expect: 100-continue` gets `100 Continue` when the
+  handler first reads the body. If the handler responds without reading it,
+  the client never sends the body.
 - If the handler returns before reading the whole body, the response is sent,
-  and then the rest is thrown away if it's no more than `max_body_size`.
-  Otherwise the connection is closed. Over HTTP/2, only that request ends.
+  and then the rest is read and discarded if it's no more than
+  `max_body_size`. Otherwise the connection is closed. Over HTTP/2, only that
+  stream is closed.
 - An event stream on an HTTP/2 connection ends when the connection moves, and
-  one opened during a transfer is turned away. A browser reconnects both
-  times.
+  one opened during a transfer is reset with `REFUSED_STREAM`. Browsers
+  reconnect in both cases.
 - `on_disconnect()` listeners run in whichever isolate has the connection
   when it closes.
 
@@ -1545,9 +1546,9 @@ files' final place, so that moving them doesn't copy them.
 
 Under `listen()`, a transfer also reads its body as it arrives, but runs on
 the same thread as everything else, so other connections wait until it's
-done. A file that's already on disk doesn't need any of this.
-`response.file()` and `serve_files()` send one of any size without holding up
-anyone.
+done. Sending a file that's already on disk needs none of this:
+`response.file()` and `serve_files()` send a file of any size without
+holding up other connections.
 
 ### Setting Cookies
 
@@ -2519,11 +2520,12 @@ without forms cost nothing.
 
 ### Visitors Without a Session
 
-A token kept in the session means that everyone who opens a form, such as
+When tokens are kept in the session, each person who opens a form, such as
 your sign-in page, gets a session written to your store, even if they never
-sign in. Give `csrf()` a `secret`, and a request without a session gets a
-token tied to a random identifier in a cookie of its own instead. The token
-is that identifier signed with the secret, so nothing is stored:
+sign in. To avoid that, give `csrf()` a `secret`. A request without a
+session then gets a token tied to a random identifier, which is kept in a
+cookie of its own. The token is the identifier signed with the secret, so
+the server stores nothing:
 
 ```zuri,ignore
 server.use(http.session({ secret: env.require('SESSION_SECRET') }))
@@ -2537,21 +2539,25 @@ server.use(
 )
 ```
 
-Pages call `csrf_token()` as before. A request whose session has an
-identifier is held to the session's token, and any other request to the
-token of its cookie. When a session starts on a visitor's request, because
-the first step of a sign-in or a shopping basket stores something, it takes
-the visitor's tokens over, so the forms they have open keep working.
-`regenerate()` ends them, as it ends any session's tokens. So the token on
-a sign-in form works for the sign-in itself and stops working once the
-visitor is signed in, and an attacker who plants a cookie on a visitor
-can't carry a token they know into that visitor's account. This also works
-without `http.session()`, for an application that has no sessions at all.
+Pages call `csrf_token()` in the same way. A request is checked against its
+session's token when the session has an identifier, and against the token
+of its cookie otherwise.
 
-The cookie lasts until the browser closes or a session takes the tokens
-over, and is `HttpOnly` and `SameSite=Lax`. Over HTTPS, give it a name that
-starts with `__Host-` and set `secure`, so that no other site on the same
-domain can set it for your visitors. Every worker needs the same secret.
+A session that starts on a visitor's request takes over the visitor's
+tokens, so forms they already have open still work. That happens when the
+first step of a sign-in, or a shopping basket, stores something in the
+session. `regenerate()` replaces those tokens, as it does for any session.
+The token on a sign-in form therefore works for the sign-in itself, and
+stops working once the visitor is signed in. An attacker who plants the
+cookie on a visitor can't use a token they know in that visitor's account.
+
+Tokens for visitors also work without `http.session()`, in an application
+that has no sessions.
+
+The cookie lasts until the browser closes or a session takes over its
+tokens. It's `HttpOnly` and `SameSite=Lax`. Over HTTPS, give it a name that
+starts with `__Host-` and set `secure`, so that other sites on the same
+domain can't set it for your visitors. All workers need the same secret.
 
 ### Exemptions
 
@@ -2600,7 +2606,7 @@ these:
 | --- | --- |
 | `'cross-origin'` | The browser said the request came from another origin |
 | `'missing token'` | `tokens` is on and the request carried no token |
-| `'invalid token'` | The token wasn't one this session issued, or the session has ended, or a visitor's token didn't match their cookie |
+| `'invalid token'` | The token wasn't issued by this session or for this visitor's cookie, or the session has ended |
 
 ### Behind a Proxy, and with CORS
 
@@ -2626,8 +2632,8 @@ server.use(http.csrf({ origins: ['https://app.example.com'] }))
 | `origins` | `[]` | Other origins allowed to send requests that change something, written as `scheme://host` or `scheme://host:port` |
 | `exempt` | `nil` | Path prefixes, or a function of the request, for requests to skip |
 | `tokens` | `false` | Whether to require a token from the session as well |
-| `secret` | `nil` | Text or bytes that signs the tokens of requests without a session, so that issuing one stores nothing |
-| `cookie` | `'_csrf'` | The cookie that holds the identifier those tokens are tied to |
+| `secret` | `nil` | Text or bytes used to sign the tokens of requests without a session, so that these tokens aren't stored |
+| `cookie` | `'_csrf'` | The name of the cookie that holds the identifier these tokens are tied to |
 | `secure` | `false` | Whether that cookie is only sent over HTTPS |
 | `field` | `'_csrf'` | The form field a token is read from |
 | `header` | `'X-CSRF-Token'` | The header a token is read from |
@@ -3265,9 +3271,8 @@ reading doesn't hold up anyone else. Neither does an open WebSocket or event
 stream. A handler does run until it finishes, though, so a slow handler
 delays every other connection. So does a body given to `response.stream()`
 while its producer runs, and a WebSocket that its handler reads with
-`receive()`. `http.serve()` can give a route that takes long to isolates of
-its own, as [Large Uploads and Downloads](#large-uploads-and-downloads)
-shows.
+`receive()`. `http.serve()` can run a slow route in isolates of its own, as
+[Large Uploads and Downloads](#large-uploads-and-downloads) shows.
 
 `http.serve()` runs the same pipeline across a pool of isolates. A single
 accept loop hands each connection to whichever worker takes it next.
@@ -3359,7 +3364,7 @@ server.too_large(@(request, response) {
 ```
 
 A route registered with `transfer()` isn't subject to `max_body_size`. Its
-handler reads the body itself and decides how much is too much.
+handler reads the body itself and can apply a limit of its own.
 
 ### Graceful Shutdown
 

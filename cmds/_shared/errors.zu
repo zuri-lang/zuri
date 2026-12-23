@@ -43,7 +43,7 @@ def is_reported(error) {
 }
 
 /**
- * What to tell the person about `error`. Archive size limits are given
+ * The message to show for `error`. Archive size limits are given
  * in KiB and MiB, which the package module leaves to its callers.
  *
  * @param error
@@ -60,7 +60,7 @@ def message_of(error) {
     )
 
     return 'the files come to ${ui.size(error.size)}, more than the ' +
-        '${ui.size(error.limit)} allowed; the largest are ${", ".join(named)}. ' +
+        '${ui.size(error.limit)} allowed. The largest are ${", ".join(named)}. ' +
         'Leave them out with exclude in [project]'
   }
 

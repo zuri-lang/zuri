@@ -170,7 +170,7 @@ describe('inspect', @{
     ).to_be_nil()
   })
 
-  it('accepts what the upload says when it matches', @{
+  it('accepts the name and version sent with the upload when they match', @{
     var data = package_with(MANIFEST)
     var found = package.inspect(data, {
       checksum: package.checksum(data),
@@ -182,7 +182,7 @@ describe('inspect', @{
     expect(found.name).to_equal('web-tools')
   })
 
-  it('refuses an archive larger than max_size', @{
+  it('rejects an archive larger than max_size', @{
     var data = package_with(MANIFEST)
     var error = error_of(@{
       package.inspect(data, { max_size: 10 })
@@ -193,7 +193,7 @@ describe('inspect', @{
     expect(error.limit).to_equal(10)
   })
 
-  it('refuses an archive that does not match its checksum', @{
+  it('rejects an archive that does not match its checksum', @{
     var data = package_with(MANIFEST)
 
     expect(code_of(data, { checksum: 'sha256:00' }))
@@ -201,7 +201,7 @@ describe('inspect', @{
     expect(code_of(data, { checksum: nil })).to_equal('checksum_mismatch')
   })
 
-  it('refuses an archive that is damaged or unsafe', @{
+  it('rejects an archive that is damaged or unsafe', @{
     expect(code_of('not an archive'.to_bytes())).to_equal('bad_archive')
     expect(
       code_of(
@@ -232,7 +232,7 @@ describe('inspect', @{
     expect(code_of(data)).to_equal('bad_archive')
   })
 
-  it('refuses an archive without a project.toml it can read', @{
+  it('rejects an archive without a readable project.toml', @{
     expect(
       code_of(
         archive_of([
@@ -255,7 +255,7 @@ describe('inspect', @{
         .to_equal('bad_manifest')
   })
 
-  it('refuses a name a package cannot have', @{
+  it('rejects a name a package cannot have', @{
     for name in ['Web-Tools', 'json', 'zuri', 'class', 'web-tools '] {
       var data = package_with(
         MANIFEST.replace('name = "web-tools"', 'name = "${name}"', false),
@@ -265,7 +265,7 @@ describe('inspect', @{
     }
   })
 
-  it('refuses a version that is not a semantic version', @{
+  it('rejects a version that is not a semantic version', @{
     var data = package_with(
       MANIFEST.replace('version = "v1.4.0"', 'version = "1.4"', false),
     )
@@ -273,7 +273,7 @@ describe('inspect', @{
     expect(code_of(data)).to_equal('bad_version')
   })
 
-  it('refuses an upload that says it is something else', @{
+  it('rejects an upload sent as another package', @{
     var data = package_with(MANIFEST)
 
     expect(code_of(data, { name: 'web-kit' })).to_equal('metadata_mismatch')
@@ -284,11 +284,11 @@ describe('inspect', @{
     })
 
     expect(error.message).to_equal(
-      'the upload says ? 1.4.0, and its project.toml says web-tools 1.4.0',
+      'the upload was sent as ? 1.4.0, but its project.toml has web-tools 1.4.0',
     )
   })
 
-  it('refuses a package without a description', @{
+  it('rejects a package without a description', @{
     var data = package_with(
       MANIFEST.replace(
         'description = "Helpers for building web services."',
@@ -300,7 +300,7 @@ describe('inspect', @{
     expect(code_of(data)).to_equal('missing_description')
   })
 
-  it('refuses dependencies a published package cannot have', @{
+  it('rejects dependencies that a published package cannot have', @{
     var git = MANIFEST.replace(
       'http-extra = "^1.2"',
       'http-extra = { git = "https://example.test/http-extra.git" }',
@@ -359,7 +359,7 @@ describe('read and extract', @{
     expect(file(os.join_paths(out, 'index.zu')).read()).to_equal('echo 1\n')
   })
 
-  it('refuse anything but a path or bytes', @{
+  it('reject anything but a path or bytes', @{
     expect(@{
       package.read(42)
     }).to_raise_instance_of(TypeError)

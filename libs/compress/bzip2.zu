@@ -123,12 +123,12 @@ class Bzip2Encoder {
   }
 
   /**
-   * Returns the compressed data that's ready, and removes it from the
+   * Returns the compressed data that is ready, and removes it from the
    * encoder's output buffer.
    *
    * Unlike `flush()`, it leaves what the encoder is still working on, so
-   * calling it after every `write()` doesn't make the result larger. It
-   * keeps the buffer small when there's more output than fits into
+   * calling it after every `write()` does not make the result larger. It
+   * keeps the buffer small when there is more output than fits into
    * memory.
    *
    * @returns bytes
@@ -227,7 +227,7 @@ class Bzip2Decoder {
    * returns everything that can be decompressed so far. See `feed()` of
    * `GzipDecoder` in `compress.gzip`.
    *
-   * Bzip2 compresses blocks of up to 900 KB, so there's often no output
+   * Bzip2 compresses blocks of up to 900 KB, so there is often no output
    * until a whole block has arrived.
    *
    * @param bytes data

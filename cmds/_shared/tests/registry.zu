@@ -76,7 +76,7 @@ describe('owners', @{
     expect(registry.owners('greeting-kit')).to_equal(['ada'])
   })
 
-  it('without a token, come back as the refusal of the registry', @{
+  it('without a token, return the error of the registry', @{
     catch {
       Registry(base).owners('greeting-kit')
     } as error {

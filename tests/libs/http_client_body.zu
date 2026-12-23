@@ -1,7 +1,7 @@
 /**
  * test_http_client_body.zu
  *
- * Request bodies that `HttpClient` sends while they're read from a file or
+ * Request bodies that `HttpClient` sends while they are read from a file or
  * made by a function, over HTTP/1.1 and HTTP/2, and what happens to them
  * when a request is redirected, repeated or refused.
  */
@@ -223,8 +223,8 @@ for version in ['1.1', '2'] {
         '${label}: an answer before the end of the body must be returned'
   }
   assert client.put('/body', 'still works').as_dict().length == 11,
-      '${label}: the client must work after a refused body'
-  ok('${label}: the answer of a server that refuses a body is returned')
+      '${label}: the client must work after a rejected body'
+  ok('${label}: the response of a server that rejects a body is returned')
 
   var started = time()
 

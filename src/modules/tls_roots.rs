@@ -8,13 +8,13 @@ use rustls::pki_types::TrustAnchor;
 /// Where the trusted authorities come from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootStoreMode {
-  /// The ones of this machine, and the compiled-in list where the
-  /// machine's own can't be relied on alone: without any, such as in a
+  /// The authorities of this machine, plus the compiled-in list where the
+  /// machine's own are not enough: on a machine that has none, such as a
   /// minimal container, and on Windows.
   System,
   /// The compiled-in copy of Mozilla's list.
   Bundled,
-  /// The ones of this machine only.
+  /// The authorities of this machine only.
   Native,
 }
 
@@ -51,7 +51,7 @@ impl RootStoreMode {
   }
 }
 
-/// Whether the machine trusts authorities that aren't in its store.
+/// Whether the machine trusts authorities that are not in its store.
 /// Windows downloads most of them the first time that one of its own
 /// programs meets a certificate from them.
 fn has_partial_store() -> bool {

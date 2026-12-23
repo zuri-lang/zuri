@@ -394,8 +394,8 @@ class ConnectionLoop {
   }
 
   /**
-   * Takes on a connection that was given to another isolate for a
-   * transfer and has come back. It carries on where it was.
+   * Takes back a connection that was sent to another isolate for a
+   * transfer. Serving continues where it stopped.
    *
    * @param dict parcel: what `HttpServer.carry()` returned
    */
@@ -419,7 +419,7 @@ class ConnectionLoop {
     self._poller.add(held.connection.transport(), held.token, net.READABLE)
 
     # The next request may be here already, in what came along or in what
-    # the TLS session holds, and the poller knows about neither.
+    # the TLS session holds, and the poller does not see either of them.
     held.paused = true
 
     catch {

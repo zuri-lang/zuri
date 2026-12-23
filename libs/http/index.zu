@@ -112,7 +112,7 @@
  *
  * `HttpServer.transfer()` registers a route whose handler reads the body
  * as it arrives, however large it is. Under `serve()`, it runs in an
- * isolate of its own, so it can take its time without holding up anyone:
+ * isolate of its own, so a slow transfer does not hold up other requests:
  *
  * ```zuri
  * server.transfer('PUT', '/backups', @(request, response) {
