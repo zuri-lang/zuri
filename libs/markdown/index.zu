@@ -371,6 +371,9 @@ def _parse_inlines(node: Node, inline) {
 def _assign_ids(doc: Node, options: dict) {
   var headings = doc.find_all('heading')
   var used = {}
+
+  # The next number to try for each repeated id.
+  var numbers = {}
   var style = options.heading_ids
   var prefix = options.id_prefix
 
@@ -395,11 +398,16 @@ def _assign_ids(doc: Node, options: dict) {
     }
 
     var id = prefix + base
-    var count = 1
 
-    while used.contains(id) {
-      id = '${prefix}${base}-${count}'
-      count++
+    if used.contains(id) {
+      var count = numbers.get(base, 1)
+
+      while used.contains(id) {
+        id = '${prefix}${base}-${count}'
+        count++
+      }
+
+      numbers.set(base, count)
     }
 
     used.set(id, true)

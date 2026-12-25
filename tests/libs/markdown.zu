@@ -599,6 +599,31 @@ same(
 )
 ok('transforms, renderers, highlighting and helpers')
 
+# ---------------------------------------------------------------------------
+# Repeated headings and email addresses
+# ---------------------------------------------------------------------------
+
+same(
+  markdown.render('# a\n# a-1\n# a\n# a-1\n# a', { heading_ids: true }),
+  '<h1 id="a">a</h1>\n<h1 id="a-1">a-1</h1>\n<h1 id="a-2">a</h1>\n' +
+      '<h1 id="a-1-1">a-1</h1>\n<h1 id="a-3">a</h1>\n',
+  'a repeated heading gets the next number that is free',
+)
+same(
+  markdown.render('a@b.c@d.e a@b.c'),
+  '<p>a@<a href="mailto:b.c@d.e">b.c@d.e</a> <a href="mailto:a@b.c">a@b.c</a></p>\n',
+  'an address with two @ signs links the part after the first one',
+)
+
+var began = time()
+
+markdown.render('# a\n' * 20000, { heading_ids: true })
+markdown.render('a@' * 40000)
+
+assert time() - began < 10,
+    'repeated headings and @ signs do not take quadratic time'
+ok('repeated headings and email addresses')
+
 echo ''
 echo '═══════════════════════════════════════════════════════'
 echo '  All ${_passed} markdown checks passed.'

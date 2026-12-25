@@ -2047,6 +2047,12 @@ def _email_at(text: string, at: number, floor: number) {
 
     if c == '@' {
       ats++
+
+      # An address has one `@`. Without this check, a long run of them takes
+      # quadratic time.
+      if ats > 1 {
+        return nil
+      }
     } else if c == '.' and end < length - 1 and is_ascii_alnum(text[end + 1]) {
       dots++
     } else if c == '/' and xmpp {
