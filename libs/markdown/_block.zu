@@ -133,6 +133,12 @@ class BlockParser {
   var partially_consumed_tab = false
   var all_closed = true
   var last_matched = 0
+
+  # The first character on the line that can't be part of the thematic
+  # break before it. Without it, every marker in `- - - - a` would search
+  # the rest of the line again.
+  var break_ends_at = -1
+
   var refmap = {}
   var footnotes = {}
   var abbreviations = {}
@@ -401,6 +407,7 @@ class BlockParser {
     self.blank = false
     self.partially_consumed_tab = false
     self.next_nonspace = -1
+    self.break_ends_at = -1
     self.line_number++
 
     var stack = self.stack
@@ -891,6 +898,10 @@ class BlockParser {
   }
 
   _start_thematic_break() {
+    if self.break_ends_at > self.next_nonspace {
+      return 0
+    }
+
     var c = self._peek(self.next_nonspace)
     var count = 0
 
@@ -900,6 +911,8 @@ class BlockParser {
       if here == c {
         count++
       } else if !is_space_or_tab(here) {
+        self.break_ends_at = i
+
         return 0
       }
     }

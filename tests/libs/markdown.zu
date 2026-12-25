@@ -624,6 +624,26 @@ assert time() - began < 10,
     'repeated headings and @ signs do not take quadratic time'
 ok('repeated headings and email addresses')
 
+# ---------------------------------------------------------------------------
+# Lists in lists on one line
+# ---------------------------------------------------------------------------
+
+same(
+  markdown.render('- - * * *'),
+  '<ul>\n<li>\n<ul>\n<li>\n<hr />\n</li>\n</ul>\n</li>\n</ul>\n',
+  'a thematic break can follow markers of another kind',
+)
+same(
+  markdown.render('- - a\n- - -'),
+  '<ul>\n<li>\n<ul>\n<li>a</li>\n</ul>\n</li>\n</ul>\n<hr />\n',
+  'each line is searched for a thematic break of its own',
+)
+began = time()
+markdown.parse('- ' * 5000 + 'a')
+
+assert time() - began < 10, 'nested lists do not take quadratic time'
+ok('lists in lists on one line')
+
 echo ''
 echo '═══════════════════════════════════════════════════════'
 echo '  All ${_passed} markdown checks passed.'
