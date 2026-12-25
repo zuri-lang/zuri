@@ -34,8 +34,8 @@ use crate::vm::value::Value;
 use crate::vm::vm::VM;
 use crate::{enforce_arg_range, enforce_arg_type, enforce_arg_type_opt};
 
-/// Default for `encode`'s third (`max_depth`) argument: see
-/// `encode_fn`'s own doc comment.
+/// Default for the `max_depth` argument of all four functions: see
+/// `encode_fn` and `decode_source`.
 const DEFAULT_MAX_DEPTH: f64 = 1024.0;
 
 pub static MODULE: BuiltinModuleDef = BuiltinModuleDef {
@@ -75,8 +75,7 @@ fn encode_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   Ok(ctx.heap().alloc_string(out))
 }
 
-/// Same idea as `optional_bool`, for `encode`/`dump`'s shared
-/// `max_depth` argument; missing or `nil` means "use the default
+/// Same idea as `optional_bool`, for the shared `max_depth` argument; missing or `nil` means "use the default
 /// (1024)"; anything present that isn't a non-negative integer is an
 /// error.
 fn optional_max_depth(ctx: &ZuriContext, idx: usize) -> Result<usize, String> {
@@ -294,32 +293,39 @@ fn encode_json_string(s: &str, out: &mut String) {
 
 // decode
 
-/// `json.decode(text, allow_comments: ?bool)`.
+/// `json.decode(text, allow_comments: ?bool, max_depth: ?number)`.
 ///
 /// `allow_comments` (default `true`) permits `//` line comments and
 /// `/* ... */` block comments anywhere whitespace would otherwise be
 /// legal; a JSONC-style relaxation of strict RFC 8259, off only when
 /// explicitly disabled.
 fn decode_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_range!(ctx, 1, 2);
+  enforce_arg_range!(ctx, 1, 3);
   enforce_arg_type!(ctx, 0, ArgType::String);
   enforce_arg_type_opt!(ctx, 1, ArgType::Bool);
 
   let source = ctx.args[0].as_str().to_string();
   let allow_comments = optional_bool(ctx, 1, true)?;
-  decode_source(ctx, &source, allow_comments)
+  let max_depth = optional_max_depth(ctx, 2)?;
+  decode_source(ctx, &source, allow_comments, max_depth)
 }
 
 /// Shared body of `decode`/`parse`: parses `source` under the given
 /// `allow_comments` setting into a Zuri value.
+///
+/// The parser recurses for every nested array and object, so `max_depth`
+/// keeps a short text of nothing but `[` from overflowing the Rust call
+/// stack. It counts levels the way `encode_value` does, so whatever
+/// `encode` writes can be decoded with the same limit.
 fn decode_source(
   ctx: &mut ZuriContext,
   source: &str,
   allow_comments: bool,
+  max_depth: usize,
 ) -> Result<Value, String> {
-  let mut input = JsonInput::new(source, allow_comments);
+  let mut input = JsonInput::new(source, allow_comments, max_depth);
 
-  let value = parse_value(ctx, &mut input)?;
+  let value = parse_value(ctx, &mut input, 0)?;
   input.skip_ws();
   if !input.at_end() {
     return Err("json.decode(): unexpected trailing data after JSON value".to_string());
@@ -337,14 +343,17 @@ struct JsonInput {
   /// Whether `skip_ws` also consumes `//`/`/* */` comments: see
   /// `decode_fn`'s own doc comment.
   allow_comments: bool,
+  /// How deeply values can nest: see `decode_source`.
+  max_depth: usize,
 }
 
 impl JsonInput {
-  fn new(s: &str, allow_comments: bool) -> Self {
+  fn new(s: &str, allow_comments: bool, max_depth: usize) -> Self {
     JsonInput {
       chars: s.chars().collect(),
       pos: 0,
       allow_comments,
+      max_depth,
     }
   }
 
@@ -408,11 +417,22 @@ impl JsonInput {
   }
 }
 
-fn parse_value(ctx: &mut ZuriContext, input: &mut JsonInput) -> Result<Value, String> {
+fn parse_value(
+  ctx: &mut ZuriContext,
+  input: &mut JsonInput,
+  depth: usize,
+) -> Result<Value, String> {
+  if depth > input.max_depth {
+    return Err(format!(
+      "json.decode(): maximum decoding depth of {} exceeded",
+      input.max_depth
+    ));
+  }
+
   input.skip_ws();
   match input.peek() {
-    Some('{') => parse_object(ctx, input),
-    Some('[') => parse_array(ctx, input),
+    Some('{') => parse_object(ctx, input, depth),
+    Some('[') => parse_array(ctx, input, depth),
     Some('"') => {
       let s = parse_json_string(input)?;
       Ok(ctx.heap().alloc_string(s))
@@ -535,7 +555,11 @@ fn read_hex4(input: &mut JsonInput) -> Result<u32, String> {
   Ok(n)
 }
 
-fn parse_array(ctx: &mut ZuriContext, input: &mut JsonInput) -> Result<Value, String> {
+fn parse_array(
+  ctx: &mut ZuriContext,
+  input: &mut JsonInput,
+  depth: usize,
+) -> Result<Value, String> {
   input.advance(); // '['
   let mut items = Vec::new();
 
@@ -546,7 +570,7 @@ fn parse_array(ctx: &mut ZuriContext, input: &mut JsonInput) -> Result<Value, St
   }
 
   loop {
-    let item = parse_value(ctx, input)?;
+    let item = parse_value(ctx, input, depth + 1)?;
     items.push(item);
     input.skip_ws();
 
@@ -565,7 +589,7 @@ fn parse_array(ctx: &mut ZuriContext, input: &mut JsonInput) -> Result<Value, St
 
 // parse / dump; file-backed decode/encode
 
-/// `json.parse(path, allow_comments: ?bool)`; reads the file at
+/// `json.parse(path, allow_comments: ?bool, max_depth: ?number)`; reads the file at
 /// `path` and decodes its content the same way `decode` would. A
 /// missing file gets its own distinct message (rather than the raw,
 /// somewhat opaque OS error text) since "the path doesn't exist" is
@@ -573,15 +597,16 @@ fn parse_array(ctx: &mut ZuriContext, input: &mut JsonInput) -> Result<Value, St
 /// other I/O failure (permissions, a directory given instead of a
 /// file, ...) still surfaces with the underlying OS error attached.
 fn parse_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_range!(ctx, 1, 2);
+  enforce_arg_range!(ctx, 1, 3);
   enforce_arg_type!(ctx, 0, ArgType::String);
   enforce_arg_type_opt!(ctx, 1, ArgType::Bool);
 
   let path = ctx.args[0].as_str().to_string();
   let allow_comments = optional_bool(ctx, 1, true)?;
+  let max_depth = optional_max_depth(ctx, 2)?;
 
   let source = read_json_file(&path)?;
-  decode_source(ctx, &source, allow_comments)
+  decode_source(ctx, &source, allow_comments, max_depth)
 }
 
 fn read_json_file(path: &str) -> Result<String, String> {
@@ -620,7 +645,11 @@ fn dump_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   Ok(Value::bool(true))
 }
 
-fn parse_object(ctx: &mut ZuriContext, input: &mut JsonInput) -> Result<Value, String> {
+fn parse_object(
+  ctx: &mut ZuriContext,
+  input: &mut JsonInput,
+  depth: usize,
+) -> Result<Value, String> {
   input.advance(); // '{'
   let mut pairs = Vec::new();
 
@@ -643,7 +672,7 @@ fn parse_object(ctx: &mut ZuriContext, input: &mut JsonInput) -> Result<Value, S
       return Err("json.decode(): expected ':' after object key".to_string());
     }
 
-    let val = parse_value(ctx, input)?;
+    let val = parse_value(ctx, input, depth + 1)?;
     pairs.push((key_val, val));
     input.skip_ws();
 

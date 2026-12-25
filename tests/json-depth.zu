@@ -1,0 +1,26 @@
+import json
+
+def nested(depth) {
+  return '[' * depth + ']' * depth
+}
+
+def problem_of(body) {
+  catch {
+    body()
+  } as problem
+
+  return problem == nil ? nil : problem.message
+}
+
+# Whatever encode() writes by default can be decoded by default.
+echo json.encode(json.decode(nested(1025))) == nested(1025)
+echo problem_of(@() => json.decode(nested(1026)))
+
+# Deep enough to overflow the stack without a limit.
+echo problem_of(@() => json.decode('[' * 200000))
+echo problem_of(@() => json.decode('{"a":' * 200000))
+
+echo json.decode('[[1]]', true, 2)
+echo problem_of(@() => json.decode('[[[1]]]', true, 2))
+echo typeof(json.decode(nested(3000), true, 3000))
+echo problem_of(@() => json.decode('1', true, -1))

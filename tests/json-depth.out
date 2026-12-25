@@ -1,0 +1,8 @@
+true
+json.decode(): maximum decoding depth of 1024 exceeded
+json.decode(): maximum decoding depth of 1024 exceeded
+json.decode(): maximum decoding depth of 1024 exceeded
+[[1]]
+json.decode(): maximum decoding depth of 2 exceeded
+list
+decode() expects argument 3 (max_depth) to be a non-negative integer, got -1
