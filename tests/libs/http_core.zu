@@ -81,6 +81,22 @@ assert raises(@() {
     'a value carrying NUL must be refused'
 ok('response splitting is refused at the point of setting a field')
 
+for line in [
+  ['GET', "/a HTTP/1.1\r\nHost: x\r\n\r\nGET /b"],
+  ['GET', "/a?b\nX: y"],
+  ['GET', "/a\0"],
+  ["GET /a HTTP/1.1\r\nX: y\r\n\r\nGET", '/b'],
+] {
+  catch {
+    request.HttpRequest(line[0], line[1]).check_line()
+  } as refused
+
+  assert instance_of(refused, http.ProtocolError),
+      'a line break or NUL in the method or the target must be refused'
+}
+request.HttpRequest('GET', '/a b?c=é').check_line()
+ok('request splitting is refused')
+
 var connection_header = headers.Headers()
 connection_header.set('Connection', 'keep-alive, Upgrade')
 assert connection_header.contains_token('connection', 'upgrade'),

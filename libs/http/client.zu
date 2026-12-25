@@ -647,6 +647,7 @@ class HttpClient {
   _exchange_h2(carrier, request, payload, parsed, options) {
     var session = carrier[1]
 
+    request.check_line()
     request.scheme = parsed.scheme
     request.authority = _authority_of(parsed)
     session.max_body_size = options.get('max_body_size', self.max_body_size)

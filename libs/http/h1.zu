@@ -801,7 +801,8 @@ class LiveBody {
  *    in chunks if its length is not known), and `origin_form` (default
  *    `true`), which controls whether the target is written as a path or
  *    as an absolute URL, as a request to a forward proxy needs
- * @throws ConnectionError, TimeoutError
+ * @throws ConnectionError, TimeoutError, and ProtocolError if the method or
+ *    the target contains a line break or NUL
  */
 def write_request(connection, request, options: ?dict) {
   if options == nil {
@@ -809,6 +810,8 @@ def write_request(connection, request, options: ?dict) {
   }
 
   var payload = options.get('body', nil)
+
+  request.check_line()
 
   var head = '${request.method} ${request.target} HTTP/1.1\r\n'
   head += request.headers.to_wire()

@@ -16,7 +16,7 @@
 
 import .csrf { CsrfError }
 import .errors { HttpError, ProtocolError }
-import .headers { Headers }
+import .headers { Headers, is_valid_value }
 import .session.store { SessionError }
 import .multipart
 import .negotiate
@@ -201,6 +201,21 @@ class HttpRequest {
     self.secure = false
 
     self.set_target(self.target)
+  }
+
+  /**
+   * Checks the method and the target of a request that is about to be sent.
+   * A line break in either of them would end the request line early, and let
+   * whoever provided the address add headers or a second request.
+   *
+   * @throws ProtocolError if one contains a line break or NUL
+   */
+  check_line() {
+    if !is_valid_value(self.method) or !is_valid_value(self.target) {
+      raise ProtocolError(
+        'the request method or target contains a line break or NUL, which would split the request',
+      )
+    }
   }
 
   /**
