@@ -61,6 +61,9 @@ var _BLOCK_TAGS = [
 # another.
 var _HEADING_TAGS = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']
 
+# What button scope stops at, besides the elements every scope stops at.
+var _BUTTON = ['button']
+
 # What "clear the stack back to a table context" stops at.
 var _TABLE_CONTEXT = ['table', 'template', 'html']
 
@@ -232,6 +235,12 @@ class TreeBuilder {
    */
   var open_elements = []
 
+  # Whether a `<p>` is in button scope with each open element as the
+  # current node. Nearly every start tag asks, so the answers are kept
+  # instead of searching the whole stack each time. The list only covers
+  # the elements that were there at the last question.
+  var _paragraphs = []
+
   /**
    * The list of active formatting elements, holding `FormattingEntry`
    * instances. Marker entries separate the formatting context of
@@ -335,6 +344,7 @@ class TreeBuilder {
     self.document = node.Document()
     self.errors = []
     self.open_elements = []
+    self._paragraphs = []
     self.formatting = []
     self.template_modes = []
     self.pending_characters = []
@@ -604,7 +614,33 @@ class TreeBuilder {
    * @returns ?Element
    */
   _pop() {
-    return self.open_elements.pop()
+    var popped = self.open_elements.pop()
+
+    self._forget_paragraphs(self.open_elements.length())
+
+    return popped
+  }
+
+  /**
+   * Drops what is known about paragraphs from the open element at _at_
+   * upwards, because the stack changed there.
+   *
+   * @param number at
+   */
+  _forget_paragraphs(at: number) {
+    while self._paragraphs.length() > at {
+      self._paragraphs.pop()
+    }
+  }
+
+  /**
+   * Takes the element at _at_ off the stack, wherever it is.
+   *
+   * @param number at
+   */
+  _remove_open(at: number) {
+    self.open_elements.remove_at(at)
+    self._forget_paragraphs(at)
   }
 
   /**
@@ -739,14 +775,28 @@ class TreeBuilder {
   }
 
   /**
-   * "In button scope", which additionally stops at a `<button>`. This
-   * is what makes `<p><button><p>` produce nested paragraphs.
+   * Whether a `<p>` is "in button scope", which additionally stops at a
+   * `<button>`. This is what makes `<p><button><p>` produce nested
+   * paragraphs.
    *
-   * @param string name
    * @returns bool
    */
-  _has_in_button_scope(name: string) {
-    return self._in_scope([name], ['button'])
+  _has_paragraph() {
+    var known = self._paragraphs
+
+    iter var i = known.length(); i < self.open_elements.length(); i++ {
+      var element = self.open_elements[i]
+
+      if element.is_html() and element.tag_name == 'p' {
+        known.append(true)
+      } else if i == 0 or self._is_scope_barrier(element, _BUTTON) {
+        known.append(false)
+      } else {
+        known.append(known[i - 1])
+      }
+    }
+
+    return !known.is_empty() and known.last()
   }
 
   /**
@@ -1564,7 +1614,7 @@ class TreeBuilder {
       }
 
       if entry_at < 0 {
-        self.open_elements.remove_at(at)
+        self._remove_open(at)
         continue
       }
 
@@ -1575,6 +1625,7 @@ class TreeBuilder {
 
       self.formatting[entry_at] = FormattingEntry(replacement, entry.token)
       self.open_elements[at] = replacement
+      self._forget_paragraphs(at)
 
       if id(last) == id(furthest_block) {
         bookmark = entry_at + 1
@@ -1616,11 +1667,12 @@ class TreeBuilder {
     var old_at = self._stack_index(formatting_element)
 
     if old_at >= 0 {
-      self.open_elements.remove_at(old_at)
+      self._remove_open(old_at)
     }
 
     var block_at = self._stack_index(furthest_block)
     self.open_elements.insert(wrapper, block_at + 1)
+    self._forget_paragraphs(block_at + 1)
   }
 
   # ==========================================================
@@ -2046,7 +2098,7 @@ class TreeBuilder {
         var at = self._stack_index(self.head_element)
 
         if at >= 0 {
-          self.open_elements.remove_at(at)
+          self._remove_open(at)
         }
 
         return
@@ -2171,7 +2223,7 @@ class TreeBuilder {
     }
 
     if _BLOCK_TAGS.contains(name) {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2180,7 +2232,7 @@ class TreeBuilder {
     }
 
     if _HEADING_TAGS.contains(name) {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2198,7 +2250,7 @@ class TreeBuilder {
     }
 
     if name == 'pre' or name == 'listing' {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2224,7 +2276,7 @@ class TreeBuilder {
     }
 
     if name == 'plaintext' {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2275,7 +2327,7 @@ class TreeBuilder {
     }
 
     if name == 'table' {
-      if self.document.mode != 'quirks' and self._has_in_button_scope('p') {
+      if self.document.mode != 'quirks' and self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2317,7 +2369,7 @@ class TreeBuilder {
     }
 
     if name == 'hr' {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2349,7 +2401,7 @@ class TreeBuilder {
     }
 
     if name == 'xmp' {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2500,7 +2552,7 @@ class TreeBuilder {
       return
     }
 
-    if self._has_in_button_scope('p') {
+    if self._has_paragraph() {
       self._close_p(token)
     }
 
@@ -2545,7 +2597,7 @@ class TreeBuilder {
       }
     }
 
-    if self._has_in_button_scope('p') {
+    if self._has_paragraph() {
       self._close_p(token)
     }
 
@@ -2576,7 +2628,7 @@ class TreeBuilder {
       var still_open = self._stack_index(existing)
 
       if still_open >= 0 {
-        self.open_elements.remove_at(still_open)
+        self._remove_open(still_open)
       }
     }
 
@@ -2624,7 +2676,7 @@ class TreeBuilder {
     }
 
     if name == 'p' {
-      if !self._has_in_button_scope('p') {
+      if !self._has_paragraph() {
         self._error('unexpected-end-tag', token)
         self._insert_element(_synthetic_start('p', token), nil)
       }
@@ -2754,7 +2806,7 @@ class TreeBuilder {
     var at = self._stack_index(form)
 
     if at >= 0 {
-      self.open_elements.remove_at(at)
+      self._remove_open(at)
     }
   }
 

@@ -649,6 +649,21 @@ assert html
     'a fragment must keep its elements past the limit'
 ok('elements nest at most max_element_depth deep, 513 by default')
 
+assert body('<p><button><p>a</p></button>b<p>c') ==
+    '<p><button><p>a</p></button>b</p><p>c</p>',
+    'a button must keep the paragraph around it open'
+assert body('<p><b><div>a</b></div><p>b') ==
+    '<p><b></b></p><div><b>a</b></div><p>b</p>',
+    'a paragraph must close when formatting around it is rearranged'
+
+var began = time()
+
+html.parse('<div>' * 5000)
+html.parse('<p><button>' + '<div>' * 5000)
+
+assert time() - began < 10, 'unclosed elements must not take quadratic time'
+ok('paragraphs close where they should, without a search for each tag')
+
 echo ''
 echo '═══════════════════════════════════════════════════════'
 echo '  All ${_passed} parser checks passed.'
