@@ -1046,8 +1046,9 @@ server.post('/users', @(request, response) {
 ```
 
 `validate()` returns the input it checked, so the success path takes one
-line, and the data you go on to use is the data that was validated. If
-validation fails, it raises the schema's own `validate.ValidationError`,
+line, and the data you go on to use is the data that was validated. If the
+schema cleans a field with `trim()` or `transform()`, the returned data has
+the cleaned value. If validation fails, it raises the schema's own `validate.ValidationError`,
 which has an `errors` list of `{ field, message }` entries. `group_errors()`
 turns that list into a dictionary keyed by field, which is the format most
 front ends want:

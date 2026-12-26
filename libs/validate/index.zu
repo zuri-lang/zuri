@@ -52,6 +52,35 @@
  * })
  * ```
  *
+ * ### Messages
+ *
+ * `message()` sets the error message of the rule before it:
+ *
+ * ```zuri
+ * var schema = validate.schema({
+ *   title: validate
+ *     .required().message('Enter a title.')
+ *     .max_length(255).message('This title is too long.'),
+ * })
+ * ```
+ *
+ * ### Cleaning values
+ *
+ * `trim()` and `transform()` change the value for the rules after them.
+ * The result has the cleaned fields of the schema in `values`, and the data
+ * you passed in stays the same:
+ *
+ * ```zuri
+ * var schema = validate.schema({
+ *   name:  validate.trim().required().max_length(100),
+ *   email: validate.trim().transform(@(text) => text.lower()).email(),
+ * })
+ *
+ * var result = schema.check({ name: ' Ada ', email: 'Ada@Example.com' })
+ *
+ * echo result.values   # {name: Ada, email: ada@example.com}
+ * ```
+ *
  * ### Optional fields
  *
  * ```zuri

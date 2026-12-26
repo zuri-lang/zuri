@@ -317,8 +317,17 @@ class Model {
     }
 
     if definition.schema != nil {
-      for found in definition.schema.check(definition.values_of(self)).errors {
+      var result = definition.schema.check(definition.values_of(self))
+
+      for found in result.errors {
         errors.add(found.field, found.message)
+      }
+
+      # The rules can clean a value, such as with trim().
+      for column, value in result.values {
+        if getprop(self, column) != value {
+          setprop(self, column, value)
+        }
       }
     }
 

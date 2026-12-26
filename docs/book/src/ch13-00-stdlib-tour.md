@@ -404,8 +404,31 @@ echo schema.check({ name: 'a name that is far too long', age: 200.5 })
 ```
 
 ```console
-{valid: true, errors: []}
-{valid: false, errors: [{field: name, message: The name field must not exceed 10 characters.}, {field: age, message: The age field must be an integer.}]}
+{valid: true, errors: [], values: {name: Ada, age: 36}}
+{valid: false, errors: [{field: name, message: The name field must not exceed 10 characters.}, {field: age, message: The age field must be an integer.}], values: {name: a name that is far too long, age: 200.5}}
+```
+
+`message()` sets the error message of the rule before it. `trim()` and
+`transform()` change a value for the rules after them, and `values` in the
+result has the changed values:
+
+```zuri
+import validate
+
+var schema = validate.schema({
+  title: validate
+    .trim()
+    .required().message('Enter a title.')
+    .max_length(20),
+})
+
+echo schema.check({ title: '  Notes  ' }).values
+echo schema.check({ title: '   ' }).errors
+```
+
+```console
+{title: Notes}
+[{field: title, message: Enter a title.}]
 ```
 
 `check_or_raise()` raises an error instead of returning the result.

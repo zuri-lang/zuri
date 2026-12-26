@@ -766,6 +766,24 @@ assert account.group_errors(failure.errors).contains('age'),
     'and grouping by it'
 ok('request.validate() checks the input and raises the schema error')
 
+var spaced = request.HttpRequest('POST', '/x')
+spaced.headers.set('Content-Type', 'application/json')
+spaced.body = '{"name":" Ada ","home":{"city":" Paris ","zip":" 1 "}}'
+    .to_bytes()
+
+assert spaced.validate(
+      validate.schema({
+        name: validate.trim().required(),
+        'home.city': validate.trim().required(),
+      }),
+    ) ==
+    {
+      name: 'Ada',
+      home: { city: 'Paris', zip: ' 1 ' },
+    },
+    'validate() returns the cleaned values with the rest of the input'
+ok('request.validate() returns the values that the schema cleaned')
+
 # The same schema over a query string: `gte`/`lte` coerce, so it holds.
 var from_query = request.HttpRequest('GET', '/x?name=Ada&age=36')
 assert from_query.validate(account).age == '36',

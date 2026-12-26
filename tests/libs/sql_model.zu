@@ -52,7 +52,7 @@ class Author < Model {
     model.has_one('profile', Profile)
     model.hidden(['password_hash'])
     model.validate('name', validate.required().string().max_length(80))
-    model.validate('email', validate.nullable().string().email().sometimes())
+    model.validate('email', validate.trim().nullable().string().email())
     model.unique('name')
   }
 }
@@ -502,8 +502,12 @@ def test_validation() {
   }, RecordInvalid)
 
   # A record is not taken by itself.
-  ada.email = 'ada@example.com'
+  ada.email = ' ada@example.com '
   ada.save(db)
+
+  # The rules trim it.
+  assert ada.email == 'ada@example.com'
+  assert db.model(Author).find(ada.id).email == 'ada@example.com'
 
   assert raises(@() {
     db.model(Author).create({ name: 'Grace', email: 'not an email' })

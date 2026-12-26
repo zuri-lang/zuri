@@ -64,12 +64,38 @@ class Validator {
   # When true, skip the entire chain if the field is absent / nil.
   var _sometimes = false
 
+  # The messages set with `message()`, by the index of their rule.
+  var _messages = {}
+
   # Optional human-readable label override used in error messages.
   var _label = nil
 
   # -------------------------------------------------------------------------
   # Configuration
   # -------------------------------------------------------------------------
+
+  /**
+   * Sets the error message of the rule before it in the chain. Rules
+   * without one keep their own message.
+   *
+   * ```zuri
+   * validate
+   *     .required().message('Enter a title.')
+   *     .max_length(255).message('This title is too long.')
+   * ```
+   *
+   * @param  string text
+   * @returns Validator
+   * @throws ArgumentError if there's no rule before it
+   */
+  message(text: string) {
+    if self._rules.is_empty() {
+      raise ArgumentError('message() must follow the rule it belongs to')
+    }
+
+    self._messages[self._rules.length() - 1] = text
+    return self
+  }
 
   /**
    * Sets a human-readable label for this field.  When set, error messages
@@ -1032,6 +1058,43 @@ class Validator {
   }
 
   # -------------------------------------------------------------------------
+  # Cleaning
+  # -------------------------------------------------------------------------
+
+  /**
+   * Removes the whitespace around a string. The rules after it check the
+   * trimmed string, which is also the one in the `values` of the result.
+   * Other values stay as they are.
+   *
+   * ```zuri
+   * validate.trim().required().max_length(100)
+   * ```
+   *
+   * @returns Validator
+   */
+  trim() {
+    self._rules.append([rules.Trim])
+    return self
+  }
+
+  /**
+   * Replaces the value with what `fn` returns for it. The rules after it
+   * check the new value, which is also the one in the `values` of the
+   * result. `fn` isn't called for nil.
+   *
+   * ```zuri
+   * validate.string().transform(@(value) => value.lower()).email()
+   * ```
+   *
+   * @param  function fn  `@(value) -> any`
+   * @returns Validator
+   */
+  transform(fn: function) {
+    self._rules.append([rules.Transform, fn])
+    return self
+  }
+
+  # -------------------------------------------------------------------------
   # Custom rules
   # -------------------------------------------------------------------------
 
@@ -1137,6 +1200,16 @@ class Validator {
    */
   get_label() {
     return self._label
+  }
+
+  /**
+   * The message set for the rule at `index`, or nil.
+   *
+   * @param  number index
+   * @returns ?string
+   */
+  message_of(index: number) {
+    return self._messages.get(index, nil)
   }
 
   # -------------------------------------------------------------------------

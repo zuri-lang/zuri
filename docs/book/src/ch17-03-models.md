@@ -281,7 +281,8 @@ true
 same `{ field, message }` list that form validation reports, so the code
 that responds to an invalid form with a 422 can respond to an invalid record
 in the same way. `is_valid(db)` runs the checks without saving, and
-`errors()` returns what the last check found.
+`errors()` returns what the last check found. If a rule cleans the value of a
+column, as `trim()` does, the record gets the cleaned value.
 
 A uniqueness check reports a value that's already taken along with the other
 failures. However, only a unique index in the database can stop two records

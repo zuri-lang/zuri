@@ -25,6 +25,19 @@ import .util
 import json
 import url
 
+# `data` with `values` in place of its own, also in nested dictionaries.
+def _overlaid(data, values) {
+  var out = data.clone()
+
+  for name, value in values {
+    var old = out.get(name, nil)
+
+    out[name] = is_dict(value) and is_dict(old) ? _overlaid(old, value) : value
+  }
+
+  return out
+}
+
 /**
  * An HTTP request, in both directions.
  *
@@ -648,7 +661,8 @@ class HttpRequest {
 
   /**
    * Validates the request's input against `schema` and returns the data
-   * that was validated.
+   * that was validated. Fields that the schema cleans, such as with
+   * `trim()`, have their cleaned value.
    *
    * `schema` can be any object with a `check_or_raise()` method, which
    * in practice means a `validate.Schema`:
@@ -704,9 +718,11 @@ class HttpRequest {
     }
 
     var data = self.input(source)
-    schema.check_or_raise(data)
+    var result = schema.check_or_raise(data)
 
-    return data
+    return is_dict(result) and result.contains('values')
+        ? _overlaid(data, result.values)
+        : data
   }
 
   # ----------------------------------------------------------------

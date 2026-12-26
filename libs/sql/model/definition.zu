@@ -399,7 +399,8 @@ class Definition {
 
   /**
    * Checks a column's value with a `validate` chain before a record is
-   * saved.
+   * saved. If the chain cleans the value, such as with `trim()`, the
+   * cleaned value is saved.
    *
    * ```zuri,ignore
    * model.validate('email', validate.required().string().email())
