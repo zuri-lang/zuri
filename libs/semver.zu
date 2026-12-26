@@ -637,10 +637,25 @@ class Range {
   /**
    * Whether `version` falls in the range.
    *
+   * A pre-release only does if the range names a pre-release of the same
+   * version, as `^1.4.0-rc.1` does for `1.4.0-rc.2`. With `prereleases`,
+   * it also does if its release would.
+   *
+   * ```zuri
+   * import semver
+   *
+   * var range = semver.Range('^1.4')
+   *
+   * echo range.satisfies('1.5.0-rc.1')         # false
+   * echo range.satisfies('1.5.0-rc.1', true)   # true
+   * echo range.satisfies('2.0.0-rc.1', true)   # false
+   * ```
+   *
    * @param version: a `Version`, or version text.
+   * @param ?bool prereleases: defaults to `false`.
    * @returns bool
    */
-  satisfies(version) {
+  satisfies(version, prereleases: ?bool) {
     if is_string(version) {
       version = parse(version)
     }
@@ -651,7 +666,9 @@ class Range {
       }
     }
 
-    return false
+    return prereleases == true and
+        version.is_prerelease() and
+        self.satisfies(Version(version.major, version.minor, version.patch))
   }
 
   /**
@@ -785,9 +802,11 @@ def _merge_sort(items: list) {
  *
  * @param list versions: version text.
  * @param within: a `Range` or range text.
+ * @param ?bool prereleases: whether pre-releases count too, by the same
+ *    rule as in `Range.satisfies()`. Defaults to `false`.
  * @returns ?string: `nil` when none does.
  */
-def max_satisfying(versions: list, within) {
+def max_satisfying(versions: list, within, prereleases: ?bool) {
   if is_string(within) {
     within = Range(within)
   }
@@ -798,7 +817,7 @@ def max_satisfying(versions: list, within) {
   for text in versions {
     var version = parse(text)
 
-    if within.satisfies(version) and
+    if within.satisfies(version, prereleases) and
         (best == nil or version.compare(best) > 0) {
       best = version
       best_text = text

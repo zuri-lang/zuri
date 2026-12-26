@@ -204,6 +204,17 @@ describe('max_satisfying', @{
     expect(max_satisfying(versions, '^2')).to_equal('2.0.0')
     expect(max_satisfying(versions, '^3')).to_be_nil()
   })
+
+  it('counts pre-releases when asked to', @{
+    var versions = ['1.0.0', '1.1.0-rc.1', '1.1.0-rc.2', '2.0.0-rc.1']
+
+    expect(max_satisfying(versions, '^1.0')).to_equal('1.0.0')
+    expect(max_satisfying(versions, '^1.0', true)).to_equal('1.1.0-rc.2')
+    expect(max_satisfying(versions, '^2', true)).to_equal('2.0.0-rc.1')
+    expect(max_satisfying(versions, '^3', true)).to_be_nil()
+    expect(max_satisfying(['1.1.0-rc.1', '1.1.0'], '^1.0', true))
+        .to_equal('1.1.0')
+  })
 })
 
 describe('is_breaking', @{

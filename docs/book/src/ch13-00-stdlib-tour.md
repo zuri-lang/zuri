@@ -499,6 +499,8 @@ var range = semver.Range('^1.4')
 echo range.satisfies('1.10.0')
 echo range.satisfies('2.0.0')
 echo semver.max_satisfying(['1.3.0', '1.4.2', '1.10.0', '2.0.0'], range)
+echo semver.max_satisfying(['1.10.0', '1.11.0-rc.1'], range)
+echo semver.max_satisfying(['1.10.0', '1.11.0-rc.1'], range, true)
 ```
 
 ```console
@@ -507,7 +509,12 @@ echo semver.max_satisfying(['1.3.0', '1.4.2', '1.10.0', '2.0.0'], range)
 true
 false
 1.10.0
+1.10.0
+1.11.0-rc.1
 ```
+
+Pre-releases only count with `true` as the last argument, or if the range
+names one of the same version.
 
 A range accepts pre-releases only if it names one. [Version
 Ranges](ch27-01-projects.md#version-ranges) lists every way to write a range.
