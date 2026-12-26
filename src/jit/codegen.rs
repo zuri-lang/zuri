@@ -3154,7 +3154,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
       GLOBAL_SLOTS_PTR_CACHE_OFFSET,
     );
     let mut unique_slots: FxHashSet<i64> = FxHashSet::default();
-    for slot_cell in &self.proto.jit.global_slot_cache {
+    for slot_cell in self.proto.jit.global_slot_cache.iter() {
       let slot = slot_cell.get();
       if slot >= 0 {
         unique_slots.insert(slot);

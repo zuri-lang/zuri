@@ -7862,8 +7862,10 @@ impl VM {
         if let Some(m) = f.globals_module {
           mark(m);
         }
-        for &(module, _) in f.jit.module_members.borrow().values() {
-          mark(module);
+        if let Some(members) = f.jit.module_members.get() {
+          for &(module, _) in members.values() {
+            mark(module);
+          }
         }
       },
       Obj::Closure(c) => {
@@ -7981,8 +7983,10 @@ impl VM {
         if let Some(m) = f.globals_module.as_mut() {
           relocate(m as *mut Value);
         }
-        for (module, _) in f.jit.module_members.get_mut().values_mut() {
-          relocate(module as *mut Value);
+        if let Some(members) = f.jit.module_members.get_mut() {
+          for (module, _) in members.values_mut() {
+            relocate(module as *mut Value);
+          }
         }
       },
       Obj::Closure(c) => {
