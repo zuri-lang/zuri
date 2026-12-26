@@ -226,6 +226,10 @@ var _mimes = {
   '.m4v': MimeFormat('video/x-m4v', nil),
   '.mac': MimeFormat('image/x-macpaint', nil),
   '.man': MimeFormat('application/x-troff-man', nil),
+  '.map': MimeFormat('application/json', nil),
+  # The first of the two is what mime_to_extension() returns.
+  '.md': MimeFormat('text/markdown', nil),
+  '.markdown': MimeFormat('text/markdown', nil),
   '.mathml': MimeFormat('application/mathml+xml', nil),
   '.me': MimeFormat('application/x-troff-me', nil),
   '.mesh': MimeFormat('model/mesh', nil),
@@ -465,7 +469,7 @@ var _mimes = {
   '.tr': MimeFormat('application/x-troff', nil),
   '.ts': MimeFormat('video/mp2t', nil),
   '.tsv': MimeFormat('text/tab-separated-values', nil),
-  '.ttf': MimeFormat('application/x-font-ttf', [
+  '.ttf': MimeFormat('font/ttf', [
     [0x00, 0x01, 0x00, 0x00, 0x00],
   ]),
   '.txt': MimeFormat('text/plain', nil),

@@ -84,10 +84,14 @@ for name, type in {
   'song.m4a': 'audio/mp4',
   'song.wav': 'audio/wav',
   'page.js': 'text/javascript',
+  'page.js.map': 'application/json',
+  'font.ttf': 'font/ttf',
+  'notes.md': 'text/markdown',
+  'notes.markdown': 'text/markdown',
 } {
   assert mime.detect_from_name(name) == type, '${name} must be ${type}'
 }
-ok('audio files and scripts have the types that browsers use')
+ok('audio files, scripts, fonts and markdown have their current types')
 
 # ---------------------------------------------------------------------------
 # extend()
