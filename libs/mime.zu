@@ -206,7 +206,7 @@ var _mimes = {
     [0xFF, 0xD8, 0xFF, 0xE8],
   ]),
   '.jpgv': MimeFormat('video/jpeg', nil),
-  '.js': MimeFormat('application/x-javascript', nil),
+  '.js': MimeFormat('text/javascript', nil),
   '.json': MimeFormat('application/json', nil),
   '.jsonld': MimeFormat('application/ld+json', nil),
   '.kar': MimeFormat('audio/midi', nil),
@@ -219,9 +219,9 @@ var _mimes = {
   '.log': MimeFormat('text/plain', nil),
   '.lzh': MimeFormat('application/octet-stream', nil),
   '.m3u': MimeFormat('audio/x-mpegurl', nil),
-  '.m4a': MimeFormat('audio/mp4a-latm', nil),
-  '.m4b': MimeFormat('audio/mp4a-latm', nil),
-  '.m4p': MimeFormat('audio/mp4a-latm', nil),
+  '.m4a': MimeFormat('audio/mp4', nil),
+  '.m4b': MimeFormat('audio/mp4', nil),
+  '.m4p': MimeFormat('audio/mp4', nil),
   '.m4u': MimeFormat('video/vnd.mpegurl', nil),
   '.m4v': MimeFormat('video/x-m4v', nil),
   '.mac': MimeFormat('image/x-macpaint', nil),
@@ -288,7 +288,7 @@ var _mimes = {
   '.odt': MimeFormat('application/vnd.oasis.opendocument.text', [
     [0x50, 0x4B, 0x03, 0x04],
   ]),
-  '.ogg': MimeFormat('video/ogg', [
+  '.ogg': MimeFormat('audio/ogg', [
     [0x4F, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00],
   ]),
   '.ogx': MimeFormat('application/ogg', [
@@ -480,7 +480,7 @@ var _mimes = {
   '.wasm': MimeFormat('application/wasm', [
     [0x00, 0x61, 0x73, 0x6D],
   ]),
-  '.wav': MimeFormat('audio/x-wav', [
+  '.wav': MimeFormat('audio/wav', [
     [0x52, 0x49, 0x46, 0x46],
   ]),
   '.wbmp': MimeFormat('image/vnd.wap.wbmp', nil),
