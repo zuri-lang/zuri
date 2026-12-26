@@ -673,31 +673,35 @@ def decode(text: string, in_attribute: ?bool) {
  * text you are about to hand to something other than this module's own
  * serializer, prefer `encode()`, which is stricter.
  *
+ * ```zuri-repl
+ * %> import html
+ * %> html.escape_text('5 > 3 & "quoted"')
+ * '5 &gt; 3 &amp; "quoted"'
+ * ```
+ *
  * @param string text
+ * @param ?bool keep_spaces: whether no-break spaces stay as they are,
+ *    instead of becoming `&nbsp;`. Defaults to `false`.
  * @returns string
  */
-def escape_text(text: string) {
-  if !_needs_escape(text) {
-    return text
+def escape_text(text: string, keep_spaces: ?bool) {
+  if text.contains('&') {
+    text = text.replace('&', '&amp;', false)
   }
 
-  var out = []
-
-  for c in text {
-    if c == '&' {
-      out.append('&amp;')
-    } else if c == '<' {
-      out.append('&lt;')
-    } else if c == '>' {
-      out.append('&gt;')
-    } else if c == NO_BREAK_SPACE {
-      out.append('&nbsp;')
-    } else {
-      out.append(c)
-    }
+  if text.contains('<') {
+    text = text.replace('<', '&lt;', false)
   }
 
-  return ''.join(out)
+  if text.contains('>') {
+    text = text.replace('>', '&gt;', false)
+  }
+
+  if !keep_spaces and text.contains(NO_BREAK_SPACE) {
+    text = text.replace(NO_BREAK_SPACE, '&nbsp;', false)
+  }
+
+  return text
 }
 
 /**
@@ -713,40 +717,17 @@ def escape_text(text: string) {
  * @returns string
  */
 def escape_attribute(value: string) {
-  if !_needs_escape(value) {
-    return value
+  if value.contains('&') {
+    value = value.replace('&', '&amp;', false)
   }
 
-  var out = []
-
-  for c in value {
-    if c == '&' {
-      out.append('&amp;')
-    } else if c == '"' {
-      out.append('&quot;')
-    } else if c == NO_BREAK_SPACE {
-      out.append('&nbsp;')
-    } else {
-      out.append(c)
-    }
+  if value.contains('"') {
+    value = value.replace('"', '&quot;', false)
   }
 
-  return ''.join(out)
-}
+  if value.contains(NO_BREAK_SPACE) {
+    value = value.replace(NO_BREAK_SPACE, '&nbsp;', false)
+  }
 
-/**
- * Quick pre-check for the two escapers: most text in a real document
- * contains none of the characters they care about, and answering that
- * with a few `contains()` scans is far cheaper than walking every
- * character to build an identical copy.
- *
- * @param string text
- * @returns bool
- */
-def _needs_escape(text: string) {
-  return text.contains('&') or
-      text.contains('<') or
-      text.contains('>') or
-      text.contains('"') or
-      text.contains(NO_BREAK_SPACE)
+  return value
 }
