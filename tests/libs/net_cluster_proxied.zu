@@ -24,8 +24,12 @@ def check(label, actual, expected) {
   echo '  [PASS] ${label}'
 }
 
+# What a connection sends, or `closed` when it ends first. Windows resets a
+# connection that is closed before everything on it was read, so an error
+# only means that the time is up when it took that long.
 def line_of(socket) {
   var text = ''
+  var began = time()
 
   socket.set_read_timeout(10000)
 
@@ -35,7 +39,7 @@ def line_of(socket) {
     catch {
       chunk = socket.read(256)
     } as error {
-      return 'timed out'
+      return time() - began < 9 ? 'closed' : 'timed out'
     }
 
     if chunk == nil or chunk.is_empty() {
@@ -64,12 +68,12 @@ def start(options) {
   settings['stop'] = stop
   isolate.spawn(net_cluster_proxied_app.run, channel, settings)
 
-  return { address: channel.recv(10000), stop, channel }
+  return { address: channel.recv(10), stop, channel }
 }
 
 def finish(pool) {
   pool.stop.close()
-  check('the pool closes', pool.channel.recv(20000), 'closed')
+  check('the pool closes', pool.channel.recv(20), 'closed')
 }
 
 def dial(pool) {

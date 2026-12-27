@@ -16,6 +16,9 @@ import os
 import .http_listen_app
 import .http_proxy_protocol_app
 
+# Enough threads for the servers here on a machine with few cores.
+isolate.configure(8)
+
 var _passed = 0
 
 def check(label, actual, expected) {
@@ -141,7 +144,7 @@ def start(runner, settings, proxied) {
   isolate.spawn(runner, channel, settings)
 
   return {
-    address: channel.recv(20000),
+    address: channel.recv(20),
     channel,
     proxied,
     secure: settings.get('cert_chain', settings.get('cert', nil)) != nil,
@@ -150,7 +153,7 @@ def start(runner, settings, proxied) {
 
 def stop(server) {
   check('the server stops', ask(server, '/quit'), 'bye')
-  check('and returns', server.channel.recv(20000), 'stopped')
+  check('and returns', server.channel.recv(20), 'stopped')
 }
 
 var client = net.SocketAddr.parse('203.0.113.7:51234')
@@ -267,8 +270,9 @@ check('are served as usual', peer.body(), own)
 peer.close()
 
 peer = Peer.dial(others.address)
-peer.send(header)
-peer.send(request_for('/who', false))
+# In one piece, since Windows drops the answer when the server closes the
+# connection before it has read everything.
+peer.send(header.to_string() + request_for('/who', false))
 check(
   'and a header from them is a bad request',
   peer.body().starts_with('400'),

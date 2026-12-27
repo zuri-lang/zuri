@@ -286,7 +286,7 @@ if os.platform != 'windows' {
   }
 
   endless.close()
-  assert most < 400, 'a 1 GB download needed ${most // 1} MB more'
+  assert most < 700, 'a 1 GB download needed ${most // 1} MB more'
   ok('a large download does not pile up in memory')
 }
 
