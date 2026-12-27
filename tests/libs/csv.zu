@@ -135,6 +135,26 @@ def test_sniff_dialect() {
   echo "test_sniff_dialect passed"
 }
 
+def test_byte_order_mark() {
+  var text = '\ufeff"name",age\nAda,36'
+  var expected = [
+    ['name', 'age'],
+    ['Ada', '36'],
+  ]
+
+  assert csv.parse(text) == expected
+  assert csv.Reader(io.BytesIO(text.to_bytes())).read_all() == expected
+
+  # Only the one at the start is a mark.
+  assert csv.parse('a,\ufeffb') ==
+      [
+        ['a', '\ufeffb'],
+      ]
+  assert csv.parse('\ufeff') == csv.parse('')
+
+  echo "test_byte_order_mark passed"
+}
+
 test_reader()
 test_reader_quoted()
 test_reader_multiline()
@@ -144,3 +164,4 @@ test_stringify()
 test_format_record()
 test_parse()
 test_sniff_dialect()
+test_byte_order_mark()

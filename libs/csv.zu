@@ -715,16 +715,13 @@ def _encode_field(value, dialect) {
 }
 
 /**
- * Returns `true` if `text` begins with a UTF-8 BOM
- * (`\xEF\xBB\xBF`).
+ * Returns `text` without the byte order mark that some programs, such as
+ * Excel, write at the start of a file.
  *
  * @internal
  */
-def _has_bom(text) {
-  return text.length() >= 3 and
-      text[0].ord() == 0xef and
-      text[1].ord() == 0xbb and
-      text[2].ord() == 0xbf
+def _without_bom(text) {
+  return text.starts_with('\ufeff') ? text[1,] : text
 }
 
 # ---------------------------------------------------------------------------
@@ -840,11 +837,7 @@ class Reader {
       self._text = self._text.to_string()
     }
 
-    # Strip UTF-8 BOM if present.
-    if _has_bom(self._text) {
-      self._text = self._text[3, self._text.length()]
-    }
-
+    self._text = _without_bom(self._text)
     self._pos = 0
     self._line = 1
 
@@ -1233,7 +1226,8 @@ class Writer {
  * Otherwise, records are returned as lists of strings.
  *
  * This function is the simplest way to parse a complete CSV
- * document that already resides in memory.
+ * document that already resides in memory. A byte order mark at the
+ * start is ignored.
  *
  * ### Examples
  *
@@ -1280,10 +1274,7 @@ def parse(text, dialect) {
 
   dialect.validate()
 
-  # Strip UTF-8 BOM.
-  if _has_bom(text) {
-    text = text[3, text.length()]
-  }
+  text = _without_bom(text)
 
   var rows = []
   var pos = 0
