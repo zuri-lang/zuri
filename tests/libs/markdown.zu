@@ -615,13 +615,33 @@ same(
   'an address with two @ signs links the part after the first one',
 )
 
-var began = time()
+# How many times as long 8 times the text takes: about 8, or 64 when the time
+# grows with the square of the length. The shortest of three runs counts, so
+# that neither compiling nor a busy machine does.
+def growth(text, options) {
+  var shortest = @(source) {
+    var least = nil
 
-markdown.render('# a\n' * 5000, { heading_ids: true })
-markdown.render('a@' * 10000)
+    for i in 0..3 {
+      var began = time()
 
-assert time() - began < 10,
-    'repeated headings and @ signs do not take quadratic time'
+      markdown.render(source, options)
+
+      var spent = time() - began
+
+      least = least == nil ? spent : least.min(spent)
+    }
+
+    return least
+  }
+  var once = shortest(text)
+
+  return shortest(text * 8) / once
+}
+
+assert growth('# a\n' * 1000, { heading_ids: true }) < 30,
+    'repeated headings do not take quadratic time'
+assert growth('a@' * 1000, nil) < 30, '@ signs do not take quadratic time'
 ok('repeated headings and email addresses')
 
 # ---------------------------------------------------------------------------
