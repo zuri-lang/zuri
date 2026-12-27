@@ -19,6 +19,7 @@
 import http
 import isolate
 import os
+import zuri.package.errors { PackageError }
 
 import .._shared.errors { CommandError, UsageError }
 import .._shared.ui
@@ -81,7 +82,7 @@ def _build(root: string, output: ?string) {
 
     built = build.build(settings, true)
   } as error {
-    if instance_of(error, UsageError) {
+    if instance_of(error, UsageError) or instance_of(error, PackageError) {
       ui.complain('doc: ${error.message}')
       return false
     }

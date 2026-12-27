@@ -9,6 +9,7 @@
 import jwt
 import crypto
 import base64
+import hash
 import json
 
 var _passed = 0
@@ -95,6 +96,115 @@ for alg in [jwt.PS256, jwt.PS384, jwt.PS512] {
   assert payload['a'] == 1, '${alg} sign/verify must round-trip the payload'
 }
 ok('PS256/PS384/PS512 sign() and verify() round-trip correctly')
+
+# ---------------------------------------------------------------------------
+# RS256/384/512 (RSASSA-PKCS1-v1_5)
+# ---------------------------------------------------------------------------
+for alg in [jwt.RS256, jwt.RS384, jwt.RS512] {
+  var tok = jwt.sign({ a: 1 }, rsa_kp.private_pem, { algorithm: alg })
+  var payload = jwt.verify(tok, rsa_kp.public_pem, {
+    algorithms: [alg],
+  })
+  assert payload['a'] == 1, '${alg} sign/verify must round-trip the payload'
+}
+ok('RS256/RS384/RS512 sign() and verify() round-trip correctly')
+
+# RFC 7515 appendix A.2: the RS256 example, with the public half of its
+# key as the RFC gives it.
+var rfc_n = 'ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp' +
+    '-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b3' +
+    '2690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQ' +
+    'OS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7a' +
+    'GhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ'
+var rfc_jws = 'eyJhbGciOiJSUzI1NiJ9' +
+    '.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFt' +
+    'cGxlLmNvbS9pc19yb290Ijp0cnVlfQ' +
+    '.cC4hiUPoj9Eetdgtv3hF80EGrhuB__dzERat0XF9g2VtQgr9PJbu3XOiZj5RZmh7' +
+    'AAuHIm4Bh-0Qc_lF5YKt_O8W2Fp5jujGbds9uJdbF9CUAr7t1dnZcAcQjbKBYNX4' +
+    'BAynRFdiuB--f_nZLgrnbyTyWzO75vRK5h6xBArLIARNPvkSjtQBMHlb1L07Qe7K' +
+    '0GarZRmB_eSN9383LcOLn6_dO--xi12jzDwusC-eOkHWEsqtFZESc6BfI7noOPqv' +
+    'hJ1phCnvWh6IeYI2w9QOYEUipUTI8np6LbgGY9Fs98rqVt5AXLIhWkWywlVmtVrB' +
+    'p0igcN_IoypGlUPQGe77Rw'
+var rfc_pem = jwt.Jwks({
+  keys: [
+    { kty: 'RSA', kid: 'rfc', n: rfc_n, e: 'AQAB' },
+  ],
+}).to_pem('rfc')
+var rfc_payload = jwt.verify(rfc_jws, rfc_pem, {
+  algorithms: [jwt.RS256],
+  ignore_expiration: true,
+})
+assert rfc_payload['iss'] == 'joe',
+    'the RS256 example from RFC 7515 must verify against its published key'
+
+var rfc_parts = rfc_jws.split('.')
+var rfc_forged = rfc_parts[0] +
+    '.' +
+    b64u('{"iss":"mallory"}') +
+    '.' +
+    rfc_parts[2]
+assert raises_type(
+  @() => jwt.verify(rfc_forged, rfc_pem, {
+    algorithms: [jwt.RS256],
+    ignore_expiration: true,
+  }),
+  'SignatureError',
+),
+    'its signature over another payload must be refused'
+ok('RS256 verifies the RFC 7515 example and refuses its signature elsewhere')
+
+var rs_tok = jwt.sign({ a: 1 }, rsa_kp.private_pem, { algorithm: jwt.RS256 })
+assert raises_type(
+  @() => jwt.verify(rs_tok, rsa_kp.public_pem, {}),
+  'AlgorithmError',
+),
+    'an RS256 token must be refused unless RS256 is listed'
+assert raises_type(
+  @() => jwt.verify(rs_tok, rsa_kp.public_pem, {
+    algorithms: [jwt.PS256],
+  }),
+  'AlgorithmError',
+),
+    'listing PS256 must not admit RS256'
+ok('RS tokens are accepted only when an RS algorithm is listed')
+
+# An algorithm that is listed but that this module has no way to check
+# must be refused, not waved through with its signature unread.
+var unknown_alg = b64u(json.encode({ alg: 'ES512', typ: 'JWT' })) +
+    '.' +
+    b64u(json.encode({ sub: 'admin' })) +
+    '.' +
+    b64u('not a signature')
+assert raises_type(
+  @() => jwt.verify(unknown_alg, 'any key', {
+    algorithms: ['ES512'],
+  }),
+  'AlgorithmError',
+),
+    'a listed algorithm the module cannot check must raise'
+ok('a listed algorithm the module cannot check is refused')
+
+# The confusion forgery: a token that names HS256 and is signed with the
+# verifier's public key as the HMAC secret.
+var confusion_input = b64u(json.encode({ alg: 'HS256', typ: 'JWT' })) +
+    '.' +
+    b64u(json.encode({ sub: 'admin' }))
+var confusion = confusion_input +
+    '.' +
+    b64u(hash.hmac_sha256(rsa_kp.public_pem, confusion_input, true))
+assert raises_type(
+  @() => jwt.verify(confusion, rsa_kp.public_pem, {
+    algorithms: [jwt.RS256, jwt.HS256],
+  }),
+  'AlgorithmError',
+),
+    'an HMAC algorithm must refuse a PEM key'
+assert raises_type(
+  @() => jwt.sign({ a: 1 }, rsa_kp.private_pem, { algorithm: jwt.HS256 }),
+  'AlgorithmError',
+),
+    'and so must signing with one'
+ok('an HMAC algorithm refuses a PEM key, which closes the confusion forgery')
 
 # ---------------------------------------------------------------------------
 # ES256/ES384 (ECDSA): new algorithm support, exercises the DER<->raw
@@ -388,6 +498,28 @@ assert raises_type(
 ),
     'verify_with_jwks() must raise AlgorithmError for a token with no kid header'
 ok('Jwks/verify_with_jwks fail cleanly for an unknown or missing kid')
+
+# A key set is public, so anyone can turn its key into the same PEM the
+# verifier does, and sign HS256 with it.
+var jwks_input = b64u(json.encode({ alg: 'HS256', typ: 'JWT', kid: 'key-1' })) +
+    '.' +
+    b64u(json.encode({ sub: 'admin' }))
+var jwks_forged = jwks_input +
+    '.' +
+    b64u(hash.hmac_sha256(jwks.to_pem('key-1'), jwks_input, true))
+assert raises_type(
+  @() => jwt.verify_with_jwks(jwks_forged, jwks, {}),
+  'AlgorithmError',
+),
+    'verify_with_jwks() with the default algorithms must refuse HS256 keyed with a published key'
+assert raises_type(
+  @() => jwt.verify_with_jwks(jwks_forged, jwks, {
+    algorithms: [jwt.ES256, jwt.HS256],
+  }),
+  'AlgorithmError',
+),
+    'and so must a list that mixes HS256 with the key\'s own algorithm'
+ok('a key from a key set is never used as an HMAC secret')
 
 # ===========================================================================
 # Final summary

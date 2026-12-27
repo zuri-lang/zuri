@@ -34,10 +34,9 @@ var HS512 = 'HS512'
 /**
  * The identifier of the RSA-PSS signing algorithm with SHA-256.
  *
- * There's no `RS256`, because this module's RSA support (`crypto.rsa`)
- * uses RSASSA-PSS, and RS256 uses RSASSA-PKCS1-v1_5. `PS256`, `PS384`
- * and `PS512` are the names that JOSE registers for RSASSA-PSS, in RFC
- * 7518 §3.5.
+ * `PS256`, `PS384` and `PS512` are the names that JOSE registers for
+ * RSASSA-PSS, in RFC 7518 §3.5. For tokens you sign with an RSA key
+ * yourself, these are the better choice over the RS algorithms.
  */
 var PS256 = 'PS256'
 
@@ -50,6 +49,27 @@ var PS384 = 'PS384'
  * RSA-PSS-SHA512 signing algorithm identifier.
  */
 var PS512 = 'PS512'
+
+/**
+ * The identifier of the RSASSA-PKCS1-v1_5 signing algorithm with
+ * SHA-256, from RFC 7518 §3.3.
+ *
+ * It's the algorithm most identity providers sign ID tokens and access
+ * tokens with, and the one services such as GitHub Apps and Google
+ * service accounts require for the tokens a client signs. For tokens
+ * that only your own services exchange, prefer `PS256` or `ES256`.
+ */
+var RS256 = 'RS256'
+
+/**
+ * RSASSA-PKCS1-v1_5 SHA-384 signing algorithm identifier.
+ */
+var RS384 = 'RS384'
+
+/**
+ * RSASSA-PKCS1-v1_5 SHA-512 signing algorithm identifier.
+ */
+var RS512 = 'RS512'
 
 /**
  * ECDSA P-256 with SHA-256 signing algorithm identifier.
@@ -150,6 +170,14 @@ def _hmac_fn(alg) {
     return @(key, str) => hash.hmac_sha512(key, str, true)
   }
   raise JwtError('unsupported HMAC algorithm: ' + alg)
+}
+
+# Whether `key` is PEM-armoured, as public keys, private keys and
+# certificates are. An HMAC secret never is. A public key accepted as
+# one is the classic forgery: the attacker names HS256 in the header
+# and signs with the public key, which anyone can fetch.
+def _is_pem(key) {
+  return is_string(key) and key.trim().starts_with('-----BEGIN')
 }
 
 # Performs a constant-time string comparison to prevent timing attacks.

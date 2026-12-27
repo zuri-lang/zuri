@@ -1,0 +1,61 @@
+/**
+ * Servers for `tests/libs/http_proxy_protocol.zu`, in a module of their
+ * own so isolates can run them.
+ */
+
+import http
+
+# What every server here answers: the client's address as a request sees
+# it, the errors this server has reported, and a way to stop it.
+def routes(server) {
+  var errors = []
+
+  server.on_error(@(error, connection) {
+    errors.append(error.message)
+  })
+  server.get('/who', @(request, response) {
+    response.text(request.remote_address)
+  })
+  server.get('/errors', @(request, response) {
+    response.text(' | '.join(errors))
+  })
+  server.get('/quit', @(request, response) {
+    response.text('bye')
+    server.close()
+  })
+}
+
+/**
+ * Runs `http.serve()` with `settings`, telling `channel` its address
+ * and, once it has stopped, `stopped`.
+ */
+def serve(channel, settings) {
+  var options = settings.clone()
+
+  options['on_ready'] = @(address, stop) {
+    channel.send(address.to_string())
+  }
+
+  http.serve(routes, options)
+  channel.send('stopped')
+}
+
+/**
+ * Runs one `HttpServer` on `listen()`, with the fields in `settings` and
+ * `cert` and `key` for TLS.
+ */
+def listen(channel, settings) {
+  var server = http.HttpServer(0, '127.0.0.1')
+
+  server.proxy_protocol = settings.proxy_protocol
+
+  if settings.get('cert', nil) != nil {
+    server.use_tls(settings.cert, settings.key)
+  }
+
+  routes(server)
+  server.bind()
+  channel.send(server.address().to_string())
+  server.listen()
+  channel.send('stopped')
+}

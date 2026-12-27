@@ -289,6 +289,42 @@ QueryError
 []
 ```
 
+## Rows With IDs of Their Own
+
+A row can be inserted with an `id` of its own, for example when rows are
+copied from another database. SQLite, MySQL and MariaDB then move the counter
+of the `id()` column past it, but PostgreSQL doesn't, so the next row without
+an ID would get one that's taken. `reset_identity()` moves the counter past the
+largest ID in the table. On the engines that have moved it already, it does
+nothing:
+
+```zuri
+import sql
+import sql { Blueprint }
+
+var db = sql.open(':memory:')
+
+db.schema.create_table('posts', @(table: Blueprint) {
+  table.id()
+  table.string('title')
+})
+
+db.insert_many('posts', [
+  { id: 41, title: 'Copied' },
+  { id: 42, title: 'Also copied' },
+])
+db.schema.reset_identity('posts')
+echo db.insert('posts', { title: 'New' }, nil)
+
+db.close()
+```
+
+```console
+43
+```
+
+The counter never moves back, so the ID of a deleted row isn't given out again.
+
 ## How Changes Are Applied
 
 A change made outside a transaction is applied as a single unit. On SQLite

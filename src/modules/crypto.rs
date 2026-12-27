@@ -9,11 +9,13 @@
 //!
 //! ## Key encoding
 //!
-//! Every asymmetric key is exchanged with Zuri code as a PEM string:
+//! Asymmetric keys are exchanged with Zuri code as PEM strings:
 //! PKCS#8 (`-----BEGIN PRIVATE KEY-----`) for private keys, SubjectPublicKeyInfo
 //! (`-----BEGIN PUBLIC KEY-----`) for public keys; the same formats
 //! OpenSSL produces and reads by default, so keys generated here are
-//! usable with any other standard tool. X25519 has no crate-level PKCS8/
+//! usable with any other standard tool. The EC, Ed25519 and X25519
+//! functions also take raw key bytes, which is how protocols such as SSH
+//! carry keys; `crypto_util` holds those and the other building blocks. X25519 has no crate-level PKCS8/
 //! SPKI support in `x25519-dalek`, so this module hand-encodes the (fixed-
 //! size, RFC 8410) DER for that one case: see `x25519_der`.
 
@@ -22,7 +24,8 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::{
   Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
 };
-use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::block_padding::{NoPadding, Padding, Pkcs7};
+use cbc::cipher::consts::U16;
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use ecdsa::signature::{Signer as EcdsaSigner, Verifier as EcdsaVerifier};
 use ed25519_dalek::pkcs8::{
@@ -38,11 +41,15 @@ use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 
 use crate::builtins::enforce::ArgType;
-use crate::modules::{BuiltinModuleDef, native};
+use crate::modules::crypto_util as util;
+use crate::modules::{BuiltinModuleDef, native, optional_bool};
 use crate::vm::object::ZuriContext;
 use crate::vm::value::Value;
 use crate::vm::vm::VM;
-use crate::{enforce_arg_count, enforce_arg_range, enforce_arg_type, enforce_arg_type_opt};
+use crate::{
+  enforce_arg_count, enforce_arg_range, enforce_arg_type, enforce_arg_type_any_of,
+  enforce_arg_type_opt,
+};
 
 pub static MODULE: BuiltinModuleDef = BuiltinModuleDef {
   name: "_crypto",
@@ -67,11 +74,11 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
     // AES-CBC
     (
       "aes_cbc_encrypt",
-      native(vm, "aes_cbc_encrypt", 3, false, aes_cbc_encrypt_fn),
+      native(vm, "aes_cbc_encrypt", 3, true, aes_cbc_encrypt_fn),
     ),
     (
       "aes_cbc_decrypt",
-      native(vm, "aes_cbc_decrypt", 3, false, aes_cbc_decrypt_fn),
+      native(vm, "aes_cbc_decrypt", 3, true, aes_cbc_decrypt_fn),
     ),
     // ChaCha20-Poly1305
     (
@@ -135,18 +142,92 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
         ed25519_public_key_from_jwk_fn,
       ),
     ),
-    // ECDSA
+    // ECDSA and ECDH, with keys as PEM or raw bytes
     (
       "ecdsa_generate",
-      native(vm, "ecdsa_generate", 1, false, ecdsa_generate_fn),
+      native(vm, "ecdsa_generate", 1, false, util::ecdsa_generate_fn),
     ),
     (
       "ecdsa_sign",
-      native(vm, "ecdsa_sign", 2, false, ecdsa_sign_fn),
+      native(vm, "ecdsa_sign", 2, true, util::ecdsa_sign_fn),
     ),
     (
       "ecdsa_verify",
-      native(vm, "ecdsa_verify", 3, false, ecdsa_verify_fn),
+      native(vm, "ecdsa_verify", 3, true, util::ecdsa_verify_fn),
+    ),
+    (
+      "ecdh_generate",
+      native(vm, "ecdh_generate", 1, false, util::ecdh_generate_fn),
+    ),
+    (
+      "ecdh_exchange",
+      native(vm, "ecdh_exchange", 2, false, util::ecdh_exchange_fn),
+    ),
+    // Stream ciphers, MACs and comparison
+    (
+      "aes_ctr_new",
+      native(vm, "aes_ctr_new", 2, false, util::aes_ctr_new_fn),
+    ),
+    (
+      "aes_ctr_apply",
+      native(vm, "aes_ctr_apply", 2, false, util::aes_ctr_apply_fn),
+    ),
+    (
+      "chacha20_stream",
+      native(vm, "chacha20_stream", 3, true, util::chacha20_stream_fn),
+    ),
+    (
+      "poly1305",
+      native(vm, "poly1305", 2, false, util::poly1305_fn),
+    ),
+    ("hmac", native(vm, "hmac", 3, false, util::hmac_fn)),
+    (
+      "secure_equals",
+      native(vm, "secure_equals", 2, false, util::secure_equals_fn),
+    ),
+    // ML-KEM-768
+    (
+      "mlkem768_generate",
+      native(
+        vm,
+        "mlkem768_generate",
+        0,
+        false,
+        util::mlkem768_generate_fn,
+      ),
+    ),
+    (
+      "mlkem768_encapsulate",
+      native(
+        vm,
+        "mlkem768_encapsulate",
+        1,
+        false,
+        util::mlkem768_encapsulate_fn,
+      ),
+    ),
+    (
+      "mlkem768_decapsulate",
+      native(
+        vm,
+        "mlkem768_decapsulate",
+        2,
+        false,
+        util::mlkem768_decapsulate_fn,
+      ),
+    ),
+    // Key derivation and key formats
+    (
+      "bcrypt_pbkdf",
+      native(vm, "bcrypt_pbkdf", 4, false, util::bcrypt_pbkdf_fn),
+    ),
+    (
+      "key_from_pem",
+      native(vm, "key_from_pem", 1, true, util::key_from_pem_fn),
+    ),
+    (
+      "key_to_pem",
+      native(vm, "key_to_pem", 2, true, util::key_to_pem_fn),
     ),
     // Ed25519
     (
@@ -169,6 +250,15 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
     (
       "x25519_exchange",
       native(vm, "x25519_exchange", 2, false, x25519_exchange_fn),
+    ),
+    // Sealed boxes
+    (
+      "sealed_box_seal",
+      native(vm, "sealed_box_seal", 2, false, sealed_box_seal_fn),
+    ),
+    (
+      "sealed_box_open",
+      native(vm, "sealed_box_open", 2, false, sealed_box_open_fn),
     ),
     // Argon2id
     (
@@ -207,6 +297,27 @@ fn make_keypair_dict(ctx: &mut ZuriContext, private_pem: String, public_pem: Str
   ctx
     .heap()
     .alloc_dict(vec![(priv_key, priv_val), (pub_key, pub_val)])
+}
+
+fn make_keypair_dict_raw(
+  ctx: &mut ZuriContext,
+  private_pem: String,
+  public_pem: String,
+  private_raw: Vec<u8>,
+  public_raw: Vec<u8>,
+) -> Value {
+  let mut pairs = Vec::with_capacity(4);
+  for (key, value) in [("private_pem", private_pem), ("public_pem", public_pem)] {
+    let key = ctx.heap().alloc_string(key);
+    let value = ctx.heap().alloc_string(value);
+    pairs.push((key, value));
+  }
+  for (key, value) in [("private_key", private_raw), ("public_key", public_raw)] {
+    let key = ctx.heap().alloc_string(key);
+    let value = ctx.heap().alloc_bytes(value);
+    pairs.push((key, value));
+  }
+  ctx.heap().alloc_dict(pairs)
 }
 
 // random_bytes
@@ -345,7 +456,11 @@ fn aes_gcm_decrypt_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
 /// least one full block of padding is always added), decryption can
 /// reuse the ciphertext's own length as an upper bound (padding removal
 /// only ever shrinks it).
-fn aes_cbc_encrypt_bytes(key: &[u8], iv: &[u8], pt: &[u8]) -> Result<Vec<u8>, String> {
+fn aes_cbc_encrypt_bytes<P: Padding<U16>>(
+  key: &[u8],
+  iv: &[u8],
+  pt: &[u8],
+) -> Result<Vec<u8>, String> {
   use aes::{Aes128, Aes192, Aes256};
   use cbc::Encryptor;
 
@@ -361,17 +476,17 @@ fn aes_cbc_encrypt_bytes(key: &[u8], iv: &[u8], pt: &[u8]) -> Result<Vec<u8>, St
   let ct_len = match key.len() {
     16 => Encryptor::<Aes128>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .encrypt_padded_mut::<Pkcs7>(&mut buf, pt.len())
+      .encrypt_padded_mut::<P>(&mut buf, pt.len())
       .map_err(|_| pad_err())?
       .len(),
     24 => Encryptor::<Aes192>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .encrypt_padded_mut::<Pkcs7>(&mut buf, pt.len())
+      .encrypt_padded_mut::<P>(&mut buf, pt.len())
       .map_err(|_| pad_err())?
       .len(),
     32 => Encryptor::<Aes256>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .encrypt_padded_mut::<Pkcs7>(&mut buf, pt.len())
+      .encrypt_padded_mut::<P>(&mut buf, pt.len())
       .map_err(|_| pad_err())?
       .len(),
     n => {
@@ -385,7 +500,11 @@ fn aes_cbc_encrypt_bytes(key: &[u8], iv: &[u8], pt: &[u8]) -> Result<Vec<u8>, St
   Ok(buf)
 }
 
-fn aes_cbc_decrypt_bytes(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, String> {
+fn aes_cbc_decrypt_bytes<P: Padding<U16>>(
+  key: &[u8],
+  iv: &[u8],
+  ct: &[u8],
+) -> Result<Vec<u8>, String> {
   use aes::{Aes128, Aes192, Aes256};
   use cbc::Decryptor;
 
@@ -398,17 +517,17 @@ fn aes_cbc_decrypt_bytes(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, St
   let pt_len = match key.len() {
     16 => Decryptor::<Aes128>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .decrypt_padded_mut::<Pkcs7>(&mut buf)
+      .decrypt_padded_mut::<P>(&mut buf)
       .map_err(|_| fail())?
       .len(),
     24 => Decryptor::<Aes192>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .decrypt_padded_mut::<Pkcs7>(&mut buf)
+      .decrypt_padded_mut::<P>(&mut buf)
       .map_err(|_| fail())?
       .len(),
     32 => Decryptor::<Aes256>::new_from_slices(key, iv)
       .map_err(|e| crypto_err("invalid key/iv", e))?
-      .decrypt_padded_mut::<Pkcs7>(&mut buf)
+      .decrypt_padded_mut::<P>(&mut buf)
       .map_err(|_| fail())?
       .len(),
     n => {
@@ -422,27 +541,57 @@ fn aes_cbc_decrypt_bytes(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, St
   Ok(buf)
 }
 
+/// The optional fourth argument says whether PKCS#7 padding is added on
+/// encryption and removed on decryption. Without it the data must be a
+/// whole number of blocks, as in formats that pad it themselves.
+fn aes_cbc_padding(ctx: &ZuriContext, length: usize) -> Result<bool, String> {
+  let padded = optional_bool(ctx, 3, true)?;
+
+  if !padded && length % 16 != 0 {
+    return Err(format!(
+      "aes_cbc: without padding the data must be a multiple of 16 bytes, got {}",
+      length
+    ));
+  }
+
+  Ok(padded)
+}
+
 fn aes_cbc_encrypt_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_count!(ctx, 3);
+  enforce_arg_range!(ctx, 3, 4);
   enforce_arg_type!(ctx, 0, ArgType::Bytes);
   enforce_arg_type!(ctx, 1, ArgType::Bytes);
   enforce_arg_type!(ctx, 2, ArgType::Bytes);
 
   let key = ctx.args[0].as_bytes();
   let iv = ctx.args[1].as_bytes();
-  let ct = ctx.args[2].with_bytes(|pt| aes_cbc_encrypt_bytes(&key, &iv, pt))?;
+  let padded = aes_cbc_padding(ctx, ctx.args[2].as_bytes().len())?;
+  let ct = ctx.args[2].with_bytes(|pt| {
+    if padded {
+      aes_cbc_encrypt_bytes::<Pkcs7>(&key, &iv, pt)
+    } else {
+      aes_cbc_encrypt_bytes::<NoPadding>(&key, &iv, pt)
+    }
+  })?;
   Ok(ctx.heap().alloc_bytes(ct))
 }
 
 fn aes_cbc_decrypt_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_count!(ctx, 3);
+  enforce_arg_range!(ctx, 3, 4);
   enforce_arg_type!(ctx, 0, ArgType::Bytes);
   enforce_arg_type!(ctx, 1, ArgType::Bytes);
   enforce_arg_type!(ctx, 2, ArgType::Bytes);
 
   let key = ctx.args[0].as_bytes();
   let iv = ctx.args[1].as_bytes();
-  let pt = ctx.args[2].with_bytes(|ct| aes_cbc_decrypt_bytes(&key, &iv, ct))?;
+  let padded = aes_cbc_padding(ctx, ctx.args[2].as_bytes().len())?;
+  let pt = ctx.args[2].with_bytes(|ct| {
+    if padded {
+      aes_cbc_decrypt_bytes::<Pkcs7>(&key, &iv, ct)
+    } else {
+      aes_cbc_decrypt_bytes::<NoPadding>(&key, &iv, ct)
+    }
+  })?;
   Ok(ctx.heap().alloc_bytes(pt))
 }
 
@@ -540,8 +689,8 @@ fn rsa_generate_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_arg_type!(ctx, 0, ArgType::Number);
 
   let bits = ctx.args[0].as_number() as i64;
-  if bits != 2048 && bits != 4096 {
-    return Err("rsa_generate(): bits must be 2048 or 4096".to_string());
+  if bits != 2048 && bits != 3072 && bits != 4096 {
+    return Err("rsa_generate(): bits must be 2048, 3072 or 4096".to_string());
   }
 
   let priv_key = RsaPrivateKey::new(&mut OsRng, bits as usize)
@@ -657,11 +806,12 @@ fn rsa_hash_arg(ctx: &ZuriContext, idx: usize) -> Result<&'static str, String> {
       v.type_name()
     )),
     Some(v) => match v.as_str() {
+      "sha1" => Ok("sha1"),
       "sha256" => Ok("sha256"),
       "sha384" => Ok("sha384"),
       "sha512" => Ok("sha512"),
       other => Err(format!(
-        "{}(): hash must be \"sha256\", \"sha384\", or \"sha512\", got \"{}\"",
+        "{}(): hash must be \"sha1\", \"sha256\", \"sha384\", or \"sha512\", got \"{}\"",
         ctx.name, other
       )),
     },
@@ -708,6 +858,12 @@ fn rsa_sign_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   let priv_key = RsaPrivateKey::from_pkcs8_pem(ctx.args[0].as_str())
     .map_err(|e| crypto_err("invalid private key", e))?;
   let sig = ctx.args[1].with_bytes(|message| match (padding, hash) {
+    ("pkcs1", "sha1") => Pkcs1SigningKey::<Sha1>::new(priv_key)
+      .sign(message)
+      .to_vec(),
+    (_, "sha1") => SigningKey::<Sha1>::new(priv_key)
+      .sign_with_rng(&mut OsRng, message)
+      .to_vec(),
     ("pkcs1", "sha384") => Pkcs1SigningKey::<Sha384>::new(priv_key)
       .sign(message)
       .to_vec(),
@@ -751,6 +907,9 @@ fn rsa_verify_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   if padding == "pkcs1" {
     let ok = match Pkcs1Signature::try_from(sig_bytes.as_slice()) {
       Ok(sig) => match hash {
+        "sha1" => {
+          RsaVerifierTrait::verify(&Pkcs1VerifyingKey::<Sha1>::new(pub_key), &message, &sig).is_ok()
+        },
         "sha384" => {
           RsaVerifierTrait::verify(&Pkcs1VerifyingKey::<Sha384>::new(pub_key), &message, &sig)
             .is_ok()
@@ -770,6 +929,9 @@ fn rsa_verify_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
 
   let ok = match PssSignature::try_from(sig_bytes.as_slice()) {
     Ok(sig) => match hash {
+      "sha1" => {
+        RsaVerifierTrait::verify(&VerifyingKey::<Sha1>::new(pub_key), &message, &sig).is_ok()
+      },
       "sha384" => {
         RsaVerifierTrait::verify(&VerifyingKey::<Sha384>::new(pub_key), &message, &sig).is_ok()
       },
@@ -893,118 +1055,6 @@ fn ed25519_public_key_from_jwk_fn(ctx: &mut ZuriContext) -> Result<Value, String
 
 // ECDSA (P-256 / P-384)
 
-fn ecdsa_generate_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_count!(ctx, 1);
-  enforce_arg_type!(ctx, 0, ArgType::String);
-
-  let (priv_pem, pub_pem) = match ctx.args[0].as_str() {
-    "P-256" => {
-      use p256::ecdsa::{SigningKey, VerifyingKey};
-      use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-
-      let sk = SigningKey::random(&mut OsRng);
-      let vk = VerifyingKey::from(&sk);
-      let priv_pem = sk
-        .to_pkcs8_pem(LineEnding::LF)
-        .map_err(|e| crypto_err("could not encode private key", e))?
-        .to_string();
-      let pub_pem = vk
-        .to_public_key_pem(LineEnding::LF)
-        .map_err(|e| crypto_err("could not encode public key", e))?;
-      (priv_pem, pub_pem)
-    },
-    "P-384" => {
-      use p384::ecdsa::{SigningKey, VerifyingKey};
-      use p384::pkcs8::{EncodePrivateKey, EncodePublicKey};
-
-      let sk = SigningKey::random(&mut OsRng);
-      let vk = VerifyingKey::from(&sk);
-      let priv_pem = sk
-        .to_pkcs8_pem(LineEnding::LF)
-        .map_err(|e| crypto_err("could not encode private key", e))?
-        .to_string();
-      let pub_pem = vk
-        .to_public_key_pem(LineEnding::LF)
-        .map_err(|e| crypto_err("could not encode public key", e))?;
-      (priv_pem, pub_pem)
-    },
-    other => {
-      return Err(format!(
-        "ecdsa_generate(): curve must be \"P-256\" or \"P-384\", got \"{}\"",
-        other
-      ));
-    },
-  };
-
-  Ok(make_keypair_dict(ctx, priv_pem, pub_pem))
-}
-
-/// Tries P-256 first, then P-384; the PEM's own embedded curve OID
-/// makes the "wrong" curve's parse simply fail, so this is an unambiguous
-/// way to recover which curve a given private key PEM belongs to without
-/// requiring the caller to say so separately.
-fn ecdsa_sign_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_count!(ctx, 2);
-  enforce_arg_type!(ctx, 0, ArgType::String);
-  enforce_arg_type!(ctx, 1, ArgType::Bytes);
-
-  let pem = ctx.args[0].as_str();
-  let message = ctx.args[1].as_bytes();
-
-  {
-    use p256::ecdsa::{Signature, SigningKey};
-    use p256::pkcs8::DecodePrivateKey;
-    if let Ok(sk) = SigningKey::from_pkcs8_pem(pem) {
-      let sig: Signature = sk.sign(&message);
-      return Ok(ctx.heap().alloc_bytes(sig.to_der().as_bytes().to_vec()));
-    }
-  }
-  {
-    use p384::ecdsa::{Signature, SigningKey};
-    use p384::pkcs8::DecodePrivateKey;
-    if let Ok(sk) = SigningKey::from_pkcs8_pem(pem) {
-      let sig: Signature = sk.sign(&message);
-      return Ok(ctx.heap().alloc_bytes(sig.to_der().as_bytes().to_vec()));
-    }
-  }
-
-  Err("ecdsa_sign(): invalid private key (expected a P-256 or P-384 PKCS#8 PEM)".to_string())
-}
-
-fn ecdsa_verify_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  enforce_arg_count!(ctx, 3);
-  enforce_arg_type!(ctx, 0, ArgType::String);
-  enforce_arg_type!(ctx, 1, ArgType::Bytes);
-  enforce_arg_type!(ctx, 2, ArgType::Bytes);
-
-  let pem = ctx.args[0].as_str();
-  let message = ctx.args[1].as_bytes();
-  let sig_bytes = ctx.args[2].as_bytes();
-
-  {
-    use p256::ecdsa::{Signature, VerifyingKey};
-    use p256::pkcs8::DecodePublicKey;
-    if let Ok(vk) = VerifyingKey::from_public_key_pem(pem) {
-      let ok = Signature::from_der(&sig_bytes)
-        .map(|sig| EcdsaVerifier::verify(&vk, &message, &sig).is_ok())
-        .unwrap_or(false);
-      return Ok(Value::bool(ok));
-    }
-  }
-  {
-    use p384::ecdsa::{Signature, VerifyingKey};
-    use p384::pkcs8::DecodePublicKey;
-    if let Ok(vk) = VerifyingKey::from_public_key_pem(pem) {
-      let ok = Signature::from_der(&sig_bytes)
-        .map(|sig| EcdsaVerifier::verify(&vk, &message, &sig).is_ok())
-        .unwrap_or(false);
-      return Ok(Value::bool(ok));
-    }
-  }
-
-  Err("ecdsa_verify(): invalid public key (expected a P-256 or P-384 SPKI PEM)".to_string())
-}
-
 // Ed25519
 
 fn ed25519_generate_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
@@ -1022,18 +1072,45 @@ fn ed25519_generate_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
     .to_public_key_pem(LineEnding::LF)
     .map_err(|e| crypto_err("could not encode public key", e))?;
 
-  Ok(make_keypair_dict(ctx, priv_pem, pub_pem))
+  let raw_private = signing_key.to_bytes().to_vec();
+  let raw_public = signing_key.verifying_key().to_bytes().to_vec();
+
+  Ok(make_keypair_dict_raw(
+    ctx,
+    priv_pem,
+    pub_pem,
+    raw_private,
+    raw_public,
+  ))
+}
+
+/// An Ed25519 signing key from a PKCS#8 PEM, or from raw bytes: the
+/// 32-byte seed, or the 64 bytes of seed and public key that OpenSSH
+/// and libsodium keep.
+fn ed25519_signing_key(value: &Value) -> Result<ed25519_dalek::SigningKey, String> {
+  use ed25519_dalek::SigningKey;
+
+  if value.is_bytes() {
+    let raw = value.as_bytes();
+    if raw.len() != 32 && raw.len() != 64 {
+      return Err(format!(
+        "crypto: invalid private key: a raw Ed25519 key is 32 or 64 bytes, got {}",
+        raw.len()
+      ));
+    }
+    let seed: [u8; 32] = raw[..32].try_into().unwrap();
+    return Ok(SigningKey::from_bytes(&seed));
+  }
+
+  SigningKey::from_pkcs8_pem(value.as_str()).map_err(|e| crypto_err("invalid private key", e))
 }
 
 fn ed25519_sign_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
-  use ed25519_dalek::SigningKey;
-
   enforce_arg_count!(ctx, 2);
-  enforce_arg_type!(ctx, 0, ArgType::String);
+  enforce_arg_type_any_of!(ctx, 0, [ArgType::String, ArgType::Bytes]);
   enforce_arg_type!(ctx, 1, ArgType::Bytes);
 
-  let signing_key = SigningKey::from_pkcs8_pem(ctx.args[0].as_str())
-    .map_err(|e| crypto_err("invalid private key", e))?;
+  let signing_key = ed25519_signing_key(&ctx.args[0])?;
   let sig = ctx.args[1].with_bytes(|message| signing_key.sign(message));
   Ok(ctx.heap().alloc_bytes(sig.to_bytes().to_vec()))
 }
@@ -1042,12 +1119,21 @@ fn ed25519_verify_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   use ed25519_dalek::{Signature, VerifyingKey};
 
   enforce_arg_count!(ctx, 3);
-  enforce_arg_type!(ctx, 0, ArgType::String);
+  enforce_arg_type_any_of!(ctx, 0, [ArgType::String, ArgType::Bytes]);
   enforce_arg_type!(ctx, 1, ArgType::Bytes);
   enforce_arg_type!(ctx, 2, ArgType::Bytes);
 
-  let verifying_key = VerifyingKey::from_public_key_pem(ctx.args[0].as_str())
-    .map_err(|e| crypto_err("invalid public key", e))?;
+  let verifying_key = if ctx.args[0].is_bytes() {
+    let raw: [u8; 32] = ctx.args[0]
+      .as_bytes()
+      .as_slice()
+      .try_into()
+      .map_err(|_| "crypto: invalid public key: a raw Ed25519 key is 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&raw).map_err(|e| crypto_err("invalid public key", e))?
+  } else {
+    VerifyingKey::from_public_key_pem(ctx.args[0].as_str())
+      .map_err(|e| crypto_err("invalid public key", e))?
+  };
   let message = ctx.args[1].as_bytes();
   let sig_bytes = ctx.args[2].as_bytes();
 
@@ -1060,7 +1146,7 @@ fn ed25519_verify_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
 // X25519; hand-rolled RFC 8410 PKCS#8/SPKI DER (x25519-dalek has no
 // pkcs8/spki support of its own).
 
-mod x25519_der {
+pub(crate) mod x25519_der {
   //! Fixed-size (X25519 keys are always exactly 32 bytes) DER templates
   //! per RFC 8410; the OID for X25519 is `1.3.101.110`, which DER-encodes
   //! (as an AlgorithmIdentifier with no parameters) to the constant 7-byte
@@ -1155,26 +1241,166 @@ fn x25519_generate_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
     x25519_der::pem_encode("PRIVATE KEY", &x25519_der::priv_to_der(&secret.to_bytes()));
   let pub_pem = x25519_der::pem_encode("PUBLIC KEY", &x25519_der::pub_to_der(public.as_bytes()));
 
-  Ok(make_keypair_dict(ctx, priv_pem, pub_pem))
+  Ok(make_keypair_dict_raw(
+    ctx,
+    priv_pem,
+    pub_pem,
+    secret.to_bytes().to_vec(),
+    public.as_bytes().to_vec(),
+  ))
+}
+
+/// A 32-byte X25519 key from a PEM block or from the raw bytes.
+fn x25519_raw(value: &Value, private: bool) -> Result<[u8; 32], String> {
+  if value.is_bytes() {
+    return value.as_bytes().as_slice().try_into().map_err(|_| {
+      format!(
+        "crypto: invalid {} key: a raw X25519 key is 32 bytes",
+        if private { "private" } else { "public" }
+      )
+    });
+  }
+
+  if private {
+    let der = x25519_der::pem_decode(value.as_str(), "PRIVATE KEY")?;
+    x25519_der::priv_from_der(&der)
+  } else {
+    let der = x25519_der::pem_decode(value.as_str(), "PUBLIC KEY")?;
+    x25519_der::pub_from_der(&der)
+  }
 }
 
 fn x25519_exchange_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   use x25519_dalek::{PublicKey, StaticSecret};
 
   enforce_arg_count!(ctx, 2);
-  enforce_arg_type!(ctx, 0, ArgType::String);
-  enforce_arg_type!(ctx, 1, ArgType::String);
+  enforce_arg_type_any_of!(ctx, 0, [ArgType::String, ArgType::Bytes]);
+  enforce_arg_type_any_of!(ctx, 1, [ArgType::String, ArgType::Bytes]);
 
-  let priv_der = x25519_der::pem_decode(ctx.args[0].as_str(), "PRIVATE KEY")?;
-  let raw_priv = x25519_der::priv_from_der(&priv_der)?;
-  let secret = StaticSecret::from(raw_priv);
+  let secret = StaticSecret::from(x25519_raw(&ctx.args[0], true)?);
+  let peer_public = PublicKey::from(x25519_raw(&ctx.args[1], false)?);
+  let shared = x25519_shared(&secret, &peer_public)?;
 
-  let pub_der = x25519_der::pem_decode(ctx.args[1].as_str(), "PUBLIC KEY")?;
-  let raw_pub = x25519_der::pub_from_der(&pub_der)?;
-  let peer_public = PublicKey::from(raw_pub);
+  Ok(ctx.heap().alloc_bytes(shared.to_vec()))
+}
 
-  let shared = secret.diffie_hellman(&peer_public);
-  Ok(ctx.heap().alloc_bytes(shared.to_bytes().to_vec()))
+fn x25519_shared(
+  secret: &x25519_dalek::StaticSecret,
+  peer_public: &x25519_dalek::PublicKey,
+) -> Result<[u8; 32], String> {
+  let shared = secret.diffie_hellman(peer_public);
+
+  // RFC 7748 section 6.1: a peer key of small order gives an all-zero
+  // secret, which a protocol has to refuse.
+  if shared.as_bytes().iter().all(|b| *b == 0) {
+    return Err("crypto: the peer's X25519 key is invalid".to_string());
+  }
+
+  Ok(shared.to_bytes())
+}
+
+// Sealed boxes, in the format of libsodium's `crypto_box_seal()`: the public
+// key of a pair made for this message only, the 16-byte authenticator,
+// and the data encrypted with XSalsa20.
+
+const SEALED_BOX_EXTRA: usize = 48;
+
+/// The cipher of a box, and the authenticator for its ciphertext. The nonce is
+/// the BLAKE2b hash of both public keys, and the key is HSalsa20 of the shared
+/// secret. The first 32 bytes of the stream are the key of the authenticator.
+fn sealed_box_parts(
+  shared: &[u8; 32],
+  sender_public: &[u8; 32],
+  receiver_public: &[u8; 32],
+) -> Result<(salsa20::XSalsa20, poly1305::Poly1305), String> {
+  use blake2::digest::{Update, VariableOutput};
+  use poly1305::universal_hash::KeyInit as PolyKeyInit;
+  use salsa20::cipher::{StreamCipher, consts::U10};
+
+  let mut nonce = [0u8; 24];
+  let mut hasher = blake2::Blake2bVar::new(nonce.len()).map_err(|e| crypto_err("sealed_box", e))?;
+
+  hasher.update(sender_public);
+  hasher.update(receiver_public);
+  hasher
+    .finalize_variable(&mut nonce)
+    .map_err(|e| crypto_err("sealed_box", e))?;
+
+  let key = salsa20::hsalsa::<U10>(shared.into(), &Default::default());
+  let mut cipher = salsa20::XSalsa20::new(&key, &nonce.into());
+  let mut mac_key = poly1305::Key::default();
+
+  cipher.apply_keystream(&mut mac_key);
+
+  Ok((cipher, poly1305::Poly1305::new(&mac_key)))
+}
+
+fn sealed_box_seal_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
+  use salsa20::cipher::StreamCipher;
+  use x25519_dalek::{PublicKey, StaticSecret};
+
+  enforce_arg_count!(ctx, 2);
+  enforce_arg_type_any_of!(ctx, 0, [ArgType::String, ArgType::Bytes]);
+  enforce_arg_type_any_of!(ctx, 1, [ArgType::String, ArgType::Bytes]);
+
+  let receiver = PublicKey::from(x25519_raw(&ctx.args[0], false)?);
+  let secret = StaticSecret::random_from_rng(OsRng);
+  let sender = PublicKey::from(&secret);
+  let shared = x25519_shared(&secret, &receiver)?;
+  let (mut cipher, mac) = sealed_box_parts(&shared, sender.as_bytes(), receiver.as_bytes())?;
+  let mut data = util::bytes_of(&ctx.args[1]);
+
+  cipher.apply_keystream(&mut data);
+
+  let tag = mac.compute_unpadded(&data);
+  let mut sealed = Vec::with_capacity(SEALED_BOX_EXTRA + data.len());
+
+  sealed.extend_from_slice(sender.as_bytes());
+  sealed.extend_from_slice(&tag);
+  sealed.extend_from_slice(&data);
+
+  Ok(ctx.heap().alloc_bytes(sealed))
+}
+
+fn sealed_box_open_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
+  use salsa20::cipher::StreamCipher;
+  use subtle::ConstantTimeEq;
+  use x25519_dalek::{PublicKey, StaticSecret};
+
+  enforce_arg_count!(ctx, 2);
+  enforce_arg_type_any_of!(ctx, 0, [ArgType::String, ArgType::Bytes]);
+  enforce_arg_type!(ctx, 1, ArgType::Bytes);
+
+  let secret = StaticSecret::from(x25519_raw(&ctx.args[0], true)?);
+  let sealed = ctx.args[1].as_bytes();
+
+  if sealed.len() < SEALED_BOX_EXTRA {
+    return Err(format!(
+      "sealed_box.open(): a sealed box has at least {SEALED_BOX_EXTRA} bytes, got {}",
+      sealed.len()
+    ));
+  }
+
+  let invalid =
+    || "sealed_box.open(): the box is damaged or was sealed for another key".to_string();
+  let sender: [u8; 32] = sealed[..32].try_into().map_err(|_| invalid())?;
+  let receiver = PublicKey::from(&secret);
+  let shared = x25519_shared(&secret, &PublicKey::from(sender)).map_err(|_| invalid())?;
+  let (mut cipher, mac) = sealed_box_parts(&shared, &sender, receiver.as_bytes())?;
+  let mut data = sealed[SEALED_BOX_EXTRA..].to_vec();
+
+  if !bool::from(
+    mac
+      .compute_unpadded(&data)
+      .as_slice()
+      .ct_eq(&sealed[32..SEALED_BOX_EXTRA]),
+  ) {
+    return Err(invalid());
+  }
+
+  cipher.apply_keystream(&mut data);
+
+  Ok(ctx.heap().alloc_bytes(data))
 }
 
 // Argon2id
@@ -1195,6 +1421,7 @@ fn argon2_hash_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   let mut m_cost: u32 = 65536;
   let mut threads: u32 = 4;
   let mut hash_len: usize = 32;
+  let mut algorithm = Argon2Algorithm::Argon2id;
 
   if let Some(opts) = ctx.args.get(2) {
     if !opts.is_nil() {
@@ -1205,6 +1432,21 @@ fn argon2_hash_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
         ));
       }
       for (k, v) in opts.as_dict() {
+        if k.is_string() && k.as_str() == "variant" {
+          let name = if v.is_string() { v.as_str() } else { "" };
+          algorithm = match name {
+            "argon2id" => Argon2Algorithm::Argon2id,
+            "argon2i" => Argon2Algorithm::Argon2i,
+            "argon2d" => Argon2Algorithm::Argon2d,
+            _ => {
+              return Err(
+                "argon2_hash(): variant must be \"argon2id\", \"argon2i\" or \"argon2d\""
+                  .to_string(),
+              );
+            },
+          };
+          continue;
+        }
         if !k.is_string() || !v.is_number() {
           continue;
         }
@@ -1223,21 +1465,24 @@ fn argon2_hash_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
 
   let params = Argon2Params::new(m_cost, t_cost, threads, Some(hash_len))
     .map_err(|e| crypto_err("invalid argon2 parameters", e))?;
-  let argon2 = Argon2::new(Argon2Algorithm::Argon2id, Argon2Version::V0x13, params);
+  let argon2 = Argon2::new(algorithm, Argon2Version::V0x13, params);
+
+  // Raw output goes past the 64 bytes the encoded form can hold, for
+  // formats such as PuTTY's that derive several keys at once.
+  if return_bytes {
+    let mut raw = vec![0u8; hash_len];
+    argon2
+      .hash_password_into(password.as_bytes(), &salt_bytes, &mut raw)
+      .map_err(|e| crypto_err("hashing failed", e))?;
+    return Ok(ctx.heap().alloc_bytes(raw));
+  }
 
   let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| crypto_err("invalid salt", e))?;
   let hash = argon2
     .hash_password(password.as_bytes(), &salt)
     .map_err(|e| crypto_err("hashing failed", e))?;
 
-  if return_bytes {
-    let raw = hash
-      .hash
-      .ok_or_else(|| "argon2_hash(): hasher produced no output".to_string())?;
-    Ok(ctx.heap().alloc_bytes(raw.as_bytes().to_vec()))
-  } else {
-    Ok(ctx.heap().alloc_string(hash.to_string()))
-  }
+  Ok(ctx.heap().alloc_string(hash.to_string()))
 }
 
 fn argon2_verify_fn(ctx: &mut ZuriContext) -> Result<Value, String> {

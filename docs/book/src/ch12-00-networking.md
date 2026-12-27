@@ -301,8 +301,13 @@ A `TlsStream` has the same methods for reading and writing as a `TcpStream`,
 so code written for one works with the other.
 
 On the client side, `tls.TlsStream.connect(socket, config, hostname)`
-performs the handshake and verifies the server's certificate.
-`config.add_ca_pem()` adds a trusted certificate authority, and
+performs the handshake and verifies the server's certificate. The
+certificate authorities in the operating system's trust store are used,
+including any that your company has added. On a machine that has none, such
+as a minimal container, Zuri uses the list it comes with.
+`config.add_ca_pem()` adds another certificate authority, and
+`config.set_root_store('bundled')` uses only Zuri's list.
+
 `config.require_client_cert(true)` turns on mutual TLS. Once the handshake
 has finished, `peer_certificate()` returns the other side's certificate.
 
@@ -412,6 +417,150 @@ terminated by the signal as it would be if no handler were registered.
 `http.serve()`, and so do the SMTP and IMAP servers in `mail`. A server
 built on any of these can already be stopped with Ctrl+C.
 
+### Serving Many Connections at Once
+
+A loop that serves each connection before it accepts the next one can only
+serve one client at a time. For a protocol where clients stay connected,
+such as FTP or SSH,
+`net.cluster` puts a pool of isolates behind one listening socket. The main
+isolate accepts the connections, and each worker serves one of them until it
+ends:
+
+```zuri,ignore
+# main.zu
+import net.cluster
+import .my_server
+
+cluster.serve(my_server.build, { host: '0.0.0.0', port: 2121, workers: 32 })
+```
+
+```zuri,ignore
+# my_server.zu
+class MyServer {
+  serve_connection(socket) {
+    socket.write_all('hello\n')
+    socket.close()
+  }
+}
+
+def build() {
+  return MyServer()
+}
+```
+
+`build` runs in each worker and returns that worker's server, which can be
+any object with a `serve_connection(socket)` method. Like any function that
+runs in an isolate, it can be a closure, and gets a copy of what it captures.
+The same options work for `ftp.pool` and `mail.pool`, which are built on
+this:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `host` | `127.0.0.1` | The address to listen on |
+| `port` | `0` | The port to listen on, where `0` means any free one |
+| `workers` | `4` | How many connections are served at once |
+| `min_workers` | As `workers` | How many workers start with the pool and stay |
+| `refuse` | None | A function that writes the reply to a client that is turned away |
+| `max_per_address` | None | How many connections one IP address can have at once. It needs `refuse`. |
+| `proxy_protocol` | None | Addresses and ranges of load balancers that send a PROXY protocol header first |
+| `stop` | None | A channel that stops the pool when it's closed |
+
+Each worker keeps a server of its own in memory. If the pool has to take
+many clients now and then but is usually quiet, set `min_workers` to a small
+number. Another worker then starts when a client needs one. Every 10
+seconds, the workers beyond the most that were busy at once in that time
+stop.
+
+`refuse` is called with the socket and either `busy`, when all the workers
+have a client, or `address`, when this client's address has reached
+`max_per_address`. Without it, up to 16 connections wait for a worker.
+
+`serve()` returns when the channel given as `stop` is closed. It accepts no
+more connections from then on, and waits up to 30 seconds for the ones still
+open:
+
+```zuri,ignore
+import isolate
+import net.cluster
+import os
+import .my_server
+
+var stop = isolate.channel()
+
+os.on_signal('TERM', @() {
+  stop.close()
+  return true
+})
+
+cluster.serve(my_server.build, { port: 2121, workers: 32, stop: stop })
+```
+
+Use `cluster.start()` instead when you need the address before the first
+connection, or a different time limit. It returns a `Cluster`, whose `run()`
+accepts connections and whose `close(timeout)` takes the limit for each
+worker in milliseconds.
+
+### Behind a Load Balancer
+
+A load balancer that passes TCP connections on, such as HAProxy, the
+`stream` module of nginx or Amazon's Network Load Balancer, opens its own
+connection to your server. Each client then appears to connect from the
+balancer's address, so `max_per_address`, logs and anything else that uses
+the client's address get the wrong one. With the PROXY protocol, the
+balancer starts each connection with a
+short header that gives the addresses of the connection it took. Version 1
+of the header is a line of text and version 2 is binary.
+
+List the balancers' addresses or ranges as `proxy_protocol`, and the pool
+reads the header of each connection from them before anything else:
+
+```zuri,ignore
+cluster.serve(my_server.build, {
+  host: '0.0.0.0',
+  port: 2222,
+  proxy_protocol: ['10.0.0.0/8'],
+})
+```
+
+`peer_address()` of the socket a worker gets is then the client's address,
+`local_address()` is the address the client connected to, and
+`proxy_address()` is the balancer's. `max_per_address` counts by the
+client's address too. Connections from other addresses are served as they
+are, so a client can't claim an address by sending a header of its own. A
+connection from a listed address that doesn't send a valid header within 5
+seconds is closed, without keeping the pool from accepting others meanwhile.
+A header with the `LOCAL` command, which balancers send for health checks,
+leaves the addresses as they are.
+
+`net.proxy_protocol` reads and writes the headers. `read(socket, timeout)`
+waits for a header on a blocking socket, and `HeaderReader` reads one in
+pieces from a socket in non-blocking mode. Both take only the bytes of the
+header off the socket, so what the client sends after it, such as the start
+of a TLS handshake, is left for the server to read. `encode()` writes a
+header, so a test can send one the way a balancer would:
+
+```zuri
+import net
+import net.proxy_protocol
+
+var client = net.SocketAddr.parse('203.0.113.7:51234')
+var server = net.SocketAddr.parse('10.0.0.5:443')
+var header = proxy_protocol.parse(proxy_protocol.encode(client, server, 1))
+
+echo header.source.to_string()
+echo header.length
+echo proxy_protocol.Networks(['10.0.0.0/8', 'fd00::/8']).contains('10.20.30.40')
+```
+
+```console
+203.0.113.7:51234
+43
+true
+```
+
+`http.serve()` takes the same `proxy_protocol` option. See
+[Running Behind a Proxy](ch15-00-http.md#running-behind-a-proxy).
+
 ## Above the Socket Layer
 
 So far, everything has been about sending bytes over a socket. Most programs
@@ -446,6 +595,7 @@ Here's a rough guide to which layer to use:
 | Service discovery, telemetry or games | `net.udp` |
 | Anything that waits on many sockets at once | `net.poll` |
 | A server that has to stop on Ctrl+C | `net.Acceptor` |
+| A server whose clients stay connected, such as FTP or SSH | `net.cluster` |
 
 ## Example: A Length-Prefixed Protocol
 

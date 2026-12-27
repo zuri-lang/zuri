@@ -148,9 +148,12 @@ impl DeflateEncoder {
     }
   }
 
+  /// Finishes the current stream, returns its remaining output, and
+  /// starts a new one with the same settings.
   pub fn reset(&mut self) -> Result<Vec<u8>, DeflateError> {
     let output = self.finish()?;
     self.deflate.reset();
+    self.finished = false;
     Ok(output)
   }
 
@@ -348,6 +351,54 @@ impl DeflateDecoder {
     self.input = data;
     self.input_pos = 0;
     self.finished = false;
+  }
+
+  /// Adds input that continues the current stream, then decompresses
+  /// everything the input so far allows and returns it. Unlike `read()`,
+  /// running out of input before the stream ends is not an error, since
+  /// more is expected. `limit`, when given, is the most output to accept,
+  /// which is what stops a small input from expanding without bound.
+  pub fn feed(&mut self, data: &[u8], limit: Option<usize>) -> Result<Vec<u8>, InflateError> {
+    if self.input_pos > 0 {
+      self.input.drain(..self.input_pos);
+      self.input_pos = 0;
+    }
+    self.input.extend_from_slice(data);
+
+    let mut output = Vec::new();
+
+    while !self.finished {
+      let before_in = self.inflate.total_in();
+      let before_out = self.inflate.total_out();
+
+      let status = self.inflate.decompress(
+        &self.input[self.input_pos..],
+        &mut self.scratch[..SCRATCH_SIZE],
+        InflateFlush::SyncFlush,
+      )?;
+
+      let consumed = (self.inflate.total_in() - before_in) as usize;
+      let produced = (self.inflate.total_out() - before_out) as usize;
+
+      self.input_pos += consumed;
+      output.extend_from_slice(&self.scratch[..produced]);
+
+      if let Some(limit) = limit {
+        if output.len() > limit {
+          return Err(InflateError::MemError);
+        }
+      }
+
+      if status == Status::StreamEnd {
+        self.finished = true;
+      }
+
+      if consumed == 0 && produced == 0 {
+        break;
+      }
+    }
+
+    Ok(output)
   }
 
   /// Reads at most `len` decompressed bytes and appends them to `output`.
@@ -790,6 +841,48 @@ impl Bzip2Decoder {
     self.input = data;
     self.input_pos = 0;
     self.finished = false;
+  }
+
+  /// The counterpart of `DeflateDecoder::feed()`: adds input that
+  /// continues the current stream, and returns everything that it makes
+  /// available, or `None` if that is more than `limit`.
+  pub fn feed(&mut self, data: &[u8], limit: Option<usize>) -> Result<Option<Vec<u8>>, Bzip2Error> {
+    if self.input_pos > 0 {
+      self.input.drain(..self.input_pos);
+      self.input_pos = 0;
+    }
+    self.input.extend_from_slice(data);
+
+    let mut output = Vec::new();
+
+    while !self.finished {
+      let before_in = self.decompress.total_in();
+      let before_out = self.decompress.total_out();
+
+      let status = self
+        .decompress
+        .decompress(&self.input[self.input_pos..], &mut self.scratch)?;
+
+      let consumed = (self.decompress.total_in() - before_in) as usize;
+      let produced = (self.decompress.total_out() - before_out) as usize;
+
+      self.input_pos += consumed;
+      output.extend_from_slice(&self.scratch[..produced]);
+
+      if limit.is_some_and(|limit| output.len() > limit) {
+        return Ok(None);
+      }
+
+      if status == BzStatus::StreamEnd {
+        self.finished = true;
+      }
+
+      if consumed == 0 && produced == 0 {
+        break;
+      }
+    }
+
+    Ok(Some(output))
   }
 
   pub fn read(&mut self, output: &mut Vec<u8>, len: usize) -> Result<usize, Bzip2Error> {

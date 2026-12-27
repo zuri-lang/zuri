@@ -44,15 +44,26 @@ import json
 #   complete           bool     When true, returns the full Token; otherwise
 #                                returns only the payload dict. Default: false.
 
-# Maps a PS-family algorithm identifier to the hash name crypto.rsa expects.
-def _pss_hash_name(alg) {
-  if alg == PS384 {
+# Maps an RS- or PS-family algorithm identifier to the hash name
+# crypto.rsa expects.
+def _rsa_hash_name(alg) {
+  if alg == PS384 or alg == RS384 {
     return 'sha384'
   }
-  if alg == PS512 {
+  if alg == PS512 or alg == RS512 {
     return 'sha512'
   }
   return 'sha256'
+}
+
+# Refuses a PEM key offered as an HMAC secret. See `_is_pem()`.
+def _check_hmac_key(alg, secret) {
+  if _is_pem(secret) {
+    raise AlgorithmError(
+      '${alg} needs a shared secret, and the key given is a PEM key; ' +
+          'list only the algorithms that key is meant for',
+    )
+  }
 }
 
 # Maps an ES-family algorithm identifier to its coordinate byte length.
@@ -77,8 +88,9 @@ def _ec_coord_len(alg) {
  * parameters (kid, x5t, etc.).
  *
  * The secret must be a string for HMAC algorithms, a PEM-encoded
- * RSA private key for PS256/384/512, a PEM-encoded EC private key
- * for ES256/384, or a PEM-encoded Ed25519 private key for EdDSA.
+ * RSA private key for RS256/384/512 and PS256/384/512, a PEM-encoded
+ * EC private key for ES256/384, or a PEM-encoded Ed25519 private key
+ * for EdDSA. A PEM key is refused as an HMAC secret.
  *
  * @param dict header: must contain at minimum an 'alg' key
  * @param dict payload
@@ -117,10 +129,15 @@ def encode(header, payload, secret, options) {
   if alg == NONE {
     sig = ''
   } else if alg == HS256 or alg == HS384 or alg == HS512 {
+    _check_hmac_key(alg, secret)
     var fn = _hmac_fn(alg)
     sig = _b64_encode(fn(secret, signing_input))
+  } else if alg == RS256 or alg == RS384 or alg == RS512 {
+    sig = _b64_encode(
+      crypto.rsa.sign(secret, message, _rsa_hash_name(alg), 'pkcs1'),
+    )
   } else if alg == PS256 or alg == PS384 or alg == PS512 {
-    sig = _b64_encode(crypto.rsa.sign(secret, message, _pss_hash_name(alg)))
+    sig = _b64_encode(crypto.rsa.sign(secret, message, _rsa_hash_name(alg)))
   } else if alg == ES256 or alg == ES384 {
     var der_sig = crypto.ecdsa.sign(secret, message)
     sig = _b64_encode(_der_to_raw_ec(der_sig, _ec_coord_len(alg)))
@@ -335,8 +352,10 @@ def sign(payload, secret, options) {
  *    `options.algorithms`.
  * 3. Signature verification, which recomputes the signature and
  *    compares it in constant time for HMAC algorithms, or uses the
- *    public-key verification routine for the PS, ES and EdDSA
- *    algorithms.
+ *    public-key verification routine for the RS, PS, ES and EdDSA
+ *    algorithms. An algorithm that's listed but isn't one of these
+ *    raises `AlgorithmError`, and so does an HMAC algorithm given a
+ *    PEM key, which would let anyone with the public key sign.
  * 4. Time claim validation, which checks `exp`, `nbf` and `iat` against
  *    the current time, allowing for `clock_tolerance` if it's set.
  * 5. Registered claim validation, which checks `iss`, `aud` and `sub`
@@ -429,14 +448,26 @@ def verify(token, secret, options) {
   var message = signing_input.to_bytes()
 
   if alg == HS256 or alg == HS384 or alg == HS512 {
+    _check_hmac_key(alg, secret)
     var fn = _hmac_fn(alg)
     var expected_sig = _b64_encode(fn(secret, signing_input))
     if !_safe_equals(expected_sig, provided_sig) {
       raise SignatureError('invalid token signature')
     }
+  } else if alg == RS256 or alg == RS384 or alg == RS512 {
+    var sig_bytes = _b64_decode_bytes(provided_sig)
+    if !crypto.rsa.verify(
+      secret,
+      message,
+      sig_bytes,
+      _rsa_hash_name(alg),
+      'pkcs1',
+    ) {
+      raise SignatureError('invalid token signature')
+    }
   } else if alg == PS256 or alg == PS384 or alg == PS512 {
     var sig_bytes = _b64_decode_bytes(provided_sig)
-    if !crypto.rsa.verify(secret, message, sig_bytes, _pss_hash_name(alg)) {
+    if !crypto.rsa.verify(secret, message, sig_bytes, _rsa_hash_name(alg)) {
       raise SignatureError('invalid token signature')
     }
   } else if alg == ES256 or alg == ES384 {
@@ -450,6 +481,10 @@ def verify(token, secret, options) {
     if !crypto.ed25519.verify(secret, message, sig_bytes) {
       raise SignatureError('invalid token signature')
     }
+  } else if alg != NONE {
+    # The caller listed an algorithm this module can't check. Going on
+    # would accept the token without looking at its signature.
+    raise AlgorithmError('unsupported algorithm: ' + alg)
   }
   # alg == NONE: no signature to check, already gated by allow_none above.
 

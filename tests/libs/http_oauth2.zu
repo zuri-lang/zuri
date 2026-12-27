@@ -1,0 +1,863 @@
+/**
+ * test_http_oauth2.zu
+ *
+ * `http.oauth2` against a provider running in another isolate: sign-in
+ * with PKCE and OpenID Connect and each check on the way back, the
+ * other grants, tokens that renew themselves inside `HttpClient`,
+ * revocation, userinfo, introspection, JWT access tokens through
+ * `middleware.jwt_auth()`, the device flow, and the options a client
+ * refuses.
+ */
+
+import http
+import http.cookies { parse_cookie_header }
+import http.headers { Headers }
+import http.middleware
+import http.oauth2
+import http.oauth2.login { challenge }
+import http.oauth2.metadata { KeySet }
+import http.request { HttpRequest, parse_query_string }
+import http.response { HttpResponse }
+import http.session { MemoryStore }
+
+import crypto
+import isolate
+import json
+import jwt
+import url
+import .http_oauth2_app
+
+isolate.configure(4)
+
+var _passed = 0
+
+def ok(label) {
+  _passed++
+  echo '  [PASS] ' + label
+}
+
+def failure(fn) {
+  catch {
+    fn()
+    return nil
+  } as e {
+    return e
+  }
+}
+
+echo '═══════════════════════════════════════════════════════'
+echo '  http.oauth2 module: test suite'
+echo '═══════════════════════════════════════════════════════'
+
+# ---------------------------------------------------------------------------
+# Without a server
+# ---------------------------------------------------------------------------
+
+assert challenge('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk') ==
+    'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+    'the S256 challenge matches RFC 7636 appendix B'
+ok('PKCE challenges are computed as RFC 7636 says')
+
+var parsed_token = oauth2.Token.from_response(
+  {
+    access_token: 'secret-access',
+    token_type: 'bearer',
+    expires_in: '3600',
+    refresh_token: 'secret-refresh',
+    team: 'blue',
+  },
+  ['read', 'write'],
+)
+
+assert parsed_token.token_type == 'Bearer', 'a lower-case type is normalised'
+assert parsed_token.expires_at - time() > 3590,
+    'expires_in as a string still gives an expiry'
+assert parsed_token.scopes == ['read', 'write'],
+    'with no scope in the response, the scopes asked for were granted'
+assert parsed_token.extra == { team: 'blue' }, 'anything else is kept in extra'
+assert !parsed_token.is_expired(), 'a fresh token has not expired'
+assert parsed_token.is_expired(3601), 'and has within its lifetime and more'
+
+var round_trip = oauth2.Token.from_dict(
+  json.decode(json.encode(parsed_token.to_dict())),
+)
+
+assert round_trip.to_dict() == parsed_token.to_dict(),
+    'a token survives being kept as JSON'
+
+var printed = parsed_token.to_string()
+
+assert !printed.contains('secret-access') and
+    !printed.contains('secret-refresh'),
+    'printing a token never shows it'
+
+var outgoing = HttpRequest('GET', '/', Headers())
+parsed_token.authorize(outgoing)
+
+assert outgoing.header('authorization') == 'Bearer secret-access',
+    'a token sends itself as a bearer token'
+assert !parsed_token.retry(HttpResponse()), 'and cannot renew itself'
+
+var mac = oauth2.Token({ access_token: 'x', token_type: 'mac' })
+
+assert instance_of(failure(@() => mac.authorize(outgoing)), oauth2.OAuthError),
+    'a token of another type is not sent as a bearer token'
+
+assert instance_of(
+  failure(@() => oauth2.Token.from_response({ token_type: 'bearer' }, nil)),
+  oauth2.TokenError,
+),
+    'a response without an access token is refused'
+ok('tokens parse, keep, print and send themselves')
+
+def config_error(options) {
+  var error = failure(@() => oauth2.client(options))
+
+  return instance_of(error, oauth2.OAuthError) ? error.message : nil
+}
+
+assert config_error({ token_url: 'https://a.example/t' }) ==
+    'an oauth2 client needs its client_id',
+    'a client needs an id'
+assert config_error({ client_id: 'x', secret: 'y' }) ==
+    "'secret' is not an oauth2 client option",
+    'an unknown option is named'
+assert config_error({ client_id: 'x', token_url: 'http://a.example/t' })
+    .contains('OAuth needs https'),
+    'an endpoint over plain http is refused'
+assert config_error({ client_id: 'x', token_url: 'http://127.0.0.1:9/t' }) ==
+    nil,
+    'except on this machine'
+assert config_error(
+  { client_id: 'x', token_auth_method: 'client_secret_basic' },
+).contains('needs a client_secret'),
+    'basic authentication needs a secret'
+assert config_error({ client_id: 'x', token_auth_method: 'private_key_jwt' })
+    .contains('needs a signer'),
+    'private_key_jwt needs a signer'
+assert config_error({ client_id: 'x', token_auth_method: 'magic' })
+    .contains('has to be one of'),
+    'an unknown authentication method is refused'
+assert config_error({ client_id: 'x', redirect_uri: '/cb' })
+    .contains('absolute URL'),
+    'a relative redirect URI is refused'
+assert config_error({
+  client_id: 'x',
+  scopes: ['read write'],
+}).contains("isn't a scope"),
+    'a scope with a space in it is refused'
+
+var manual = oauth2.client({
+  client_id: 'x',
+  authorization_url: 'https://a.example/authorize',
+  redirect_uri: 'https://app.example/cb',
+})
+
+assert failure(
+  @() => manual.authorization_request({
+    scopes: ['openid'],
+  }),
+).message.contains('needs the issuer'),
+    'openid without an issuer is refused before the visitor is sent anywhere'
+assert failure(
+  @() => manual.authorization_request({
+    params: { nonce: 'n' },
+  }),
+).message.contains("can't set 'nonce'"),
+    'params cannot replace what the client sets'
+assert failure(@() => manual.userinfo('t')).message.contains('no userinfo_url'),
+    'a call to an endpoint the client lacks names it'
+ok('a client refuses options it cannot mean')
+
+assert instance_of(
+  failure(@() => oauth2.discover('http://example.com')),
+  oauth2.OAuthError,
+),
+    'discovery refuses an issuer over plain http'
+assert failure(@() => oauth2.jwt_verifier('https://a.example', {})).message
+    .contains('needs the audience'),
+    'a jwt verifier needs an audience'
+assert failure(
+  @() => oauth2.jwt_verifier('https://a.example', {
+    audience: 'x',
+    algorithms: ['HS256'],
+  }),
+).message.contains("isn't an algorithm"),
+    'and only takes public-key algorithms'
+ok('discovery and jwt verifiers refuse what they cannot mean')
+
+# ---------------------------------------------------------------------------
+# A provider
+# ---------------------------------------------------------------------------
+
+var channel = isolate.channel(1)
+var task = isolate.spawn(http_oauth2_app.provider, channel)
+var base = 'http://' + channel.recv()
+
+var other_channel = isolate.channel(1)
+var other_task = isolate.spawn(http_oauth2_app.provider, other_channel)
+var other_base = 'http://' + other_channel.recv()
+
+var browser = http.HttpClient()
+
+def control(changes) {
+  browser.post(base + '/control', changes).raise_for_status()
+}
+
+def reset() {
+  control({ reset: true })
+}
+
+def stats() {
+  return browser.get(base + '/stats').as_dict()
+}
+
+var redirect_uri = 'https://app.example.com/cb'
+
+var web = oauth2.discover(base, {
+  client_id: 'web',
+  client_secret: 'w:e b%secret',
+  redirect_uri,
+  scopes: ['openid', 'read'],
+})
+
+assert web.issuer == base, 'the issuer is the one the metadata names'
+assert web.metadata().token_endpoint == base + '/token',
+    'and the endpoints are the ones it lists'
+ok('discover() reads the endpoints from the metadata')
+
+control({ no_oidc: true })
+
+assert oauth2.discover(base, { client_id: 'web' }).issuer == base,
+    'the RFC 8414 document is used when there is no OpenID Connect one'
+
+control({ reset: true, issuer: 'http://127.0.0.1:1' })
+
+assert failure(@() => oauth2.discover(base, { client_id: 'web' })).message
+    .contains('names its issuer as'),
+    'metadata that names another issuer is refused'
+reset()
+ok('discovery falls back to RFC 8414 and refuses an impostor')
+
+# ---------------------------------------------------------------------------
+# Signing in
+# ---------------------------------------------------------------------------
+
+var sessions = http.session({
+  store: MemoryStore({ gc_probability: 0 }),
+})
+
+# Runs `handler` as a route behind the session middleware, carrying the
+# cookie a previous visit handed back.
+def visit(target, cookie, handler) {
+  var request = HttpRequest('GET', target, Headers())
+
+  if cookie != nil {
+    request.headers.set('Cookie', cookie)
+  }
+
+  request.cookies = parse_cookie_header(cookie == nil ? '' : cookie)
+
+  var response = HttpResponse()
+  var outcome = {}
+
+  catch {
+    sessions(request, response, @() {
+      outcome['value'] = handler(request, response)
+    })
+  } as error {
+    outcome['error'] = error
+  }
+
+  var sent = response.cookie_headers()
+  var next = cookie
+
+  if !sent.is_empty() {
+    var header = sent[0]
+    var semicolon = header.index_of(';')
+
+    next = semicolon > -1 ? header[0, semicolon] : header
+  }
+
+  return {
+    response,
+    cookie: next,
+    value: outcome.get('value', nil),
+    error: outcome.get('error', nil),
+  }
+}
+
+# The path and query the provider sends the visitor back to.
+def return_target(location) {
+  var parsed = url.parse(location)
+
+  return parsed.query == nil ? parsed.path : '${parsed.path}?${parsed.query}'
+}
+
+def first_values(query) {
+  var result = {}
+
+  for name, values in parse_query_string(query) {
+    result[name] = values[0]
+  }
+
+  return result
+}
+
+# Starts a sign-in with `client`, lets the provider approve it, and
+# finishes it. The result holds the token or the error, the callback's
+# target and the session cookie.
+def sign_in(client, options) {
+  var started = visit('/login', nil, @(request, response) {
+    return client.redirect(request, response, options)
+  })
+
+  var location = started.response.headers.get('location')
+  var answer = browser.get(location, { follow_redirects: false })
+  var target = return_target(answer.headers.get('location'))
+
+  var finished = visit(target, started.cookie, @(request, response) {
+    return client.callback(request)
+  })
+
+  return {
+    started: location,
+    target,
+    cookie: started.cookie,
+    token: finished.value,
+    error: finished.error,
+  }
+}
+
+var first = sign_in(web, nil)
+
+assert first.error == nil, 'the sign-in finishes'
+assert first.started.starts_with(base + '/authorize?'),
+    'the visitor is sent to the authorization endpoint'
+assert first.started.contains('code_challenge_method=S256'),
+    'with a PKCE challenge'
+assert first.started.contains('&nonce='),
+    'and a nonce, since openid is asked for'
+
+var signed = first.token
+
+assert signed.claims.sub == 'user-1', "the ID token's claims are on the token"
+assert signed.claims.iss == base, 'from the expected issuer'
+assert signed.refresh_token != nil, 'with a refresh token'
+assert signed.scopes == ['openid', 'read'], 'and the scopes granted'
+assert stats().jwks == 1, 'the key set was fetched to check the signature'
+ok('a sign-in with PKCE and OpenID Connect finishes with checked claims')
+
+var replayed = visit(first.target, first.cookie, @(request, response) {
+  return web.callback(request)
+})
+
+assert instance_of(replayed.error, oauth2.CallbackError),
+    'the same callback cannot finish a sign-in twice'
+
+var cookieless = visit(first.target, nil, @(request, response) {
+  return web.callback(request)
+})
+
+assert instance_of(cookieless.error, oauth2.CallbackError),
+    'a callback without the session is refused'
+assert cookieless.error.message.contains('SameSite=Strict'),
+    'and the message suggests why the cookie may not have come back'
+
+var stateless = visit('/cb?code=abc', first.cookie, @(request, response) {
+  return web.callback(request)
+})
+
+assert stateless.error.message.contains('no state'),
+    'a callback without state is refused'
+ok('a callback has to belong to a sign-in in progress in this session')
+
+var form_client = oauth2.discover(base, {
+  client_id: 'form',
+  client_secret: 'form secret',
+  token_auth_method: 'client_secret_post',
+  redirect_uri,
+  scopes: ['read'],
+})
+
+var crossed_start = visit('/login', nil, @(request, response) {
+  return web.redirect(request, response, nil)
+})
+var crossed_answer = browser.get(
+  crossed_start.response.headers.get('location'),
+  { follow_redirects: false },
+)
+var crossed = visit(
+  return_target(crossed_answer.headers.get('location')),
+  crossed_start.cookie,
+  @(request, response) {
+    return form_client.callback(request)
+  },
+)
+
+assert crossed.error.message.contains('another client'),
+    "one client cannot finish another's sign-in"
+
+var stale = web.authorization_request(nil)
+var stale_back = browser.get(stale.url, { follow_redirects: false })
+stale.created_at = time() - 601
+
+assert instance_of(
+  failure(
+    @() => web.complete(
+      first_values(url.parse(stale_back.headers.get('location')).query),
+      stale,
+    ),
+  ),
+  oauth2.CallbackError,
+),
+    'a sign-in that took longer than ten minutes is refused'
+ok('a sign-in is finished only by its own client, and in time')
+
+control({ iss: 'omit' })
+
+assert sign_in(web, nil).error.message.contains('no iss'),
+    'a provider that promises iss has to send it'
+
+control({ iss: 'http://127.0.0.1:1' })
+
+assert sign_in(web, nil).error.message.contains("iss is 'http://127.0.0.1:1'"),
+    'and has to send its own'
+reset()
+ok('the iss parameter is checked as RFC 9207 says')
+
+control({ deny: true })
+
+var denied = sign_in(web, nil).error
+
+assert instance_of(denied, oauth2.AuthorizationError),
+    'a declined sign-in is an AuthorizationError'
+assert denied.error == 'access_denied' and denied.description == 'no',
+    'carrying the code and description the provider sent'
+reset()
+ok('a provider that refuses the sign-in raises AuthorizationError')
+
+var tampered = web.authorization_request(nil)
+var tampered_back = browser.get(tampered.url, { follow_redirects: false })
+tampered.code_verifier = 'x' * 43
+
+var refused_code = failure(
+  @() => web.complete(
+    first_values(url.parse(tampered_back.headers.get('location')).query),
+    tampered,
+  ),
+)
+
+assert instance_of(refused_code, oauth2.TokenError) and
+    refused_code.error == 'invalid_grant' and
+    refused_code.status == 400,
+    'a code exchanged without its PKCE verifier is refused'
+ok('the code is bound to its PKCE verifier')
+
+# ---------------------------------------------------------------------------
+# The ID token
+# ---------------------------------------------------------------------------
+
+def id_token_error(changes) {
+  control(changes)
+
+  var error = sign_in(web, nil).error
+
+  reset()
+
+  return instance_of(error, oauth2.IdTokenError) ? error.message : 'accepted'
+}
+
+assert id_token_error({
+  id_claims: { nonce: 'another' },
+}).contains('nonce'),
+    'a nonce that is not the one sent is refused'
+assert id_token_error({
+  id_claims: { aud: 'another' },
+}).contains('audience'),
+    'a token for another audience is refused'
+assert id_token_error({
+  id_claims: { azp: 'another' },
+}).contains('another client'),
+    'a token another party was authorised for is refused'
+assert id_token_error({
+  id_claims: {
+    aud: ['web', 'another'],
+  },
+}).contains('no azp'),
+    'several audiences need azp'
+assert id_token_error({
+  id_claims: { exp: time().floor() - 3600 },
+}).contains('expired'),
+    'an expired token is refused'
+assert id_token_error({
+  id_claims: { iss: 'http://127.0.0.1:1' },
+}).contains('issuer'),
+    'a token from another issuer is refused'
+assert id_token_error({ id_alg: 'none' }) != 'accepted',
+    'an unsigned token is refused'
+assert id_token_error({ id_kid: 'rotated', id_alg: 'ES256' }).contains('kid'),
+    'a token signed with a key that is not published is refused'
+assert stats().jwks == 1,
+    'and does not send the key set to be fetched again within the minute'
+ok('the ID token is checked as OpenID Connect Core 3.1.3.7 says')
+
+assert id_token_error({ id_alg: 'ES256' }) == 'accepted',
+    'an ES256 ID token is accepted'
+assert id_token_error({ id_alg: 'HS256' }) == 'accepted',
+    'and an HS256 one, keyed with the client secret'
+ok('ID tokens signed with RS256, ES256 and HS256 are accepted')
+
+var key_set = KeySet(base + '/jwks', http.HttpClient(), 0)
+var rotated_token = browser.get(base + '/mint?kid=rotated').as_text()
+var key_options = {
+  algorithms: ['ES256'],
+  audience: 'orders',
+}
+var jwks_before = stats().jwks
+
+assert failure(@() => key_set.verify(rotated_token, key_options)).message
+    .contains('no key'),
+    'a key that is not published is not found'
+assert stats().jwks == jwks_before + 2,
+    'after fetching the key set, and once more for the unknown kid'
+
+control({ publish_rotated: true })
+
+assert key_set.verify(rotated_token, key_options).sub == 'user-1',
+    'once the key is published, the next token with it finds it'
+reset()
+ok('a key set is fetched again when a token names a new key')
+
+# ---------------------------------------------------------------------------
+# What a token endpoint can answer
+# ---------------------------------------------------------------------------
+
+control({ token_form: true })
+
+var from_form = sign_in(web, nil)
+
+assert from_form.error == nil and from_form.token.claims.sub == 'user-1',
+    'a form-encoded token response is read'
+
+control({ reset: true, expires_in_string: true, omit_scope: true })
+
+var quirky = sign_in(web, nil).token
+
+assert quirky.expires_at - time() > 3590, 'expires_in as a string is read'
+assert quirky.scopes == ['openid', 'read'],
+    'no scope in the response means the scopes asked for'
+
+control({ reset: true, error_200: true })
+
+var hidden = sign_in(web, nil).error
+
+assert instance_of(hidden, oauth2.TokenError) and
+    hidden.error == 'bad_verification_code',
+    'an error sent with a 200 is still an error'
+
+control({ reset: true, redirect_token: true })
+
+var redirected = sign_in(web, nil).error
+
+assert instance_of(redirected, oauth2.TokenError) and redirected.status == 307,
+    'a token endpoint that redirects is not followed'
+reset()
+ok('token responses are read as servers send them, and errors as errors')
+
+var by_form = sign_in(form_client, nil)
+
+assert by_form.error == nil and by_form.token.claims == nil,
+    'a client can send its secret in the form, and without openid there are no claims'
+
+var cli = oauth2.discover(base, {
+  client_id: 'cli',
+  redirect_uri: 'http://127.0.0.1/cb',
+  scopes: ['read'],
+})
+
+assert sign_in(cli, nil).error == nil,
+    'a public client signs in with PKCE alone'
+
+var key = crypto.ecdsa.generate('P-256')
+
+control({ signed_key: key.public_pem })
+
+var signed_client = oauth2.discover(base, {
+  client_id: 'signed',
+  signer: jwt.Signer(key.private_pem, { algorithm: 'ES256' }),
+})
+
+assert signed_client.client_credentials(nil).access_token.starts_with('at-'),
+    'a client can authenticate with a signed assertion'
+reset()
+ok('clients authenticate in each of the four ways')
+
+# ---------------------------------------------------------------------------
+# Tokens inside HttpClient
+# ---------------------------------------------------------------------------
+
+var before_cc = stats().client_credentials
+var app_auth = web.credentials({
+  scopes: ['read'],
+})
+var app_api = http.HttpClient(base, { auth: app_auth })
+
+assert app_api.get('/api/data').status == 200, 'the application calls the API'
+assert app_api.get('/api/data').status == 200, 'twice'
+assert stats().client_credentials == before_cc + 1,
+    'with one token, until it expires'
+
+control({ lifetime: 20 })
+
+var short_api = http.HttpClient(base, { auth: web.credentials(nil) })
+var before_short = stats().client_credentials
+
+short_api.get('/api/data')
+short_api.get('/api/data')
+
+assert stats().client_credentials == before_short + 2,
+    'a token that expires within the leeway is renewed before it is sent'
+reset()
+
+var before_revoked = stats()
+web.revoke(app_auth.token().access_token)
+
+assert app_api.get('/api/data').status == 200,
+    'a token refused with a 401 is renewed and the request sent again'
+
+var after_revoked = stats()
+
+assert after_revoked.api == before_revoked.api + 2, 'which takes two requests'
+assert after_revoked.client_credentials ==
+    before_revoked.client_credentials + 1,
+    'and one new token'
+
+control({ api_down: true })
+
+var before_down = stats()
+
+assert app_api.get('/api/data').status == 401,
+    'a second 401 is returned to the caller'
+assert stats().api == before_down.api + 2, 'after only one more attempt'
+reset()
+ok('credentials renew themselves, once per request at most')
+
+var user = sign_in(web, nil).token
+var refreshed = []
+var user_api = http.HttpClient(base, {
+  auth: web.bearer(user, {
+    on_refresh: @(fresh) {
+      refreshed.append(fresh)
+    },
+  }),
+})
+
+assert user_api.get('/api/data').as_dict().sub == 'user-1',
+    "the user's token reaches the API"
+
+web.revoke(user.access_token)
+
+assert user_api.get('/api/data').status == 200,
+    'a refused token is renewed with its refresh token'
+assert refreshed.length() == 1, 'and on_refresh is told'
+assert refreshed[0].refresh_token != user.refresh_token,
+    'with the rotated refresh token'
+assert refreshed[0].claims.sub == 'user-1', 'and the claims kept'
+
+var reused = failure(@() => web.refresh(user))
+
+assert instance_of(reused, oauth2.TokenError) and
+    reused.error == 'invalid_grant',
+    'a rotated-out refresh token is refused'
+
+control({ rotate_refresh: false })
+
+var unrotated = web.refresh(refreshed[0])
+
+assert unrotated.refresh_token == refreshed[0].refresh_token,
+    'a server that sends no new refresh token keeps the old one in use'
+
+control({ reset: true, refresh_id_token: true, refresh_sub: 'user-9' })
+
+assert instance_of(failure(@() => web.refresh(unrotated)), oauth2.IdTokenError),
+    'a refreshed ID token about another subject is refused'
+reset()
+ok('a user token renews itself with its refresh token')
+
+var direct = http.HttpClient(base)
+
+assert direct.get('/api/data', { auth: unrotated }).status == 200,
+    'a token can be the auth of one request'
+
+class Counting {
+  var calls = 0
+
+  authorize(request) {
+    self.calls++
+    request.headers.set('Authorization', 'Bearer counted')
+  }
+
+  retry(response) {
+    return false
+  }
+}
+
+var counting = Counting()
+var bouncing = http.HttpClient(base, { auth: counting })
+
+control({ bounce_to: other_base })
+
+var echoed = bouncing.get('/bounce').as_dict()
+
+assert echoed.authorization == nil,
+    'credentials are not sent on to another origin'
+assert counting.calls == 1, 'and are not asked for there'
+reset()
+ok('an object passed as auth is used only on the origin it was given for')
+
+# ---------------------------------------------------------------------------
+# About tokens
+# ---------------------------------------------------------------------------
+
+var about = sign_in(web, nil).token
+
+assert web.userinfo(about).email == 'ada@example.com',
+    'userinfo answers for a token'
+assert web.userinfo(about.access_token).sub == 'user-1',
+    'or for the access token alone'
+
+control({ userinfo_sub: 'user-9' })
+
+assert instance_of(failure(@() => web.userinfo(about)), oauth2.IdTokenError),
+    'an answer about another subject than the ID token is refused'
+reset()
+
+var introspected = web.introspect(about)
+
+assert introspected.active == true and introspected.sub == 'user-1',
+    'introspection answers for an active token'
+
+web.revoke(about)
+
+assert web.introspect(about).active == false,
+    'revoking a token with a refresh token ends the grant'
+assert instance_of(failure(@() => web.refresh(about)), oauth2.TokenError),
+    'and its refresh token with it'
+ok('userinfo, introspection and revocation')
+
+def through(guard, token) {
+  var request = HttpRequest('GET', '/orders', Headers())
+
+  request.headers.set('Authorization', 'Bearer ${token}')
+
+  var response = HttpResponse()
+  var reached = false
+
+  guard(request, response, @() {
+    reached = true
+  })
+
+  return {
+    reached,
+    status: response.status,
+    user: request.context.get('user', nil),
+  }
+}
+
+var live = sign_in(web, nil).token
+var by_introspection = middleware.jwt_auth(web.introspector(nil))
+var asked = stats().introspect
+
+var allowed = through(by_introspection, live.access_token)
+
+assert allowed.reached and allowed.user == 'user-1',
+    'an active opaque token is accepted by jwt_auth through introspection'
+
+through(by_introspection, live.access_token)
+
+assert stats().introspect == asked + 1, 'and the answer is kept a while'
+
+web.revoke(live.access_token)
+
+assert through(by_introspection, live.access_token).reached,
+    'which is why a revoked token is accepted until the answer expires'
+assert through(
+      middleware.jwt_auth(web.introspector({ cache_for: 0 })),
+      live.access_token,
+    ).status ==
+    401,
+    'and without a cache it is refused at once'
+ok('opaque access tokens are checked by introspection')
+
+var verifier = oauth2.jwt_verifier(base, { audience: 'orders' })
+var orders = middleware.jwt_auth(verifier, {
+  scopes: ['orders:read'],
+})
+var minted = browser.get(base + '/mint?aud=orders').as_text()
+var for_billing = browser.get(base + '/mint?aud=billing').as_text()
+var for_orders = through(orders, minted)
+
+assert for_orders.reached and for_orders.user == 'user-1',
+    'an RS256 access token for this API is accepted'
+assert through(orders, for_billing).status == 401,
+    'one for another API is refused'
+assert through(orders, minted[0, minted.length() - 2] + 'xx').status == 401,
+    'and so is a forged one'
+ok('JWT access tokens are checked with the issuer keys')
+
+# ---------------------------------------------------------------------------
+# A device without a browser
+# ---------------------------------------------------------------------------
+
+control({
+  device_script: ['authorization_pending', 'slow_down', 'ok'],
+})
+
+var device = cli.device_authorization()
+
+assert device.user_code == 'WDJB-MJHT', 'the device gets a code to show'
+assert device.verification_uri == base + '/activate', 'and where to enter it'
+
+var waited_from = time()
+var device_token = cli.wait_for_device(device)
+
+assert device_token.access_token.starts_with('at-'),
+    'the token arrives once the sign-in is approved'
+assert time() - waited_from >= 5, 'slow_down added five seconds to the wait'
+
+control({
+  device_script: ['authorization_pending', 'access_denied'],
+})
+
+var declined = failure(@() => cli.wait_for_device(cli.device_authorization()))
+
+assert instance_of(declined, oauth2.TokenError) and
+    declined.error == 'access_denied',
+    'a declined device sign-in raises'
+
+control({ reset: true, device_lifetime: 0 })
+
+var expired = failure(@() => cli.wait_for_device(cli.device_authorization()))
+
+assert expired.error == 'expired_token', 'and so does one that expired'
+reset()
+ok('the device flow polls, slows down when asked, and gives up')
+
+browser.close()
+
+catch {
+  http.get(base + '/quit')
+}
+
+catch {
+  http.get(other_base + '/quit')
+}
+
+task.join(5000)
+other_task.join(5000)
+
+echo ''
+echo '═══════════════════════════════════════════════════════'
+echo '  All ${_passed} checks passed.'
+echo '═══════════════════════════════════════════════════════'

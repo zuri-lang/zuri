@@ -1,0 +1,15 @@
+# Every match in a text is found, whatever is next to it.
+echo 'é'.matches('/x*/')
+echo 'aéb'.replace('/x*/', '-')
+echo 'aéb日'.replace_with('/x*/', @(found, at, text) => '.')
+echo 'é日x'.matches('/x*/')
+echo '日本語'.split('/(?=.)/')
+
+# A long text with many matches.
+var text = 'один two 三 ' * 20000
+
+echo text.matches('/\\w+/')[0].length()
+echo text.matches('/\\w+/u')[0].length()
+echo text.replace('/\\s+/', '').length()
+echo text.replace_with('/two/', @(found, at, whole) => '2').length()
+echo text.match('/three/')

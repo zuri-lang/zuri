@@ -1,6 +1,6 @@
 [package]
 name = "zuri"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 
 # Repository chores that are not a build, kept out of the runtime crate
@@ -24,7 +24,9 @@ smallvec = "1.15.2"
 # no_thp stops mimalloc asking the kernel for transparent huge pages. They
 # round every sparsely used region up to 2 MB, and this leaves the process's
 # THP setting alone, so programs Zuri spawns keep the system's own policy.
-mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
+mimalloc = { version = "0.1.52", default-features = false, features = [
+    "no_thp",
+] }
 minus = { version = "5.7.2", features = ["static_output"] }
 
 # --- JIT -------------------------------------------------------------------
@@ -42,7 +44,7 @@ digest = "0.10"
 md-5 = "0.10"
 md4 = "0.10"
 md2 = "0.10"
-sha1 = "0.10"
+sha1 = { version = "0.10", features = ["oid"] }
 # "oid" carries the object identifiers the PKCS#1 v1.5 signature
 # scheme prefixes a digest with; without it rsa's pkcs1v15 keys cannot
 # be built over these hashes at all.
@@ -64,8 +66,9 @@ aes-gcm = "0.10"
 cbc = "0.1"
 chacha20poly1305 = "0.10"
 rsa = "0.9"
-p256 = { version = "0.13", features = ["ecdsa", "pem"] }
-p384 = { version = "0.13", features = ["ecdsa", "pem"] }
+p256 = { version = "0.13", features = ["ecdsa", "ecdh", "pem"] }
+p384 = { version = "0.13", features = ["ecdsa", "ecdh", "pem"] }
+p521 = { version = "0.13", features = ["ecdsa", "ecdh", "pem"] }
 ecdsa = { version = "0.16", features = ["pem"] }
 signature = "2"
 ed25519-dalek = { version = "2", features = [
@@ -76,6 +79,27 @@ ed25519-dalek = { version = "2", features = [
 ] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
+# The pieces SSH builds its own constructions from: a counter-mode AES
+# that keeps its position between packets, the original ChaCha20 with a
+# 64-bit nonce and a standalone Poly1305 for chacha20-poly1305@openssh.com,
+# and HMAC over the digests already above.
+ctr = "0.9"
+chacha20 = "0.9"
+poly1305 = "0.8"
+# The cipher of libsodium's boxes, with its 192-bit nonce.
+salsa20 = "0.10"
+hmac = "0.12"
+subtle = "2"
+# Reading and writing private keys in the formats other tools write
+# them in, including passphrase-protected PKCS#8 (PBES2).
+pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }
+pkcs1 = { version = "0.7", features = ["pem", "std"] }
+sec1 = { version = "0.7", features = ["pem", "std"] }
+der = { version = "0.7", features = ["oid", "pem", "std"] }
+# The post-quantum half of mlkem768x25519-sha256 (FIPS 203).
+ml-kem = "0.2"
+# The key derivation OpenSSH uses for passphrase-protected private keys.
+bcrypt-pbkdf = "0.10"
 argon2 = "0.5"
 # Backs libs/bcrypt.zu specifically (a separate top-level module from
 # crypto.zu), registered in this same _crypto native module right
@@ -94,6 +118,12 @@ lz4_flex = "0.14.0"
 bzip2 = "0.6.1"
 # brotli is pure Rust top to bottom, no backend choice needed.
 brotli = "8.0.4"
+
+# --- net::tcp (src/modules/net_tcp.rs) ------------------------------------------
+
+# Socket options the standard library leaves out: keepalive timing and
+# TCP urgent data.
+socket2 = { version = "0.5", features = ["all"] }
 
 # --- net::tls / net::dtls (src/modules/net_tls.rs, src/modules/net_dtls.rs) ----
 
@@ -220,7 +250,10 @@ httparse = "1.10.1"
 # no direct getppid syscall), and Threading for OpenProcess/
 # TerminateProcess behind os.kill()/Process.kill().
 [target.'cfg(not(windows))'.dependencies]
-gimli = { version = "0.33", default-features = false, features = ["std", "write"] }
+gimli = { version = "0.33", default-features = false, features = [
+    "std",
+    "write",
+] }
 libffi-sys = { version = "4.2.2", features = ["complex"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -276,8 +309,8 @@ chrono = "0.4.45"
 toml = "1.1.2"
 
 [package.metadata.zuri]
-version = "0.1.0"
-vm_version = "0.1.0"
+version = "0.1.2"
+vm_version = "0.1.2"
 history_size = 1000
 
 [profile.release]
@@ -316,6 +349,35 @@ opt-level = 3
 [profile.dev.package.blowfish]
 opt-level = 3
 
+# scrypt, which `crypto.pem.write()` encrypts PKCS#8 keys with, and Salsa20,
+# which scrypt and `crypto.sealed_box` use.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+# The bzip2 compressor behind `compress.bzip2` and `compress.zip`. Its sort
+# takes minutes on repetitive data at debug opt-level.
+[profile.dev.package.libbz2-rs-sys]
+opt-level = 3
+
+# Cranelift and its register allocator. They compile hot functions in the
+# background for as long as a program runs, which at debug opt-level keeps
+# every core busy. Their debug assertions and the verifier stay on.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+# SHA-256 and SHA-512, for CPUs that have no instructions for them.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [features]
 opcode-profile = []
 ast-log = []
@@ -324,9 +386,11 @@ ast-log = []
 doctest = false
 
 # Cranelift's x64 backend with jumps placed clear of 32-byte boundaries on
-# cores with Intel's jump erratum, and crossterm reporting a terminal that
-# has gone away. The copies are built from vendor/patches by
-# `cargo patch-crates`; see vendor/README.md.
+# cores with Intel's jump erratum, crossterm reporting a terminal that has
+# gone away, and pcre2 matching without checking its subject for valid UTF-8.
+# The copies are built from vendor/patches by `cargo patch-crates`; see
+# vendor/README.md.
 [patch.crates-io]
 cranelift-codegen = { path = "vendor/crates/cranelift-codegen" }
 crossterm = { path = "vendor/crates/crossterm" }
+pcre2 = { path = "vendor/crates/pcre2" }

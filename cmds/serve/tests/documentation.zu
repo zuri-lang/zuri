@@ -8,6 +8,7 @@ import test { * }
 
 import ._harness { World, commit, write }
 import ..db { Database }
+import ..service { published_std_address }
 
 var world = World('documentation')
 var KIT = nil
@@ -66,8 +67,20 @@ var RADAR = '/**
 def sweep() {}
 '
 
+# Generous, as the harness is with a server starting: a debug build on
+# a machine running every suite at once can take far longer over one
+# page than the client's default allows.
+var REQUEST_TIMEOUT = 120000
+
 def page(path: string) {
-  return http.get(world.url + path).as_text()
+  return http.get(world.url + path, { timeout: REQUEST_TIMEOUT }).as_text()
+}
+
+def unfollowed(path: string) {
+  return http.get(world.url + path, {
+    follow_redirects: false,
+    timeout: REQUEST_TIMEOUT,
+  })
 }
 
 before_all(@{
@@ -75,10 +88,12 @@ before_all(@{
 
   # The standard library's reference is written as the repository
   # starts. The packages published below link to it once it is there.
-  # A debug build on a loaded machine takes minutes to write it.
+  # A debug build on a loaded machine takes minutes to write it. Until
+  # then `/std` points at the published reference, which is never
+  # fetched from here.
   var deadline = time() + 600
 
-  while !page('/std').contains('<h1>The standard library</h1>') {
+  while unfollowed('/std').status != 200 {
     if time() > deadline {
       raise Error(
         "the standard library's reference was not written:\n${world.halt()}",
@@ -241,6 +256,36 @@ describe('the Source tab', @{
     ).to_contain('Mostly sun.')
   })
 
+  it('lists the files as a tree, open down to the one shown', @{
+    var shown = page('/packages/weather-kit?tab=source&file=app/index.zu')
+
+    expect(shown).to_contain('<details open>')
+    expect(shown).to_contain('<span>app</span>')
+    expect(shown).to_contain(
+      '?tab=source&amp;file=app%2Findex.zu" aria-current="page">index.zu</a>',
+    )
+  })
+
+  it('narrows the tree to the files a filter matches', @{
+    var shown = page(
+      '/packages/weather-kit?tab=source&file=project.toml&find=RADAR',
+    )
+
+    expect(shown).to_contain('files match')
+    expect(shown).to_contain('>radar.zu</a>')
+    expect(shown).not.to_contain('index.zu</a>')
+  })
+
+  it('goes straight to a file a filter names in full', @{
+    var answer = unfollowed(
+      '/packages/weather-kit?tab=source&find=project.toml',
+    )
+
+    expect(answer.status).to_equal(302)
+    expect(answer.headers.get('Location', ''))
+        .to_contain('?tab=source&file=project.toml')
+  })
+
   it('says so when the version has no such file', @{
     expect(page('/packages/weather-kit?tab=source&file=../../etc/passwd'))
         .to_contain('This version has no file called ../../etc/passwd.')
@@ -326,9 +371,71 @@ describe('the standard library', @{
     expect(page('/std/os-env')).to_contain('id="user-content-get_env"')
   })
 
+  it('folds each module with submodules, open around the one shown', @{
+    var shown = page('/std/compress-gzip')
+
+    expect(shown).to_contain('<details open>')
+    expect(shown).to_contain(
+      'href="/std/compress-gzip" aria-current="page">compress.gzip</a>',
+    )
+    expect(shown).to_contain('<details>')
+  })
+
+  it('offers a filter for its many modules, and narrows to what matches', @{
+    var shown = page('/std?find=gzip')
+
+    expect(shown).to_contain('placeholder="Filter ')
+    expect(shown).to_contain('<option value="compress.gzip"></option>')
+    expect(shown).to_contain('modules match')
+    expect(shown).to_contain('>compress.gzip</a>')
+    expect(shown).not.to_contain('href="/std/array-double"')
+  })
+
+  it('goes straight to a module a filter names in full', @{
+    var answer = unfollowed('/std?find=os.env')
+
+    expect(answer.status).to_equal(302)
+    expect(answer.headers.get('Location', '')).to_contain('/std/os-env')
+  })
+
   it('says so when it has no such module', @{
     expect(page('/std/nothing'))
         .to_contain('The standard library has no module called')
+  })
+
+  it('points at the published reference until its own is written', @{
+    var db = database()
+
+    db.connection.exec(
+      "update std_pages set runtime = 'unwritten:' || runtime",
+      [],
+    )
+
+    var front = unfollowed('/std')
+    var module = unfollowed('/std/os-env')
+
+    db.connection.exec(
+      "update std_pages set runtime = substr(runtime, 11) where runtime like 'unwritten:%'",
+      [],
+    )
+    db.close()
+
+    expect(front.status).to_equal(302)
+    expect(front.headers.get('Location', nil))
+        .to_equal('https://zurilang.org/reference/')
+    expect(module.status).to_equal(302)
+    expect(module.headers.get('Location', nil))
+        .to_equal('https://zurilang.org/reference/os-env.html')
+    expect(unfollowed('/std').status).to_equal(200)
+  })
+
+  it("matches a module's page to the published reference's", @{
+    expect(published_std_address('os-env'))
+        .to_equal('https://zurilang.org/reference/os-env.html')
+    expect(published_std_address(nil))
+        .to_equal('https://zurilang.org/reference/')
+    expect(published_std_address('../nyssa.db'))
+        .to_equal('https://zurilang.org/reference/')
   })
 
   it('is linked to by a reference written before it was there', @{

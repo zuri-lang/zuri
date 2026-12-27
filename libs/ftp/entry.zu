@@ -1,0 +1,162 @@
+/**
+ * @module entry
+ *
+ * One file or directory on a server, described the same way whichever
+ * protocol found it.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+/**
+ * A remote file, directory or link.
+ *
+ * Fields the server didn't report are `nil`. An FTP server that only
+ * offers `LIST` gives a name, a type and usually a size and a time, and
+ * an SFTP server or an FTP server with `MLSD` gives much more. Times are
+ * seconds since the Unix epoch, in UTC. A time read from a `LIST` line
+ * is the server's local time, since the line doesn't say which zone it
+ * is in, and may be off by the server's offset from UTC.
+ *
+ * ```zuri
+ * import ftp.listing
+ *
+ * var entry = listing.parse_line('-rw-r--r--   1 ada  staff  1024 Mar  4  2024 notes.txt', nil)
+ *
+ * echo entry.name
+ * echo entry.size
+ * echo entry.is_file()
+ * ```
+ *
+ * ```console
+ * notes.txt
+ * 1024
+ * true
+ * ```
+ *
+ * @printable
+ */
+class Entry {
+
+  /**
+   * The name, without the directory it's in.
+   * @type string
+   */
+  var name
+
+  /**
+   * The full remote path, when it's known.
+   * @type ?string
+   */
+  var path
+
+  /**
+   * `file`, `dir`, `link` or `other`.
+   * @type string
+   */
+  var type
+
+  /**
+   * The size in bytes.
+   * @type ?number
+   */
+  var size
+
+  /**
+   * When it was last changed.
+   * @type ?number
+   */
+  var modified
+
+  /**
+   * When it was last read.
+   * @type ?number
+   */
+  var accessed
+
+  /**
+   * When it was created.
+   * @type ?number
+   */
+  var created
+
+  /**
+   * The Unix permission bits, such as `0c644`.
+   * @type ?number
+   */
+  var permissions
+
+  /**
+   * The owner's name, or the numeric id as text when that's all the
+   * server gave.
+   * @type ?string
+   */
+  var owner
+
+  /**
+   * The group's name, or the numeric id as text.
+   * @type ?string
+   */
+  var group
+
+  /**
+   * Where a link points.
+   * @type ?string
+   */
+  var target
+
+  /**
+   * Everything else the server said, keyed by its own names: the
+   * facts of an `MLSD` line, or SFTP's extended attributes.
+   * @type dict
+   */
+  var facts
+
+  /**
+   * The line of a `LIST` reply this came from.
+   * @type ?string
+   */
+  var raw
+
+  /**
+   * @param string name
+   * @param string type: `file`, `dir`, `link` or `other`.
+   */
+  @new(name: string, type: string) {
+    self.name = name
+    self.type = type
+    self.facts = {}
+  }
+
+  /**
+   * @returns bool
+   */
+  is_file() {
+    return self.type == 'file'
+  }
+
+  /**
+   * @returns bool
+   */
+  is_dir() {
+    return self.type == 'dir'
+  }
+
+  /**
+   * @returns bool
+   */
+  is_link() {
+    return self.type == 'link'
+  }
+
+  to_string() {
+    var size = self.size == nil ? '' : ' ${self.size} bytes'
+
+    return '<Entry ${self.type} ${self.path or self.name}${size}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

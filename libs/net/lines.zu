@@ -1,0 +1,337 @@
+/**
+ * @module lines
+ *
+ * A connection read and written in lines, which is what SMTP, IMAP,
+ * POP3 and FTP all are underneath.
+ *
+ * Those protocols send lines ending with a carriage return and a line
+ * feed, some mixed with blocks of raw bytes whose length was given
+ * beforehand. `LineStream` provides that on top of any transport `net`
+ * provides, and lets one transport replace another in the middle of an
+ * exchange, which is what `STARTTLS` and `AUTH TLS` do.
+ *
+ * ```zuri,ignore
+ * import net
+ *
+ * var socket = net.TcpStream()
+ *
+ * socket.connect('mail.example.com:25', 30000)
+ *
+ * var lines = net.LineStream(socket, false)
+ *
+ * echo lines.read_line()
+ * lines.write_line('QUIT')
+ * ```
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the net module
+
+import .tls
+
+/**
+ * The longest line read when no limit is given, with room to spare
+ * for every protocol above. A peer that sends more is not going to
+ * stop, so the connection is failed rather than grown without limit.
+ *
+ * @type number
+ */
+var MAX_LINE = 65536
+
+# How much to ask the transport for at a time.
+var _CHUNK = 16384
+
+/**
+ * A connection that reads and writes lines.
+ *
+ * Errors come from `closed_error()` and `protocol_error()`, so a
+ * protocol built on this can raise its own classes by overriding them.
+ *
+ * @printable
+ */
+class LineStream {
+
+  /**
+   * @param any transport: Anything with `read()`, `write_all()`,
+   *    `flush()` and `close()`. Every socket in `net` qualifies.
+   * @param ?bool secure: Whether the transport is already encrypted.
+   *    Worked out from the transport when not given.
+   */
+  @new(transport, secure: ?bool) {
+    self._transport = transport
+    self._secure = secure == nil
+        ? instance_of(transport, tls.TlsStream)
+        : secure
+    self._buffer = bytes(0)
+    self._at = 0
+    self._closed = false
+  }
+
+  /**
+   * The transport underneath, for the calls this does not wrap.
+   *
+   * @returns any
+   */
+  transport() {
+    return self._transport
+  }
+
+  /**
+   * Whether what goes over this connection is encrypted.
+   *
+   * @returns bool
+   */
+  is_secure() {
+    return self._secure
+  }
+
+  /**
+   * Replaces the transport with another one. A protocol does this after
+   * negotiating TLS on a connection that started unencrypted.
+   *
+   * @param any transport
+   * @param ?bool secure
+   * @returns LineStream itself.
+   * @throws Error from `protocol_error()` if any data is still
+   *    buffered, because bytes read before the handshake can't belong
+   *    after it.
+   */
+  upgrade(transport, secure: ?bool) {
+    if self._at < self._buffer.length() {
+      raise self.protocol_error(
+        'the peer sent data before the handshake finished',
+      )
+    }
+
+    self._transport = transport
+    self._secure = secure == nil ? true : secure
+    self._buffer = bytes(0)
+    self._at = 0
+
+    return self
+  }
+
+  # Pulls the next chunk out of the transport. Returns false at the end
+  # of the connection.
+  _fill() {
+    if self._closed {
+      return false
+    }
+
+    var chunk = self._transport.read(_CHUNK)
+
+    if chunk == nil or chunk.is_empty() {
+      return false
+    }
+
+    if self._at > 0 {
+      # Everything already handed out is dead weight, and dropping it
+      # here is what keeps the buffer from growing across a long
+      # session.
+      self._buffer = self._buffer[self._at, self._buffer.length()]
+      self._at = 0
+    }
+
+    self._buffer.extend(chunk)
+
+    return true
+  }
+
+  /**
+   * Reads one line as text, in UTF-8.
+   *
+   * The line break comes off, and a lone newline is accepted in place
+   * of the pair, because peers send one often enough that refusing
+   * would be refusing real traffic.
+   *
+   * @param ?number limit: The longest line to accept. `MAX_LINE` when
+   *    not given.
+   * @returns string
+   * @throws Error from `closed_error()` if the connection ends
+   *    mid-line.
+   * @throws Error from `protocol_error()` if the line runs past the
+   *    limit.
+   */
+  read_line(limit: ?number) {
+    return self.read_line_bytes(limit).to_string()
+  }
+
+  /**
+   * Reads one line as it arrived, for a protocol that decodes it
+   * itself. Otherwise the same as `read_line()`.
+   *
+   * @param ?number limit
+   * @returns bytes
+   */
+  read_line_bytes(limit: ?number) {
+    var cap = limit == nil ? MAX_LINE : limit
+
+    while true {
+      var index = self._buffer.index_of(0x0a, self._at)
+
+      if index > -1 {
+        var stop = index
+
+        if stop > self._at and self._buffer[stop - 1] == 0x0d {
+          stop--
+        }
+
+        if stop - self._at > cap {
+          raise self.protocol_error('the peer sent a line longer than ${cap} bytes')
+        }
+
+        var line = stop == self._at ? bytes(0) : self._buffer[self._at, stop]
+
+        self._at = index + 1
+
+        return line
+      }
+
+      if self._buffer.length() - self._at > cap {
+        raise self.protocol_error(
+          'the peer sent a line longer than ${cap} bytes',
+        )
+      }
+
+      if !self._fill() {
+        raise self.closed_error('the connection ended in the middle of a line')
+      }
+    }
+  }
+
+  /**
+   * Reads exactly `count` bytes, whatever they contain.
+   *
+   * @param number count
+   * @returns bytes
+   * @throws Error from `closed_error()` if the connection ends first.
+   */
+  read_bytes(count: number) {
+    if count <= 0 {
+      return bytes(0)
+    }
+
+    while self._buffer.length() - self._at < count {
+      if !self._fill() {
+        var got = self._buffer.length() - self._at
+
+        raise self.closed_error(
+          'the connection ended after ${got} of ${count} bytes',
+        )
+      }
+    }
+
+    var out = self._buffer[self._at, self._at + count]
+
+    self._at += count
+
+    return out
+  }
+
+  /**
+   * Whether anything is waiting in the buffer, without touching the
+   * transport.
+   *
+   * @returns bool
+   */
+  has_buffered() {
+    return self._at < self._buffer.length()
+  }
+
+  /**
+   * Writes bytes as they are.
+   *
+   * @param string|bytes data
+   * @returns LineStream itself.
+   */
+  write(data) {
+    self._transport.write_all(data)
+
+    return self
+  }
+
+  /**
+   * Writes one line and the break that ends it.
+   *
+   * @param string text
+   * @returns LineStream itself.
+   */
+  write_line(text: string) {
+    return self.write('${text}\r\n')
+  }
+
+  /**
+   * Pushes anything buffered by the transport out to the peer.
+   *
+   * @returns LineStream itself.
+   */
+  flush() {
+    self._transport.flush()
+
+    return self
+  }
+
+  /**
+   * Closes the connection. Closing one that is already closed does
+   * nothing.
+   *
+   * @returns LineStream itself.
+   */
+  close() {
+    if self._closed {
+      return self
+    }
+
+    self._closed = true
+
+    catch {
+      self._transport.close()
+    } as error {
+      # A peer that has already gone makes closing fail, and there is
+      # nothing left to do about it here.
+    }
+
+    return self
+  }
+
+  /**
+   * Whether `close()` has been called.
+   *
+   * @returns bool
+   */
+  is_closed() {
+    return self._closed
+  }
+
+  /**
+   * The error raised when the connection ends where more was expected.
+   * A plain `Error` here.
+   *
+   * @param string message
+   * @returns Error
+   */
+  closed_error(message: string) {
+    return Error(message)
+  }
+
+  /**
+   * The error raised when the peer breaks the rules a line stream
+   * keeps: a line too long, or data sent before a handshake ended. A
+   * plain `Error` here.
+   *
+   * @param string message
+   * @returns Error
+   */
+  protocol_error(message: string) {
+    return Error(message)
+  }
+
+  to_string() {
+    return '<LineStream ${self._secure ? 'secure' : 'plain'}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

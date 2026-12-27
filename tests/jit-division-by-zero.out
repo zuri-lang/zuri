@@ -1,0 +1,15 @@
+equal: false
+unequal: true
+floored: false
+two: false
+read: raised
+write: raised
+inlined: NaN
+inlined twice: NaN
+through list: false
+through literal: false
+through max: false
+through loop: false
+in branch: false
+infinite: false
+negated: false

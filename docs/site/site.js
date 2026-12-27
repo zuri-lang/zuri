@@ -1,7 +1,9 @@
 // The landing page's behavior: Zuri highlighting for the code samples,
-// the tab sets, the copy buttons, and the terminal that plays a project
-// from `zuri init` to a shipped executable. Everything here is an
-// enhancement; without it the page shows every sample and every step.
+// the tab sets, the copy buttons, the terminal that plays a project
+// from `zuri init` to a shipped executable, and the download table,
+// which it fills in from the newest release. Everything here is an
+// enhancement. Without it the page shows every sample and every step,
+// and every download link leads to the newest release on GitHub.
 
 (function () {
   'use strict';
@@ -128,19 +130,6 @@
     block.innerHTML = highlight(block.textContent);
   });
 
-  // The top bar gains its rule once the page scrolls under it.
-
-  var topbar = document.querySelector('.topbar');
-
-  function markScrolled() {
-    topbar.classList.toggle('scrolled', window.scrollY > 8);
-  }
-
-  if (topbar) {
-    markScrolled();
-    window.addEventListener('scroll', markScrolled, { passive: true });
-  }
-
   // Tabs
 
   function select(tab) {
@@ -227,9 +216,30 @@
     });
   }
 
+  // Each window of Zuri code gets a button that copies it.
+  var COPY_ICON = document.querySelector('.copy') ? document.querySelector('.copy').innerHTML : '';
+
+  document.querySelectorAll('.window').forEach(function (frame) {
+    var bar = frame.querySelector('.window-bar');
+
+    if (!bar || !frame.querySelector('code.zu')) {
+      return;
+    }
+
+    var button = document.createElement('button');
+
+    button.className = 'copy';
+    button.type = 'button';
+    button.setAttribute('aria-label', 'Copy the code');
+    button.innerHTML = COPY_ICON;
+    bar.appendChild(button);
+  });
+
   document.querySelectorAll('.copy').forEach(function (button) {
+    var label = button.getAttribute('aria-label');
+
     button.addEventListener('click', function () {
-      var code = button.parentElement.querySelector('code').cloneNode(true);
+      var code = button.closest('.cmd, .window').querySelector('code').cloneNode(true);
 
       code.querySelectorAll('.p').forEach(function (prompt) {
         prompt.remove();
@@ -241,11 +251,165 @@
 
         setTimeout(function () {
           button.classList.remove('copied');
-          button.setAttribute('aria-label', 'Copy the install command');
+          button.setAttribute('aria-label', label);
         }, 1600);
       });
     });
   });
+
+  // Downloads
+
+  var RELEASE = 'https://api.github.com/repos/zuri-lang/zuri/releases/latest';
+  var KEPT = 'zuri-latest-release';
+
+  function megabytes(bytes) {
+    return (bytes / 1000000).toFixed(1) + ' MB';
+  }
+
+  // GitHub answers sixty unauthenticated requests an hour from one
+  // address, so what it said is kept for an hour.
+  function latestRelease() {
+    try {
+      var kept = JSON.parse(localStorage.getItem(KEPT));
+
+      if (kept && Date.now() - kept.at < 3600000) {
+        return Promise.resolve(kept.release);
+      }
+    } catch (error) {
+      // Nothing kept, or no storage to keep it in.
+    }
+
+    return fetch(RELEASE, { headers: { Accept: 'application/vnd.github+json' } })
+      .then(function (response) {
+        if (!response.ok) {
+          throw new Error('GitHub answered ' + response.status);
+        }
+
+        return response.json();
+      })
+      .then(function (body) {
+        var release = {
+          tag: body.tag_name,
+          url: body.html_url,
+          published: body.published_at,
+          assets: body.assets.map(function (asset) {
+            return { name: asset.name, size: asset.size, url: asset.browser_download_url };
+          }),
+        };
+
+        try {
+          localStorage.setItem(KEPT, JSON.stringify({ at: Date.now(), release: release }));
+        } catch (error) {
+          // It is fetched again next time.
+        }
+
+        return release;
+      });
+  }
+
+  // The build that suits this machine, as far as the browser says.
+  // Safari and Firefox report an Intel processor on every Mac, so a Mac
+  // is taken to have Apple silicon unless Chromium says otherwise.
+  function machine() {
+    var agent = navigator.userAgent;
+    var hints = navigator.userAgentData;
+
+    if (/iPhone|iPad|Android/.test(agent)) {
+      return Promise.resolve(null);
+    }
+
+    if (/Windows/.test(agent)) {
+      return Promise.resolve('x86_64-pc-windows-msvc');
+    }
+
+    if (/Macintosh|Mac OS X/.test(agent)) {
+      if (hints && hints.getHighEntropyValues) {
+        return hints.getHighEntropyValues(['architecture']).then(function (values) {
+          return values.architecture === 'x86' ? 'x86_64-apple-darwin' : 'aarch64-apple-darwin';
+        }, function () {
+          return 'aarch64-apple-darwin';
+        });
+      }
+
+      return Promise.resolve('aarch64-apple-darwin');
+    }
+
+    if (/Linux|X11/.test(agent)) {
+      var arm = /aarch64|arm64/i.test(agent + ' ' + (navigator.platform || ''));
+
+      return Promise.resolve(arm ? 'aarch64-unknown-linux-gnu' : 'x86_64-unknown-linux-gnu');
+    }
+
+    return Promise.resolve(null);
+  }
+
+  var downloads = document.querySelector('.downloads');
+
+  if (downloads && window.fetch) {
+    Promise.all([latestRelease(), machine()]).then(function (found) {
+      var release = found[0];
+      var mine = found[1];
+      var version = release.tag.replace(/^v/, '');
+      var platforms = document.querySelector('[data-latest]');
+
+      if (platforms) {
+        platforms.textContent = 'Zuri ' + version + ' for Linux and macOS on x86-64 and ARM, and Windows on x86-64.';
+      }
+
+      var assets = {};
+
+      release.assets.forEach(function (asset) {
+        assets[asset.name] = asset;
+      });
+
+      downloads.querySelectorAll('tr[data-target]').forEach(function (row) {
+        var target = row.getAttribute('data-target');
+        var name = 'zuri-' + version + '-' + target + (/windows/.test(target) ? '.zip' : '.tar.gz');
+        var archive = assets[name];
+        var sum = assets[name + '.sha256'];
+
+        // A build missing from this release keeps its link to the
+        // release page.
+        if (!archive) {
+          return;
+        }
+
+        var link = row.querySelector('[data-archive]');
+
+        link.href = archive.url;
+        link.textContent = archive.name;
+        row.querySelector('[data-size]').textContent = megabytes(archive.size);
+
+        if (sum) {
+          row.querySelector('[data-sum]').href = sum.url;
+        }
+
+        if (target === mine) {
+          var yours = document.querySelector('[data-yours]');
+
+          row.classList.add('mine');
+          yours.querySelector('[data-yours-link]').href = archive.url;
+          yours.querySelector('[data-yours-name]').textContent = row.getAttribute('data-name');
+          yours.querySelector('[data-yours-file]').textContent = archive.name + ', ' + megabytes(archive.size);
+          yours.hidden = false;
+        }
+      });
+
+      var line = document.querySelector('[data-release]');
+      var date = new Date(release.published);
+      var notes = document.createElement('a');
+
+      if (line) {
+        line.textContent = 'Zuri ' + version + (isNaN(date) ? '' : ', released ' +
+          date.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })) + '. ';
+        notes.href = release.url;
+        notes.textContent = 'Release notes';
+        line.appendChild(notes);
+      }
+    }).catch(function () {
+      // The links still lead to the newest release on GitHub.
+    });
+  }
 
   // The lifecycle terminal
 

@@ -14,9 +14,18 @@ import json
 # Internal helpers (module-private)
 # ---------------------------------------------------------------------------
 
-# Returns true when value is nil, an empty string, or an empty list.
+# Returns true when value is nil, or an empty string, list, dictionary or
+# bytes. The number 0 and false are values like any other.
 def _is_blank(value) {
-  return !value
+  if value == nil {
+    return true
+  }
+
+  return (is_string(value) or
+          is_list(value) or
+          is_dict(value) or
+          is_bytes(value)) and
+      value.is_empty()
 }
 
 # Returns the character count of a string, or item count of a list, or the
@@ -67,52 +76,50 @@ def _coerce_number(value) {
   return nil
 }
 
-# Returns true when value is a syntactically valid email address.
-# Implements the subset of RFC 5321 that covers >99.9% of real addresses.
+# The part of an email address before the `@`: words separated by dots, or
+# quoted text.
+var _LOCAL = '/^(?:[^\\s\\x00-\\x1f\\x7f()<>\\[\\]:;@\\\\,."]+(?:\\.[^\\s\\x00-\\x1f\\x7f()<>\\[\\]:;@\\\\,."]+)*|"(?:[^\\x00-\\x1f\\x7f"\\\\]|\\\\[\\x20-\\x7e])*")\\z/u'
+
+# A domain with at least two labels. Letters of any script can be in it.
+var _DOMAIN = '/^(?:[\\p{L}\\p{N}](?:[\\p{L}\\p{N}\\p{M}-]{0,61}[\\p{L}\\p{N}\\p{M}])?\\.)+[\\p{L}\\p{N}](?:[\\p{L}\\p{N}\\p{M}-]{0,61}[\\p{L}\\p{N}\\p{M}])?\\z/u'
+
+# Returns true when value is a syntactically valid email address, by the
+# rules of RFC 5321 and, for characters outside ASCII, RFC 6531.
 def _is_email(value) {
   if !is_string(value) {
     return false
   }
-  var parts = value.split('@')
-  if parts.length() != 2 {
+
+  var at = value.last_index_of('@')
+
+  if at < 1 or at > 64 or !value[0, at].match(_LOCAL) {
     return false
   }
-  var local = parts[0]
-  var domain = parts[1]
-  if local.length() == 0 or local.length() > 64 {
+
+  var domain = value[at + 1,]
+
+  if domain.length() > 253 {
     return false
   }
-  if domain.length() == 0 or domain.length() > 253 {
-    return false
+
+  # An address instead of a name, such as [192.0.2.1] or [IPv6:2001:db8::1].
+  if domain.starts_with('[') and domain.ends_with(']') {
+    var address = domain[1, domain.length() - 1]
+
+    return address.lower().starts_with('ipv6:')
+        ? _is_ipv6(address[5,])
+        : _is_ipv4(address)
   }
-  if !domain.contains('.') {
-    return false
-  }
-  # domain must not start or end with a dot or hyphen
-  if domain.starts_with('.') or domain.ends_with('.') {
-    return false
-  }
-  if domain.starts_with('-') or domain.ends_with('-') {
-    return false
-  }
-  return true
+
+  return !!domain.match(_DOMAIN)
 }
+
+# An http or https URL with a host, and without spaces or control characters.
+var _URL = '/^https?:\\/\\/(?:[^\\s\\x00-\\x1f\\x7f\\/?#@]*@)?(?:\\[[0-9a-f:.]+\\]|[^\\s\\x00-\\x1f\\x7f\\/?#@:\\[\\]]+)(?::[0-9]{1,5})?(?:[\\/?#][^\\s\\x00-\\x1f\\x7f]*)?\\z/i'
 
 # Returns true when value is a syntactically valid URL (http or https).
 def _is_url(value) {
-  if !is_string(value) {
-    return false
-  }
-  var v = value.lower()
-  if !v.starts_with('http://') and !v.starts_with('https://') {
-    return false
-  }
-  # Must have something after the scheme+://
-  var rest = value[value.index_of('://') + 3,]
-  if rest.length() < 1 {
-    return false
-  }
-  return true
+  return is_string(value) and !!value.match(_URL)
 }
 
 # Returns true when value is a valid IPv4 address.
@@ -292,11 +299,12 @@ def _matches(value, pattern) {
 # ===========================================================================
 
 /**
- * Fails when the field is absent, nil, an empty string, or an empty list.
+ * Fails when the field is absent, nil, or an empty string, list or
+ * dictionary. The number 0 and `false` pass.
  */
 class Required < Rule {
   validate(value) {
-    return !!value
+    return !_is_blank(value)
   }
 
   error() {
@@ -1970,33 +1978,85 @@ class MaxItems < Rule {
  */
 class Each < Rule {
   var _validator
-  var _error = ''
+  var _error
 
   @new(name, validator) {
     parent(name)
     self._validator = validator
   }
 
-  validate(value) {
+  # Runs the nested chain, because the rules of an item check what the
+  # rules before them have cleaned.
+  clean(value) {
     if !is_list(value) {
-      return false
+      return value
     }
-    iter var i = 0; i < value.length(); i++ {
-      for entry in self._validator {
-        var rule = instantiate_rule(entry, '${self.name}[${i}]')
-        if !rule.validate(value[i]) {
-          self._error = rule.error()
-          return false
-        }
+
+    var cleaned = []
+
+    for i, item in value {
+      cleaned.append(
+        self._error == nil ? self._run(item, '${self.name}[${i}]') : item,
+      )
+    }
+
+    return cleaned
+  }
+
+  _run(item, name) {
+    for index, entry in self._validator {
+      var rule = instantiate_rule(entry, name)
+
+      item = rule.clean(item)
+
+      if !rule.validate(item) {
+        self._error = self._validator.message_of(index) or rule.error()
+        break
       }
     }
-    return true
+
+    return item
+  }
+
+  validate(value) {
+    return is_list(value) and self._error == nil
   }
 
   error() {
-    return self._error.length() > 0
-        ? self._error
-        : 'The ${self.name} field contains an invalid item.'
+    return self._error or 'The ${self.name} field contains an invalid item.'
+  }
+}
+
+/**
+ * Removes the whitespace around a string.
+ */
+class Trim < Rule {
+  clean(value) {
+    return is_string(value) ? value.trim() : value
+  }
+
+  validate(value) {
+    return true
+  }
+}
+
+/**
+ * Replaces the value with what a function returns for it.
+ */
+class Transform < Rule {
+  var _fn
+
+  @new(name, fn) {
+    parent(name)
+    self._fn = fn
+  }
+
+  clean(value) {
+    return value == nil ? nil : self._fn(value)
+  }
+
+  validate(value) {
+    return true
   }
 }
 

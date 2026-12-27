@@ -833,6 +833,23 @@ mod obj_repr_tests {
     assert_eq!(std::mem::size_of::<GcBox>(), 64);
   }
 
+  /// A program loads thousands of functions that never run, so what each
+  /// costs before its first call is what most of a large program costs.
+  #[test]
+  fn a_function_that_never_ran_has_no_jit_tables() {
+    let info = JitInfo::new(500);
+    assert!(info.global_slot_cache.cells.get().is_none());
+    assert!(info.module_members.get().is_none());
+
+    assert_eq!(info.global_slot_cache.len(), 500);
+    assert_eq!(info.global_slot_cache[499].get(), -1);
+    info
+      .module_members
+      .borrow_mut()
+      .insert(3, (Value::nil(), 7));
+    assert_eq!(info.module_members.get().map(|held| held.len()), Some(1));
+  }
+
   /// `obj_payload_offset()` measures where `Obj::Instance`'s payload
   /// starts; this checks a SECOND, independently-constructed
   /// `Obj::Instance` lands its `class`/`fields` at exactly
@@ -1070,6 +1087,65 @@ impl ObjFunction {
   }
 }
 
+/// Bookkeeping that few functions ever need. It takes the room of one
+/// pointer until it is first borrowed. Only the VM's own thread uses it.
+pub struct Rare<T>(std::cell::OnceCell<Box<RefCell<T>>>);
+
+impl<T: Default> Default for Rare<T> {
+  fn default() -> Self {
+    Rare(std::cell::OnceCell::new())
+  }
+}
+
+impl<T: Default> Rare<T> {
+  pub fn borrow(&self) -> std::cell::Ref<'_, T> {
+    self.0.get_or_init(Box::default).borrow()
+  }
+
+  pub fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
+    self.0.get_or_init(Box::default).borrow_mut()
+  }
+
+  /// Like `borrow`, or `None` if nothing has been borrowed yet, for a
+  /// caller that visits every function and must not allocate for each.
+  pub fn get(&self) -> Option<std::cell::Ref<'_, T>> {
+    self.0.get().map(|held| held.borrow())
+  }
+
+  pub fn get_mut(&mut self) -> Option<&mut T> {
+    self.0.get_mut().map(|held| held.get_mut())
+  }
+}
+
+/// The cells of `JitInfo::global_slot_cache`, one per instruction. They
+/// are made the first time something reads or writes one, so a function
+/// that never gets warm has none. They never move after that, since
+/// compiled code holds their address. A compiler thread can be the first
+/// to need them, which is why this is a `OnceLock`.
+pub struct SlotCache {
+  cells: std::sync::OnceLock<Box<[Cell<i64>]>>,
+  len: u32,
+}
+
+impl SlotCache {
+  pub fn new(len: usize) -> Self {
+    SlotCache {
+      cells: std::sync::OnceLock::new(),
+      len: len as u32,
+    }
+  }
+}
+
+impl std::ops::Deref for SlotCache {
+  type Target = [Cell<i64>];
+
+  fn deref(&self) -> &[Cell<i64>] {
+    self
+      .cells
+      .get_or_init(|| vec![Cell::new(-1i64); self.len as usize].into_boxed_slice())
+  }
+}
+
 /// Per-function tiering state consulted by both the interpreter (to
 /// decide when to compile, and whether a call/loop should route into
 /// already-compiled code) and the JIT compiler itself (see
@@ -1105,9 +1181,9 @@ pub struct JitInfo {
   /// call path on purpose; unlike `entry`, this is only ever
   /// consulted from `VM::maybe_osr`, itself only reached from a
   /// backward `Instr::Jmp` (cold relative to a call site in
-  /// call-dominated code), so the `RefCell`'s cost doesn't matter here
+  /// call-dominated code), so the cost of `Rare` doesn't matter here
   /// the way it does for `entry`.
-  pub osr_ids: RefCell<Option<FxHashMap<usize, i32>>>,
+  pub osr_ids: Rare<Option<FxHashMap<usize, i32>>>,
   /// Set once a compilation attempt has run and FAILED, or the
   /// function was found ineligible up front. Sticky: later warm call
   /// sites see this and stop trying, rather than re-attempting a doomed
@@ -1122,14 +1198,14 @@ pub struct JitInfo {
   /// compile job is built, both on the VM's thread, and those two can
   /// never overlap for one prototype: a deopt means compiled code is
   /// running, which means `entry` is set, which is exactly what stops a
-  /// compile from being enqueued. `RefCell` costs nothing here; deopting
-  /// is a cold path and the set is empty for almost every function.
-  pub deopt_sites: RefCell<rustc_hash::FxHashSet<usize>>,
+  /// compile from being enqueued. Deopting is a cold path and the set is
+  /// empty for almost every function.
+  pub deopt_sites: Rare<rustc_hash::FxHashSet<usize>>,
   /// Arithmetic sites where tier 2 bet on integers and lost: the result
   /// overflowed, left the range a double holds exactly, or was a zero
   /// the doubles would have signed. They are built on doubles from then
   /// on, and stay open to every other speculation.
-  pub int_misses: RefCell<rustc_hash::FxHashSet<usize>>,
+  pub int_misses: Rare<rustc_hash::FxHashSet<usize>>,
   /// How many times compiled code for this prototype has been thrown
   /// away after a deopt. Capped, so a function whose deopts come from
   /// something the next compilation can't avoid settles down instead of
@@ -1172,7 +1248,7 @@ pub struct JitInfo {
   /// per turn, so it has to keep turning for longer before compiling
   /// the whole function is worth it. Consulted only by the back-edge's
   /// own handler in `vm.rs`.
-  pub osr_counts: RefCell<FxHashMap<usize, (u32, u32)>>,
+  pub osr_counts: Rare<FxHashMap<usize, (u32, u32)>>,
   /// For an `Instr::Invoke` the interpreter has run on a module, or on a
   /// binding to one, whose member there is a class: the module, and the
   /// slot of that member in its namespace. Compiled code builds the class
@@ -1180,7 +1256,7 @@ pub struct JitInfo {
   /// and the slot still holds it. The modules are traced by the
   /// collector through the function, so a slot table compiled code
   /// checks against belongs to a module that is still alive.
-  pub module_members: RefCell<FxHashMap<usize, (Value, u32)>>,
+  pub module_members: Rare<FxHashMap<usize, (Value, u32)>>,
   /// True from the moment a compile job for this function is handed
   /// to the background compiler thread (see `VM::enqueue_or_ready`)
   /// until its result is drained (`VM::drain_jit_results`); prevents
@@ -1242,9 +1318,10 @@ pub struct JitInfo {
   /// non-moving: see `Heap::alloc_old`'s own docs); safe to bake as
   /// a compile-time-constant base pointer and index straight into with
   /// two Cranelift `load`s and a compare, no helper call at all on a
-  /// cache hit. Sized once, at construction, to this function's own
-  /// bytecode length, since every valid `ip` is already known then.
-  pub global_slot_cache: Box<[Cell<i64>]>,
+  /// cache hit. Its length is this function's own bytecode length, since
+  /// every valid `ip` is known at construction. The array itself is made
+  /// when it is first needed; see `SlotCache`.
+  pub global_slot_cache: SlotCache,
   /// How many registers past its frame's base compiled code for this
   /// function uses, when that is more than its own: the registers of
   /// calls built into it. A collection scans this far for a compiled
@@ -1256,7 +1333,7 @@ pub struct JitInfo {
   /// 2's code is installed. When tier 2's code is thrown away the
   /// function goes back to this rather than to the interpreter.
   pub baseline: Cell<Option<crate::jit::EntryFn>>,
-  pub baseline_osr_ids: RefCell<Option<FxHashMap<usize, i32>>>,
+  pub baseline_osr_ids: Rare<Option<FxHashMap<usize, i32>>>,
   /// Whether the tier-1 code records feedback and counts toward tier-up.
   /// Only the first tier-1 build of a function does; once tier 2 has
   /// declined it, tier 1 builds it again without either.
@@ -1271,6 +1348,12 @@ pub struct JitInfo {
   /// Where tier 2 stands for this function; one of the `TIER2_*`
   /// constants.
   pub tier2: Cell<u8>,
+  /// The last young closure of this prototype that a call ran
+  /// interpreted instead of entering its compiled code, and how many
+  /// times that same closure has been entered since: see
+  /// `VM::declines_young_entry`.
+  pub young_closure: Cell<u64>,
+  pub young_entries: Cell<u32>,
 }
 
 /// Tier 2 has not been asked for, or its code was thrown away and the
@@ -1290,23 +1373,23 @@ impl JitInfo {
       call_threshold: crate::jit::warmup::call_threshold(code_len),
       tier: Cell::new(0),
       baseline: Cell::new(None),
-      baseline_osr_ids: RefCell::new(None),
+      baseline_osr_ids: Rare::default(),
       profiling: Cell::new(false),
       tierup_count: Cell::new(0),
       tierup_threshold: crate::jit::warmup::tierup_threshold(code_len),
       tier2: Cell::new(TIER2_NONE),
       entry: Cell::new(None),
-      osr_ids: RefCell::new(None),
+      osr_ids: Rare::default(),
       ineligible: Cell::new(false),
-      deopt_sites: RefCell::new(rustc_hash::FxHashSet::default()),
-      int_misses: RefCell::new(rustc_hash::FxHashSet::default()),
+      deopt_sites: Rare::default(),
+      int_misses: Rare::default(),
       invalidations: Cell::new(0),
       field_speculation_off: Cell::new(false),
       site_speculation_off: Cell::new(false),
       overridden: Cell::new(false),
       elem_speculation_off: Cell::new(false),
-      osr_counts: RefCell::new(FxHashMap::default()),
-      module_members: RefCell::new(FxHashMap::default()),
+      osr_counts: Rare::default(),
+      module_members: Rare::default(),
       compiling: Cell::new(false),
       numeric_feedback: Cell::new(!0u64),
       list_feedback: Cell::new(!0u64),
@@ -1314,8 +1397,10 @@ impl JitInfo {
       int_list_feedback: Cell::new(!0u64),
       num_list_feedback: Cell::new(!0u64),
       feedback_samples: Cell::new(0),
-      global_slot_cache: vec![Cell::new(-1i64); code_len].into_boxed_slice(),
+      global_slot_cache: SlotCache::new(code_len),
       frame_registers: Cell::new(0),
+      young_closure: Cell::new(0),
+      young_entries: Cell::new(0),
     }
   }
 }
@@ -5007,7 +5092,8 @@ impl Heap {
 
   /// Deliberately `alloc_old`, not `alloc`: see `alloc_old`'s own
   /// docs on why a function prototype must never be young.
-  pub fn alloc_function(&mut self, f: ObjFunction) -> Value {
+  pub fn alloc_function(&mut self, mut f: ObjFunction) -> Value {
+    f.chunk.shrink();
     self.alloc_old(Obj::Func(Box::new(f)))
   }
 

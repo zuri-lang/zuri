@@ -1,0 +1,98 @@
+/**
+ * The two ways FTP writes times that the `date` module doesn't read or
+ * write on its own: the `YYYYMMDDHHMMSS` value of RFC 3659, which
+ * `MDTM`, `MFMT` and `MLSD` use, and the date column of `ls -l`. All
+ * the calendar arithmetic is `date`'s, in UTC.
+ */
+
+#! part of the ftp module
+
+import date
+
+# The seconds since the epoch of a date in UTC, or nil when the fields
+# don't make a date, as a damaged listing line can give.
+def utc(year, month, day, hour, minute, second) {
+  catch {
+    return date.Date(year, month, day, hour, minute, second).to_time()
+  } as error {
+    return nil
+  }
+}
+
+def _digits(text: string, from: number, count: number) {
+  var part = text[from, from + count]
+
+  return part.is_number() ? part.to_number() : nil
+}
+
+# Reads `YYYYMMDDHHMMSS`, with an optional fraction, as RFC 3659 writes
+# it. Returns nil for anything else. `date.parse_format()` is no use
+# here: it accepts fewer digits and text after them.
+def parse_timeval(text: string) {
+  var value = text.trim()
+
+  if value.length() < 14 or (value.length() > 14 and value[14] != '.') {
+    return nil
+  }
+
+  var year = _digits(value, 0, 4)
+  var month = _digits(value, 4, 2)
+  var day = _digits(value, 6, 2)
+  var hour = _digits(value, 8, 2)
+  var minute = _digits(value, 10, 2)
+  var second = _digits(value, 12, 2)
+
+  if year == nil or
+      month == nil or
+      day == nil or
+      hour == nil or
+      minute == nil or
+      second == nil {
+    return nil
+  }
+
+  # RFC 3659 allows a leap second, which `date` does not.
+  var leap = second == 60 ? 1 : 0
+  var seconds = utc(year, month, day, hour, minute, second - leap)
+
+  if seconds == nil {
+    return nil
+  }
+
+  seconds += leap
+
+  if value.length() > 15 {
+    var digits = ''
+
+    iter var at = 15; at < value.length() and value[at].is_number(); at++ {
+      digits += value[at]
+    }
+
+    if digits != '' {
+      seconds += ('0.' + digits).to_number()
+    }
+  }
+
+  return seconds
+}
+
+# Writes `YYYYMMDDHHMMSS`, with milliseconds when `precise` is set and
+# the time has a fraction.
+def format_timeval(seconds: number, precise: ?bool) {
+  var fractional = precise == true and seconds != seconds // 1
+
+  return date.from_time(seconds).format(fractional ? 'YmdHis.v' : 'YmdHis')
+}
+
+# The date column of `ls -l`: the time for anything from the last six
+# months, and the year for anything older or in the future.
+def format_ls(seconds: number, now: number) {
+  var stamp = date.from_time(seconds)
+  var head = '${stamp.format('M')} ${'${stamp.day}'.lpad(2, ' ')}'
+
+  if seconds > now or now - seconds > 182 * 86400 {
+    return '${head}  ${stamp.year}'
+  }
+
+  return '${head} ${stamp.format('H:i')}'
+}

@@ -16,8 +16,12 @@
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
+import os
 import ..ddl { DdlAdapter }
 import ..errors { QueryError }
+
+# How long, in seconds, to pause before asking for a lock again.
+var _LOCK_PAUSE = 0.1
 
 /**
  * Turns blueprints into PostgreSQL's statements.
@@ -154,8 +158,61 @@ class PostgresDdl < DdlAdapter {
   }
 
   /**
+   * PostgreSQL leaves the sequence of an identity or `serial` column
+   * where it is when a row is inserted with a value of its own, so this
+   * moves each sequence of the table past the largest value of its
+   * column.
+   *
+   * @param Connection connection
+   * @param string table
+   */
+  reset_identity(connection, table: string) {
+    var target = self.table_name(table)
+    var columns = connection.fetch_all(
+      'select attname as name, pg_get_serial_sequence(?, attname) as sequence ' +
+          'from pg_attribute where attrelid = ?::regclass and attnum > 0 ' +
+          'and not attisdropped order by attnum',
+      [target, target],
+    )
+
+    for column in columns {
+      if column.sequence == nil {
+        continue
+      }
+
+      var largest = connection.fetch_value(
+        'select max(${self.quote(column.name)}) from ${target}',
+        [],
+        nil,
+      )
+
+      if largest == nil {
+        continue
+      }
+
+      var state = connection.fetch_one(
+        'select last_value, is_called from ${column.sequence}',
+        [],
+      )
+      var used = state.is_called ? state.last_value : state.last_value - 1
+
+      if largest > used {
+        connection.fetch_value('select setval(?, ?, true)', [
+          column.sequence,
+          largest,
+        ], nil)
+      }
+    }
+  }
+
+  /**
    * Holds a session advisory lock keyed by `name` while `body` runs,
    * waiting for another session holding it to let go.
+   *
+   * The lock is requested without waiting, and again after a short pause
+   * until it is granted, because a wait inside one statement would fail
+   * with a read timeout once it lasted longer than the connection's
+   * timeout.
    *
    * @param Connection connection
    * @param string name
@@ -163,7 +220,11 @@ class PostgresDdl < DdlAdapter {
    * @returns any What `body` returned.
    */
   migration_lock(connection, name: string, body: function) {
-    connection.fetch_value('select pg_advisory_lock(hashtext(?))', [name], nil)
+    while !connection.fetch_value('select pg_try_advisory_lock(hashtext(?))', [
+      name,
+    ], false) {
+      os.sleep(_LOCK_PAUSE)
+    }
 
     var result
 

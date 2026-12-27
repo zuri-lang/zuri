@@ -1,0 +1,126 @@
+#!-- part of the http module
+
+/**
+ * @module http.oauth2.auth
+ *
+ * `BearerAuth`, credentials for an `HttpClient` that renew themselves.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import .errors { OAuthError }
+import .token { Token }
+
+/**
+ * A bearer token that renews itself, for the `auth` of an `HttpClient`
+ * or of a single request.
+ *
+ * Build one with `Client.bearer()`, which renews a signed-in user's
+ * token with its refresh token, or with `Client.credentials()`, which
+ * gets the application's own tokens with the client credentials grant.
+ *
+ * ```zuri,ignore
+ * var api = http.client('https://api.example.com', {
+ *   auth: provider.bearer(token, {
+ *     on_refresh: @(fresh) {
+ *       request.session().set('token', fresh.to_dict())
+ *     },
+ *   }),
+ * })
+ * ```
+ *
+ * A token that's about to expire is renewed before it's sent. A `401`
+ * gets one more attempt with a renewed token, since a token can be
+ * revoked or expire early. A renewal that the server refuses raises its
+ * `TokenError` from the request that needed it.
+ *
+ * @printable
+ */
+class BearerAuth {
+
+  var _token
+  var _renew
+  var _on_refresh
+  var _leeway = 30
+
+  /**
+   * @param ?Token token: the token to start with, or `nil` to get one
+   *    on the first request
+   * @param function(1) renew: called with the current token, and
+   *    returns a new one, or `nil` when it can't renew it
+   * @param ?dict options: `on_refresh`, a function called with each new
+   *    token, and `leeway`, how many seconds before its expiry a token
+   *    is renewed (default `30`)
+   */
+  @new(token, renew, options: ?dict) {
+    var settings = options == nil ? {} : options
+
+    self._token = is_dict(token) ? Token.from_dict(token) : token
+    self._renew = renew
+    self._on_refresh = settings.get('on_refresh', nil)
+    self._leeway = settings.get('leeway', 30)
+  }
+
+  /**
+   * The token that's sent, renewed first when it has expired or is
+   * about to.
+   *
+   * @returns Token
+   * @throws TokenError if the server refuses to renew it
+   */
+  token() {
+    if self._token == nil or self._token.is_expired(self._leeway) {
+      self._renew_now()
+    }
+
+    if self._token == nil {
+      raise OAuthError('there is no token to send')
+    }
+
+    return self._token
+  }
+
+  /**
+   * Adds the token to an outgoing request. `HttpClient` calls this.
+   *
+   * @param HttpRequest request
+   */
+  authorize(request) {
+    self.token().authorize(request)
+  }
+
+  /**
+   * Renews the token after a `401`, and returns whether there's a new
+   * one to try. `HttpClient` calls this.
+   *
+   * @param HttpResponse response
+   * @returns bool
+   */
+  retry(response) {
+    return self._renew_now()
+  }
+
+  _renew_now() {
+    var renewed = self._renew(self._token)
+
+    if renewed == nil {
+      return false
+    }
+
+    self._token = renewed
+
+    if self._on_refresh != nil {
+      self._on_refresh(renewed)
+    }
+
+    return true
+  }
+
+  to_string() {
+    return '<BearerAuth>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

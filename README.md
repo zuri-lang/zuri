@@ -12,13 +12,13 @@
 </p>
 
 <p align="center">
-  <a href="https://zuri-lang.github.io/zuri/">Website</a>
+  <a href="https://zurilang.org/">Website</a>
   &nbsp;&middot;&nbsp;
   <a href="#install">Install</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://zuri-lang.github.io/zuri/book">The Book</a>
+  <a href="https://zurilang.org/book/">The Book</a>
   &nbsp;&middot;&nbsp;
-  <a href="https://zuri-lang.github.io/zuri/reference">Standard Library</a>
+  <a href="https://zurilang.org/reference/">Standard Library</a>
   &nbsp;&middot;&nbsp;
   <a href="LICENSE">BSD 2-Clause</a>
 </p>
@@ -35,13 +35,13 @@ machines that don't have Zuri installed.
 On Linux and macOS:
 
 ```sh
-curl -fsSL https://zuri-lang.github.io/zuri/install.sh | sh
+curl -fsSL https://zurilang.org/install.sh | sh
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-powershell -c "irm https://zuri-lang.github.io/zuri/install.ps1 | iex"
+powershell -c "irm https://zurilang.org/install.ps1 | iex"
 ```
 
 Prebuilt releases are available for Linux and macOS on x86-64 and ARM,
@@ -128,7 +128,7 @@ support for vendoring, so you don't need any other tools for that either.
 | **Mail** | `mail` (SMTP, IMAP and POP3 clients and servers) |
 | **Networking** | `net` (TCP, UDP, TLS, DTLS, addresses, polling), `rpc` (JSON-RPC 2.0) |
 | **Data** | `sql` (SQLite, PostgreSQL, MySQL, MariaDB), `json`, `yaml`, `toml`, `csv`, `struct`, `base64`, `convert` |
-| **Validation and types** | `validate`, `types`, `enum` |
+| **Validation and types** | `validate`, `types`, `enum`, `semver` |
 | **Security** | `crypto`, `hash`, `bcrypt`, `jwt`, `uuid` |
 | **System** | `os`, `env`, `io`, `args`, `log`, `stat`, `date` (with IANA time zones) |
 | **Concurrency** | `isolate` (OS threads with separate heaps and message passing) |
@@ -247,16 +247,16 @@ this.
 
 ## Documentation
 
-- [**The Zuri Programming Language**](https://zuri-lang.github.io/zuri/book)
+- [**The Zuri Programming Language**](https://zurilang.org/book/)
   is the main guide. It starts with installation and goes all the way to
   publishing packages, and its appendices cover the keywords, the
   operators and every method of the built-in types.
-- [**The Zuri Standard Library**](https://zuri-lang.github.io/zuri/reference)
+- [**The Zuri Standard Library**](https://zurilang.org/reference/)
   is the API reference for every module. It's generated from the doc
   comments in the library source, so it always matches the code.
 
 Both live in [`docs/`](docs) and are published on the
-[website](https://zuri-lang.github.io/zuri/). To build and browse them
+[website](https://zurilang.org/). To build and browse them
 locally, you need `cargo`:
 
 ```console
@@ -307,6 +307,7 @@ Done:
 - [x] **Bundles** for running programs on machines without Zuri, as a
       directory, an archive or a single executable.
 - [x] **An ORM** for saving and loading models.
+- [x] **OAuth 2** in the standard library, for signing in with other services.
 
 Planned, roughly in order of priority:
 
@@ -314,7 +315,6 @@ Planned, roughly in order of priority:
 - [ ] **A public package registry** at pub.zurilang.org.
 - [ ] **A debugger** with breakpoints and stepping, for editors that support DAP.
 - [ ] **A profiler** for finding where a program spends its time and memory.
-- [ ] **OAuth 2** in the standard library, for signing in with other services.
 - [ ] **Telemetry**: exporting traces and metrics over OpenTelemetry.
 - [ ] **Job scheduling** for running tasks at set times or intervals.
 - [ ] **A GitHub Action** for installing Zuri in CI workflows.

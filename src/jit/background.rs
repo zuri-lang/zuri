@@ -280,6 +280,35 @@ fn spawn_workers(
   threads
 }
 
+/// Takes the next job, waiting for one if the queue is empty. `None` once
+/// nothing can send any more.
+///
+/// The queue is unlocked again before this returns, since holding it
+/// through a compile would leave the pool with one worker. A poisoned lock
+/// means another worker panicked while taking a job, which says nothing
+/// about the jobs still queued, so the queue is used anyway.
+///
+/// A compile needs many megabytes for a moment, and the allocator returns
+/// what a thread has freed only while that thread keeps allocating. So a
+/// worker gives its free memory back before it waits.
+fn next_job(jobs: &Mutex<Receiver<CompileJob>>) -> Option<CompileJob> {
+  let queue = || {
+    jobs
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+  };
+
+  // A statement of its own, so the lock is released before the memory is
+  // returned.
+  let ready = queue().try_recv();
+  if let Ok(job) = ready {
+    return Some(job);
+  }
+
+  crate::memory::return_free_memory();
+  queue().recv().ok()
+}
+
 fn compiler_loop(
   jobs: Arc<Mutex<Receiver<CompileJob>>>,
   result_tx: Sender<CompileResult>,
@@ -291,19 +320,8 @@ fn compiler_loop(
     if shutdown.load(Ordering::Relaxed) {
       return;
     }
-    // Scoped so the queue lock is released before this worker starts
-    // compiling; holding it across `compile_function` would collapse
-    // the pool back down to one worker. A poisoned lock means another
-    // worker panicked mid-dequeue, which says nothing about this job,
-    // so take the queue anyway.
-    let job = {
-      let job_rx = jobs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-      match job_rx.recv() {
-        Ok(job) => job,
-        Err(_) => return,
-      }
+    let Some(job) = next_job(&jobs) else {
+      return;
     };
 
     // Re-checked here, not just at the top of the loop: a worker parks

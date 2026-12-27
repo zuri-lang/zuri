@@ -179,6 +179,13 @@ fn build_regex(pattern: &str, modifiers: &str) -> Result<(Regex, bool), String> 
   // modifier table) only controls whether \d/\w/\s become Unicode-
   // property-aware instead of ASCII-only.
   builder.utf(true);
+  // SAFETY: the subject is always a Zuri string, which is valid UTF-8, and
+  // `char_offset_to_byte` and `find_all_captures` only start a search at the
+  // beginning of a character. Without this, PCRE2 checks the whole subject
+  // before each match, so finding every match takes quadratic time.
+  unsafe {
+    builder.disable_utf_check();
+  }
 
   let mut inline_flags = String::new();
   let mut anchored = false;
@@ -255,6 +262,10 @@ fn find_all_captures(
   let mut last_match_end: Option<usize> = None;
 
   while pos <= subject.len() {
+    if is_inside_char(subject, pos) {
+      return Err("a match of \\C ended in the middle of a character".to_string());
+    }
+
     let mut locs = re.capture_locations();
     let found = re
       .captures_read_at(&mut locs, subject, pos)
@@ -268,13 +279,13 @@ fn find_all_captures(
       break;
     }
     if m.start() == m.end() && Some(m.end()) == last_match_end {
-      pos = m.end() + 1;
+      pos = next_char(subject, m.end());
       continue;
     }
 
     last_match_end = Some(m.end());
     pos = if m.end() == m.start() {
-      m.end() + 1
+      next_char(subject, m.end())
     } else {
       m.end()
     };
@@ -282,6 +293,23 @@ fn find_all_captures(
   }
 
   Ok(out)
+}
+
+/// The start of the character after the one at `pos`, or an offset past the
+/// end of `subject`.
+fn next_char(subject: &[u8], pos: usize) -> usize {
+  let mut next = pos + 1;
+
+  while is_inside_char(subject, next) {
+    next += 1;
+  }
+
+  next
+}
+
+/// Whether `pos` is between two bytes of the same character.
+fn is_inside_char(subject: &[u8], pos: usize) -> bool {
+  subject.get(pos).is_some_and(|byte| byte & 0xC0 == 0x80)
 }
 
 /// Safe: every offset handed out by this file's regex helpers comes

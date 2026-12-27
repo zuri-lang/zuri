@@ -82,7 +82,7 @@ use std::cell::Cell;
 
 use crate::vm::chunk::InvokeCacheCell;
 use crate::vm::object::{
-  ListStorage, NativeFunction, ObjClosure, ObjFunction, UpvalueDescriptor, UpvalueState,
+  Heap, ListStorage, NativeFunction, ObjClosure, ObjFunction, UpvalueDescriptor, UpvalueState,
   write_barrier,
 };
 use crate::vm::value::Value;
@@ -547,7 +547,7 @@ binary_slow!(
   "&",
   "@and",
   |x: i64, y: i64| x & y,
-  |x, y| &x & &y
+  |x, y| Ok(&x & &y)
 );
 binary_slow!(
   zuri_jit_bitor_slow,
@@ -555,7 +555,7 @@ binary_slow!(
   "|",
   "@or",
   |x: i64, y: i64| x | y,
-  |x, y| &x | &y
+  |x, y| Ok(&x | &y)
 );
 binary_slow!(
   zuri_jit_bitxor_slow,
@@ -563,7 +563,7 @@ binary_slow!(
   "^",
   "@xor",
   |x: i64, y: i64| x ^ y,
-  |x, y| &x ^ &y
+  |x, y| Ok(&x ^ &y)
 );
 binary_slow!(
   zuri_jit_bitshl,
@@ -571,11 +571,7 @@ binary_slow!(
   "<<",
   "@lshift",
   |x: i64, y: i64| x.checked_shl(y as u32).unwrap_or(0),
-  |x: num_bigint::BigInt, y: num_bigint::BigInt| {
-    use num_traits::ToPrimitive;
-    use std::ops::Shl;
-    x.shl(y.to_i64().unwrap_or(0))
-  }
+  crate::vm::value::big_shl
 );
 binary_slow!(
   zuri_jit_bitshr,
@@ -583,11 +579,7 @@ binary_slow!(
   ">>",
   "@rshift",
   |x: i64, y: i64| x.checked_shr(y as u32).unwrap_or(0),
-  |x: num_bigint::BigInt, y: num_bigint::BigInt| {
-    use num_traits::ToPrimitive;
-    use std::ops::Shr;
-    x.shr(y.to_i64().unwrap_or(0))
-  }
+  crate::vm::value::big_shr
 );
 binary_slow!(
   zuri_jit_bitushr,
@@ -595,11 +587,7 @@ binary_slow!(
   ">>>",
   "@urshift",
   |x: i64, y: i64| (x as u32).checked_shr(y as u32).unwrap_or(0) as i64,
-  |x: num_bigint::BigInt, y: num_bigint::BigInt| {
-    use num_traits::ToPrimitive;
-    use std::ops::Shr;
-    x.shr(y.to_i64().unwrap_or(0))
-  }
+  crate::vm::value::big_ushr
 );
 
 macro_rules! compare_slow {
@@ -1257,14 +1245,16 @@ pub unsafe extern "C-unwind" fn zuri_jit_call_prepare(
   if !callee.is_closure() || !vm.jit_depth_ok() {
     return 0;
   }
-  // Must happen before `closure`/`proto` are derived: `closure_out`'s
-  // write below becomes the callee's own `closure_param`; a plain
-  // Cranelift SSA value the compiled callee reuses for its whole
-  // invocation, never reloaded from anywhere GC-scannable; so this
-  // closure must never be free to move for as long as that compiled
-  // call might still be running. See
-  // `VM::ensure_stable_for_compiled_entry`'s own docs.
-  let callee = vm.ensure_stable_for_compiled_entry(callee);
+  // `closure_out`'s write below becomes the callee's own
+  // `closure_param`; a plain Cranelift SSA value the compiled callee
+  // reuses for its whole invocation, never reloaded from anywhere
+  // GC-scannable; so this closure must never be free to move for as
+  // long as that compiled call might still be running. A young one goes
+  // the general way, where `VM::declines_young_entry` decides whether
+  // it is worth relocating or runs interpreted.
+  if Heap::is_young(callee.as_obj()) {
+    return 0;
+  }
   let closure = callee.as_closure();
   let proto = closure.function.as_func();
   let Some(entry) = proto.jit.entry.get() else {
@@ -1337,9 +1327,10 @@ pub unsafe extern "C-unwind" fn zuri_jit_invoke_prepare(
   if !method.is_closure() {
     return 0;
   }
-  // See `zuri_jit_call_prepare`'s identical call for why this must
-  // happen before `closure`/`proto` are derived.
-  let method = vm.ensure_stable_for_compiled_entry(method);
+  // See `zuri_jit_call_prepare`'s identical check.
+  if Heap::is_young(method.as_obj()) {
+    return 0;
+  }
 
   let closure = method.as_closure();
   let proto = closure.function.as_func();
@@ -1347,12 +1338,10 @@ pub unsafe extern "C-unwind" fn zuri_jit_invoke_prepare(
     return 0;
   };
 
-  // Populated only AFTER stabilization, and with the stabilized bits.
-  // `ensure_stable_for_compiled_entry` promotes a young closure by pinning
-  // it and running a real minor collection, which relocates it; a cell
-  // written before that call keeps the pre-move address, and the cell is
-  // not a GC root, so nothing ever updates it. Every later hit would then
-  // hand generated code a dangling closure pointer.
+  // Only ever holds an old closure, since a young one returned above.
+  // The cell is not a GC root, so a young closure's address would go
+  // stale at the next minor collection, and every later hit would hand
+  // generated code a dangling closure pointer.
   if let Some(c) = cell
     && !was_cached
   {

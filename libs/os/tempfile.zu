@@ -8,6 +8,12 @@
  * guarantee as the Unix `mkstemp()` family, so two callers running at
  * the same time can never get the same path.
  *
+ * On Unix, as with `mkstemp()` and `mkdtemp()`, only the owner can use
+ * what they create: a file has mode `600` and a directory `700`, so
+ * other users of a shared folder such as `/tmp` can't read what's
+ * written there. On Windows, they take the permissions of the folder
+ * they're created in, and `temp_dir()` is in the user's own profile.
+ *
  * @copyright 2021, Richard Ore and Zuri contributors
  */
 
@@ -24,46 +30,49 @@ def temp_dir() {
 }
 
 /**
- * Atomically creates a new, empty file with a unique name in
- * `temp_dir()`, and returns its path. The file is created, and then
- * closed, only to reserve the name, without a race between checking
- * whether the name is taken and creating the file. This function only
- * returns the path, so open it with `file()` to read or write it.
+ * Atomically creates a new, empty file with a unique name in _folder_,
+ * or in `temp_dir()` by default, and returns its path. The file is
+ * created, and then closed, only to reserve the name, without a race
+ * between checking whether the name is taken and creating the file.
+ * This function only returns the path, so open it with `file()` to read
+ * or write it.
  *
  * @note You're responsible for deleting the file, with
  *    `file(path).delete()`, once you don't need it. Temporary files
  *    aren't cleaned up automatically.
  * @param ?string prefix: defaults to `''`.
  * @param ?string suffix: defaults to `''`.
+ * @param ?string folder: an existing folder, `temp_dir()` by default.
  * @returns string
  * @raises Error if a unique name couldn't be found, or the file
  *    couldn't be created.
  */
-def create_temp_file(prefix: ?string, suffix: ?string) {
+def create_temp_file(prefix: ?string, suffix: ?string, folder: ?string) {
   if prefix == nil {
     prefix = ''
   }
   if suffix == nil {
     suffix = ''
   }
-  return _os.create_temp_file(prefix, suffix)
+  return _os.create_temp_file(prefix, suffix, folder == nil ? '' : folder)
 }
 
 /**
  * Atomically creates a new, empty directory with a unique name in
- * `temp_dir()`, and returns its path.
+ * _folder_, or in `temp_dir()` by default, and returns its path.
  *
  * @note You're responsible for removing the directory, with
  *    `os.remove_dir(path, true)`, once you don't need it. Temporary
  *    directories aren't cleaned up automatically.
  * @param ?string prefix: defaults to `''`.
+ * @param ?string folder: an existing folder, `temp_dir()` by default.
  * @returns string
  * @raises Error if a unique name couldn't be found, or the directory
  *    couldn't be created.
  */
-def create_temp_dir(prefix: ?string) {
+def create_temp_dir(prefix: ?string, folder: ?string) {
   if prefix == nil {
     prefix = ''
   }
-  return _os.create_temp_dir(prefix)
+  return _os.create_temp_dir(prefix, folder == nil ? '' : folder)
 }

@@ -2,10 +2,10 @@
 
 import os
 import test { * }
+import zuri.package.manifest
 
 import ..config
 import ..fsx
-import ..manifest
 import ..paths
 
 # A scratch directory of this run's own, outside any checkout.
@@ -97,7 +97,7 @@ describe('the default registry', @{
   })
 
   it('reads an alias only the project defines', @{
-    var found = manifest.parse(
+    var found = manifest.parse_manifest(
       '[project]\nname = "app"\nversion = "1.0.0"\n\n' +
           '[registries]\ninternal = "https://internal.test"\n',
     )
@@ -108,7 +108,7 @@ describe('the default registry', @{
   })
 
   it('never overrides a default the project names', @{
-    var found = manifest.parse(
+    var found = manifest.parse_manifest(
       '[project]\nname = "app"\nversion = "1.0.0"\n\n' +
           '[registries]\ndefault = "https://project.test"\n',
     )

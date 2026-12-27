@@ -21,8 +21,8 @@
 import json
 import os
 import toml
+import zuri.package.archive
 
-import .archive
 import .errors { CommandError }
 import .fsx
 

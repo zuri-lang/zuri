@@ -1,0 +1,912 @@
+/**
+ * @module connection
+ *
+ * The connection protocol of RFC 4254: channels, the streams that one
+ * SSH connection carries side by side, and the requests that go with
+ * them.
+ *
+ * A program reads and writes a `Channel` as it would a socket. Reading
+ * one channel moves the whole connection along, so data for other
+ * channels is kept for them as it arrives, and a write that has used up
+ * what the other side said it can take waits until it says it can take
+ * more.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import .errors { ChannelError, ConnectionClosed, ProtocolError }
+import .wire { Reader, Writer }
+
+/**
+ * The message numbers of the connection protocol.
+ *
+ * @type dict
+ */
+var MESSAGES = {
+  global_request: 80,
+  request_success: 81,
+  request_failure: 82,
+  channel_open: 90,
+  open_confirmation: 91,
+  open_failure: 92,
+  window_adjust: 93,
+  data: 94,
+  extended_data: 95,
+  eof: 96,
+  close: 97,
+  channel_request: 98,
+  channel_success: 99,
+  channel_failure: 100,
+}
+
+/**
+ * The reason codes of `CHANNEL_OPEN_FAILURE`.
+ *
+ * @type dict
+ */
+var OPEN_FAILURES = {
+  administratively_prohibited: 1,
+  connect_failed: 2,
+  unknown_channel_type: 3,
+  resource_shortage: 4,
+}
+
+# How much a channel takes before the other side has to wait, and the
+# largest packet it takes, as OpenSSH sets them.
+var WINDOW = 2097152
+var MAX_PACKET = 32768
+
+/**
+ * One channel of a connection.
+ *
+ * @printable
+ */
+class Channel {
+
+  /**
+   * @param Connection connection
+   * @param number id: this end's number for the channel.
+   * @param string type: `session`, `direct-tcpip` and so on.
+   */
+  @new(connection, id: number, type: string) {
+    self.connection = connection
+    self.id = id
+    self.type = type
+    self.remote_id = nil
+    self.remote_window = 0
+    self.remote_max_packet = MAX_PACKET
+    self.local_window = WINDOW
+    self.open = false
+    self.eof_received = false
+    self.eof_sent = false
+    self.closed = false
+    self.close_sent = false
+    self.exit_status = nil
+    self.exit_signal = nil
+    self.state = {}
+    self._stdout = bytes(0)
+    self._stderr = bytes(0)
+    self._consumed = 0
+    self._replies = []
+    self._on_request = nil
+  }
+
+  /**
+   * Sets what handles requests the other side makes on the channel:
+   * called with the channel, the request's name, whether a reply is
+   * wanted and a `Reader` over the rest. Returning `true` succeeds.
+   *
+   * @param function(4) handler
+   * @returns Channel itself.
+   */
+  on_request(handler) {
+    self._on_request = handler
+
+    return self
+  }
+
+  /**
+   * @internal
+   */
+  handle_request(name: string, want_reply: bool, reader) {
+    if name == 'exit-status' {
+      self.exit_status = reader.uint32()
+
+      return true
+    }
+
+    if name == 'exit-signal' {
+      var signal = reader.text()
+      var dumped = reader.boolean()
+
+      self.exit_signal = { signal, core_dumped: dumped, message: reader.text() }
+
+      return true
+    }
+
+    if self._on_request != nil {
+      var handler = self._on_request
+
+      return handler(self, name, want_reply, reader) == true
+    }
+
+    return false
+  }
+
+  /**
+   * @internal
+   */
+  deliver(data: bytes, extended: bool) {
+    if data.length() > self.local_window {
+      raise ProtocolError('the other side sent more than the channel\'s window', 2)
+    }
+
+    self.local_window -= data.length()
+
+    if extended {
+      self._stderr.extend(data)
+    } else {
+      self._stdout.extend(data)
+    }
+  }
+
+  /**
+   * @internal
+   */
+  push_reply(ok: bool) {
+    self._replies.append(ok)
+  }
+
+  # Opens the window again once half of it has been read, so the other
+  # side never waits for the whole of it to drain.
+  _consume(count: number) {
+    self._consumed += count
+
+    if self._consumed >= WINDOW / 2 and !self.closed {
+      self.connection.send(Writer().byte(MESSAGES.window_adjust).uint32(self.remote_id).uint32(self._consumed).to_bytes())
+      self.local_window += self._consumed
+      self._consumed = 0
+    }
+  }
+
+  /**
+   * Reads up to `length` bytes of the channel's data, waiting for some
+   * to arrive.
+   *
+   * @param ?number length: as much as is waiting when not given.
+   * @returns bytes empty once the other side has sent EOF and everything
+   *    before it has been read.
+   */
+  read(length: ?number) {
+    while self._stdout.is_empty() and !self.eof_received and !self.closed {
+      self.connection.pump()
+    }
+
+    return self._take(false, length)
+  }
+
+  /**
+   * Reads up to `length` bytes of the channel's other stream, the
+   * standard error of a command.
+   *
+   * @param ?number length
+   * @returns bytes empty at the end.
+   */
+  read_stderr(length: ?number) {
+    while self._stderr.is_empty() and !self.eof_received and !self.closed {
+      self.connection.pump()
+    }
+
+    return self._take(true, length)
+  }
+
+  _take(stderr: bool, length: ?number) {
+    var source = stderr ? self._stderr : self._stdout
+    var count = length == nil or length > source.length() ? source.length() : length
+    var out = source[0, count]
+
+    if stderr {
+      self._stderr = source[count, source.length()]
+    } else {
+      self._stdout = source[count, source.length()]
+    }
+
+    if count > 0 {
+      self._consume(count)
+    }
+
+    return out
+  }
+
+  /**
+   * Takes whatever has arrived on one of the channel's streams, without
+   * waiting for more.
+   *
+   * @param bool stderr: the standard error stream rather than output.
+   * @returns bytes
+   */
+  take_available(stderr: bool) {
+    return self._take(stderr, nil)
+  }
+
+  /**
+   * The first `length` bytes waiting, left in place.
+   *
+   * @param number length
+   * @returns bytes
+   */
+  peek(length: number) {
+    var count = length > self._stdout.length() ? self._stdout.length() : length
+
+    return self._stdout[0, count]
+  }
+
+  /**
+   * Reads everything until the other side sends EOF or closes.
+   *
+   * @returns bytes
+   */
+  read_all() {
+    var out = bytes(0)
+
+    while true {
+      var piece = self.read(nil)
+
+      if piece.is_empty() {
+        return out
+      }
+
+      out.extend(piece)
+    }
+  }
+
+  /**
+   * Data waiting to be read, without waiting for more.
+   *
+   * @returns number
+   */
+  available() {
+    return self._stdout.length()
+  }
+
+  /**
+   * Whether data or the end of the channel can be read without waiting.
+   *
+   * @returns bool
+   */
+  is_readable() {
+    return !self._stdout.is_empty() or !self._stderr.is_empty() or self.eof_received or self.closed
+  }
+
+  /**
+   * Sends data on the channel, waiting while the other side can take no
+   * more.
+   *
+   * @param {bytes|string} data
+   * @returns Channel itself.
+   * @throws ChannelError if the channel has closed.
+   */
+  write(data) {
+    return self._write(is_string(data) ? data.to_bytes() : data, nil)
+  }
+
+  /**
+   * Sends data on the channel's other stream, standard error.
+   *
+   * @param {bytes|string} data
+   * @returns Channel itself.
+   */
+  write_stderr(data) {
+    return self._write(is_string(data) ? data.to_bytes() : data, 1)
+  }
+
+  /**
+   * The same as `write()`, for code written for sockets.
+   *
+   * @param {bytes|string} data
+   * @returns Channel itself.
+   */
+  write_all(data) {
+    return self.write(data)
+  }
+
+  _write(data: bytes, extended: ?number) {
+    var at = 0
+
+    while at < data.length() {
+      if self.eof_sent or self.close_sent or self.closed {
+        raise ChannelError('the channel is closed for writing', nil)
+      }
+
+      while self.remote_window == 0 and !self.closed {
+        self.connection.pump()
+      }
+
+      if self.closed {
+        raise ChannelError('the other side closed the channel', nil)
+      }
+
+      var size = data.length() - at
+
+      size = size > self.remote_window ? self.remote_window : size
+      size = size > self.remote_max_packet - 64 ? self.remote_max_packet - 64 : size
+
+      var message = Writer().byte(extended == nil ? MESSAGES.data : MESSAGES.extended_data).uint32(self.remote_id)
+
+      if extended != nil {
+        message.uint32(extended)
+      }
+
+      message.string(data[at, at + size])
+      self.connection.send(message.to_bytes())
+      self.remote_window -= size
+      at += size
+    }
+
+    return self
+  }
+
+  /**
+   * Does nothing. A channel has nothing buffered on this side, and
+   * this keeps it usable where a socket is expected.
+   *
+   * @returns Channel itself.
+   */
+  flush() {
+    return self
+  }
+
+  /**
+   * Makes a request on the channel, such as `exec` or `pty-req`.
+   *
+   * @param string name
+   * @param ?bytes data: the request's own fields, already encoded.
+   * @param ?bool want_reply: `true` by default.
+   * @returns bool whether the other side agreed; always `true` when no
+   *    reply was asked for.
+   */
+  request(name: string, data: ?bytes, want_reply: ?bool) {
+    var reply = want_reply != false
+    var message = Writer().byte(MESSAGES.channel_request).uint32(self.remote_id).string(name).boolean(reply)
+
+    if data != nil {
+      message.raw(data)
+    }
+
+    self.connection.send(message.to_bytes())
+
+    if !reply {
+      return true
+    }
+
+    while self._replies.is_empty() {
+      if self.closed {
+        return false
+      }
+
+      self.connection.pump()
+    }
+
+    return self._replies.remove_at(0)
+  }
+
+  /**
+   * Tells the other side nothing more will be sent.
+   *
+   * @returns Channel itself.
+   */
+  send_eof() {
+    if !self.eof_sent and !self.close_sent and !self.closed {
+      self.eof_sent = true
+      self.connection.send(Writer().byte(MESSAGES.eof).uint32(self.remote_id).to_bytes())
+    }
+
+    return self
+  }
+
+  /**
+   * Ends a session the way a server does when its command finishes: the
+   * exit status, then EOF, then close, without waiting for the client.
+   *
+   * @param number status
+   * @returns Channel itself.
+   */
+  exit(status: number) {
+    if !self.close_sent and !self.closed {
+      self.request('exit-status', Writer().uint32(status).to_bytes(), false)
+      self.send_eof()
+      self.close_quietly()
+    }
+
+    return self
+  }
+
+  /**
+   * Closes the channel without waiting for the other side to close its
+   * end, for a loop that keeps reading the connection anyway.
+   *
+   * @returns Channel itself.
+   */
+  close_quietly() {
+    if !self.close_sent and self.remote_id != nil and !self.closed {
+      self.close_sent = true
+
+      catch {
+        self.connection.send(Writer().byte(MESSAGES.close).uint32(self.remote_id).to_bytes())
+      } as error {
+        self.closed = true
+      }
+    }
+
+    return self
+  }
+
+  /**
+   * Closes the channel, and waits for the other side to close its end.
+   *
+   * @returns Channel itself.
+   */
+  close() {
+    if !self.close_sent and self.remote_id != nil {
+      self.close_sent = true
+
+      catch {
+        self.connection.send(Writer().byte(MESSAGES.close).uint32(self.remote_id).to_bytes())
+      } as error {
+        self.closed = true
+      }
+    }
+
+    while !self.closed {
+      catch {
+        self.connection.pump()
+      } as error {
+        self.closed = true
+      }
+    }
+
+    self.connection.forget(self)
+
+    return self
+  }
+
+  /**
+   * Waits until the other side closes the channel, and returns the
+   * command's exit status, when it sent one.
+   *
+   * @returns ?number
+   */
+  wait() {
+    while !self.closed {
+      self.connection.pump()
+    }
+
+    return self.exit_status
+  }
+
+  to_string() {
+    return '<Channel ${self.id} ${self.type}${self.closed ? ' closed' : ''}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * The channels of one connection, over its transport.
+ *
+ * @printable
+ */
+class Connection {
+
+  /**
+   * @param Transport transport
+   */
+  @new(transport) {
+    self.transport = transport
+    self._channels = {}
+    self._next_id = 0
+    self._global_replies = []
+    self._on_open = nil
+    self._on_global = nil
+    self._closed = false
+  }
+
+  /**
+   * Sets what handles a channel the other side opens: called with the
+   * connection, the channel type, a new `Channel` and a `Reader` over
+   * the type's own fields. Returning `true` accepts it; returning a dict
+   * of `reason` and `message` refuses.
+   *
+   * @param function(4) handler
+   * @returns Connection itself.
+   */
+  on_open(handler) {
+    self._on_open = handler
+
+    return self
+  }
+
+  /**
+   * Sets what handles a global request from the other side: called with
+   * the request's name, whether a reply is wanted and a `Reader`.
+   * Returning `true`, or bytes for the reply's body, succeeds.
+   *
+   * @param function(3) handler
+   * @returns Connection itself.
+   */
+  on_global_request(handler) {
+    self._on_global = handler
+
+    return self
+  }
+
+  /**
+   * @internal
+   */
+  send(payload: bytes) {
+    self.transport.send(payload)
+  }
+
+  /**
+   * @internal
+   */
+  forget(channel) {
+    if self._channels.contains(channel.id) and self._channels[channel.id] == channel {
+      self._channels.remove(channel.id)
+    }
+  }
+
+  _new_channel(type: string) {
+    while self._channels.contains(self._next_id) {
+      self._next_id = (self._next_id + 1) % 4294967296
+    }
+
+    var channel = Channel(self, self._next_id, type)
+
+    self._channels[channel.id] = channel
+    self._next_id = (self._next_id + 1) % 4294967296
+
+    return channel
+  }
+
+  /**
+   * Opens a channel and waits for the other side to accept it.
+   *
+   * @param string type
+   * @param ?bytes data: the type's own fields, already encoded.
+   * @returns Channel
+   * @throws ChannelError if the other side refuses.
+   */
+  open_channel(type: string, data: ?bytes) {
+    var channel = self._new_channel(type)
+    var message = Writer().byte(MESSAGES.channel_open).string(type).uint32(channel.id).uint32(WINDOW).uint32(MAX_PACKET)
+
+    if data != nil {
+      message.raw(data)
+    }
+
+    self.send(message.to_bytes())
+
+    while !channel.open and !channel.closed {
+      self.pump()
+    }
+
+    if !channel.open {
+      self._channels.remove(channel.id)
+
+      raise ChannelError(channel.state.get('failure', 'the other side refused the channel'), channel.state.get('reason', nil))
+    }
+
+    return channel
+  }
+
+  /**
+   * Sends a global request.
+   *
+   * @param string name
+   * @param ?bytes data
+   * @param ?bool want_reply
+   * @returns {bool|bytes} `false` if refused; when a reply was wanted
+   *    and given, the reply's body, which may be empty.
+   */
+  global_request(name: string, data: ?bytes, want_reply: ?bool) {
+    var reply = want_reply != false
+    var message = Writer().byte(MESSAGES.global_request).string(name).boolean(reply)
+
+    if data != nil {
+      message.raw(data)
+    }
+
+    self.send(message.to_bytes())
+
+    if !reply {
+      return true
+    }
+
+    while self._global_replies.is_empty() {
+      self.pump()
+    }
+
+    return self._global_replies.remove_at(0)
+  }
+
+  /**
+   * Reads one message and acts on it. Everything that waits does so by
+   * calling this.
+   *
+   * @returns Connection itself.
+   * @throws ConnectionClosed when the connection ends.
+   */
+  pump() {
+    if self._closed {
+      raise ConnectionClosed('the connection is closed', 10)
+    }
+
+    var payload = nil
+
+    catch {
+      payload = self.transport.receive()
+    } as error {
+      self._closed = true
+
+      for id in self._channels.keys() {
+        self._channels[id].closed = true
+      }
+
+      raise error
+    }
+
+    self.dispatch(payload)
+
+    return self
+  }
+
+  /**
+   * Acts on one message of the connection protocol.
+   *
+   * @param bytes payload
+   * @returns bool whether the message belonged to this layer.
+   */
+  dispatch(payload: bytes) {
+    var type = payload[0]
+    var reader = Reader(payload, 1)
+
+    if type == MESSAGES.global_request {
+      self._handle_global(reader)
+
+      return true
+    }
+
+    if type == MESSAGES.request_success {
+      self._global_replies.append(reader.rest())
+
+      return true
+    }
+
+    if type == MESSAGES.request_failure {
+      self._global_replies.append(false)
+
+      return true
+    }
+
+    if type == MESSAGES.channel_open {
+      self._handle_open(reader)
+
+      return true
+    }
+
+    if type < MESSAGES.open_confirmation or type > MESSAGES.channel_failure {
+      return false
+    }
+
+    var id = reader.uint32()
+
+    if !self._channels.contains(id) {
+      raise ProtocolError('a message for channel ${id}, which is not open', 2)
+    }
+
+    var channel = self._channels[id]
+
+    if type == MESSAGES.open_confirmation {
+      channel.remote_id = reader.uint32()
+      channel.remote_window = reader.uint32()
+      channel.remote_max_packet = reader.uint32()
+      channel.open = true
+    } else if type == MESSAGES.open_failure {
+      channel.state.reason = reader.uint32()
+      channel.state.failure = reader.text()
+      channel.closed = true
+    } else if type == MESSAGES.window_adjust {
+      channel.remote_window += reader.uint32()
+
+      if channel.remote_window > 4294967295 {
+        raise ProtocolError('a window larger than 2^32 - 1', 2)
+      }
+    } else if type == MESSAGES.data {
+      channel.deliver(reader.string(), false)
+
+      var hook = channel.state.get('on_data', nil)
+
+      if hook != nil {
+        hook(channel)
+      }
+    } else if type == MESSAGES.extended_data {
+      reader.uint32()
+      channel.deliver(reader.string(), true)
+    } else if type == MESSAGES.eof {
+      channel.eof_received = true
+
+      var hook = channel.state.get('on_eof', nil)
+
+      if hook != nil {
+        hook(channel)
+      }
+    } else if type == MESSAGES.close {
+      channel.eof_received = true
+
+      if !channel.close_sent {
+        channel.close_sent = true
+        self.send(Writer().byte(MESSAGES.close).uint32(channel.remote_id).to_bytes())
+      }
+
+      channel.closed = true
+
+      # Both ends have closed, so the number is free again.
+      self._channels.remove(channel.id)
+
+      var hook = channel.state.get('on_close', nil)
+
+      if hook != nil {
+        hook(channel)
+      }
+    } else if type == MESSAGES.channel_request {
+      var name = reader.text()
+      var want_reply = reader.boolean()
+      var ok = false
+
+      catch {
+        ok = channel.handle_request(name, want_reply, reader)
+      } as error {
+        ok = false
+      }
+
+      if want_reply and !channel.close_sent {
+        self.send(Writer().byte(ok ? MESSAGES.channel_success : MESSAGES.channel_failure).uint32(channel.remote_id).to_bytes())
+      }
+    } else if type == MESSAGES.channel_success {
+      channel.push_reply(true)
+    } else if type == MESSAGES.channel_failure {
+      channel.push_reply(false)
+    }
+
+    return true
+  }
+
+  _handle_global(reader) {
+    var name = reader.text()
+    var want_reply = reader.boolean()
+    var answer = false
+
+    if self._on_global != nil {
+      var handler = self._on_global
+
+      catch {
+        answer = handler(name, want_reply, reader)
+      } as error {
+        answer = false
+      }
+    }
+
+    if !want_reply {
+      return
+    }
+
+    if answer == false or answer == nil {
+      self.send(bytes([MESSAGES.request_failure]))
+    } else {
+      var reply = bytes([MESSAGES.request_success])
+
+      if is_bytes(answer) {
+        reply.extend(answer)
+      }
+
+      self.send(reply)
+    }
+  }
+
+  _handle_open(reader) {
+    var type = reader.text()
+    var sender = reader.uint32()
+    var window = reader.uint32()
+    var max_packet = reader.uint32()
+    var channel = self._new_channel(type)
+
+    channel.remote_id = sender
+    channel.remote_window = window
+    channel.remote_max_packet = max_packet
+
+    var verdict = { reason: OPEN_FAILURES.unknown_channel_type, message: 'unknown channel type ${type}' }
+
+    if self._on_open != nil {
+      var handler = self._on_open
+
+      catch {
+        verdict = handler(self, type, channel, reader)
+      } as error {
+        verdict = { reason: OPEN_FAILURES.connect_failed, message: error.message }
+      }
+    }
+
+    if verdict == true {
+      channel.open = true
+      self.send(
+        Writer()
+            .byte(MESSAGES.open_confirmation)
+            .uint32(sender)
+            .uint32(channel.id)
+            .uint32(WINDOW)
+            .uint32(MAX_PACKET)
+            .to_bytes(),
+      )
+
+      var ready = channel.state.get('on_confirmed', nil)
+
+      if ready != nil {
+        ready(channel)
+      }
+
+      return
+    }
+
+    self._channels.remove(channel.id)
+
+    var refusal = is_dict(verdict) ? verdict : { reason: OPEN_FAILURES.administratively_prohibited, message: 'refused' }
+
+    self.send(
+      Writer()
+          .byte(MESSAGES.open_failure)
+          .uint32(sender)
+          .uint32(refusal.get('reason', OPEN_FAILURES.administratively_prohibited))
+          .string(refusal.get('message', 'refused'))
+          .string('')
+          .to_bytes(),
+    )
+  }
+
+  /**
+   * The channels open now.
+   *
+   * @returns list
+   */
+  channels() {
+    return self._channels.values()
+  }
+
+  /**
+   * Whether the connection has ended.
+   *
+   * @returns bool
+   */
+  is_closed() {
+    return self._closed or self.transport.is_closed()
+  }
+
+  /**
+   * @internal
+   */
+  mark_closed() {
+    self._closed = true
+  }
+
+  to_string() {
+    return '<Connection ${self._channels.length()} channels>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

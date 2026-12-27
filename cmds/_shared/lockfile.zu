@@ -29,10 +29,10 @@
  */
 
 import toml
+import zuri.package.names
 
 import .errors { UsageError }
 import .fsx
-import .names
 
 /** The format this module reads and writes. */
 var FORMAT = 1

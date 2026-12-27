@@ -1,0 +1,254 @@
+/**
+ * @module errors
+ *
+ * Every error the `ftp` module raises, with one base class.
+ *
+ * `FtpError` is the base class, for FTP, FTPS, SFTP and SCP alike.
+ * `RemoteError` and its subclasses are the server refusing something,
+ * and they're the same classes whichever protocol was used, so a
+ * program that catches `NotFound` handles a missing file on an FTP
+ * server and on an SFTP server with the same code. The reply code or
+ * status the server sent is kept on the error as well.
+ *
+ * Errors from the SSH connection underneath SFTP and SCP, such as a host
+ * key that doesn't match, are raised as the `ssh` module's own errors,
+ * since they're about the connection and not about files.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+/**
+ * Base class for every error this module raises.
+ *
+ * @printable
+ */
+class FtpError < Error {
+  to_string() {
+    return '<${self.class_name()}: ${self.message}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+
+  /**
+   * The name of the error's class, for messages.
+   *
+   * @returns string
+   */
+  class_name() {
+    return 'FtpError'
+  }
+}
+
+/**
+ * The connection closed while a conversation was still going on, or a
+ * command was issued on one that had already closed. An FTP server
+ * that replies 421, which means it's shutting the connection down,
+ * raises this too.
+ *
+ * @printable
+ */
+class ConnectionClosed < FtpError {
+  class_name() {
+    return 'ConnectionClosed'
+  }
+}
+
+/**
+ * The server said something the protocol doesn't allow: a reply that
+ * isn't a reply, a packet of the wrong length, a line longer than any
+ * server should send.
+ *
+ * @printable
+ */
+class ProtocolError < FtpError {
+  class_name() {
+    return 'ProtocolError'
+  }
+}
+
+/**
+ * The server didn't accept the credentials, or the client refused to
+ * send a password over a connection that isn't encrypted.
+ *
+ * @printable
+ */
+class AuthenticationError < FtpError {
+  class_name() {
+    return 'AuthenticationError'
+  }
+}
+
+/**
+ * A command was used where it doesn't make sense, such as a transfer on
+ * a connection that hasn't logged in, or one started while another is
+ * still running.
+ *
+ * @printable
+ */
+class StateError < FtpError {
+  class_name() {
+    return 'StateError'
+  }
+}
+
+/**
+ * A data transfer failed partway through: the data connection broke,
+ * or the server reported that the transfer didn't complete.
+ *
+ * `transferred` is the number of bytes that got through, which is
+ * where a download or upload with `resume: true` carries on from.
+ *
+ * @printable
+ */
+class TransferError < FtpError {
+
+  /**
+   * The bytes moved before the failure.
+   * @type number
+   */
+  var transferred
+
+  /**
+   * @param string message
+   * @param number transferred
+   */
+  @new(message: string, transferred: number) {
+    parent(message)
+    self.transferred = transferred
+  }
+
+  class_name() {
+    return 'TransferError'
+  }
+}
+
+/**
+ * The server refused a request.
+ *
+ * `code` is the FTP reply code and `status` the SFTP status code;
+ * whichever doesn't apply is `nil`. `path` is the remote path the
+ * request was about, when there was one. `transient` is `true` when
+ * the server said the failure is temporary, as FTP's 4xx replies do,
+ * so trying again later can succeed.
+ *
+ * @printable
+ */
+class RemoteError < FtpError {
+
+  /**
+   * The FTP reply code, or `nil` for SFTP.
+   * @type ?number
+   */
+  var code
+
+  /**
+   * The SFTP status code, or `nil` for FTP.
+   * @type ?number
+   */
+  var status
+
+  /**
+   * The remote path the request was about.
+   * @type ?string
+   */
+  var path
+
+  /**
+   * Whether the server called the failure temporary.
+   * @type bool
+   */
+  var transient
+
+  /**
+   * @param string message
+   * @param ?dict details: `code`, `status`, `path` and `transient`.
+   */
+  @new(message: string, details: ?dict) {
+    parent(message)
+
+    var given = details == nil ? {} : details
+
+    self.code = given.get('code', nil)
+    self.status = given.get('status', nil)
+    self.path = given.get('path', nil)
+    self.transient = given.get('transient', false)
+  }
+
+  class_name() {
+    return 'RemoteError'
+  }
+}
+
+/**
+ * The file or directory doesn't exist.
+ *
+ * FTP uses reply 550 both for this and for a request the server
+ * refuses, so an FTP server's 550 arrives as a plain `RemoteError`.
+ * SFTP says which it is, and its missing files arrive as this.
+ *
+ * @printable
+ */
+class NotFound < RemoteError {
+  class_name() {
+    return 'NotFound'
+  }
+}
+
+/**
+ * The account isn't allowed to do this.
+ *
+ * @printable
+ */
+class PermissionDenied < RemoteError {
+  class_name() {
+    return 'PermissionDenied'
+  }
+}
+
+/**
+ * Something with that name already exists.
+ *
+ * @printable
+ */
+class AlreadyExists < RemoteError {
+  class_name() {
+    return 'AlreadyExists'
+  }
+}
+
+/**
+ * A directory can't be removed while it has entries in it.
+ *
+ * @printable
+ */
+class DirectoryNotEmpty < RemoteError {
+  class_name() {
+    return 'DirectoryNotEmpty'
+  }
+}
+
+/**
+ * The account or the disk has no room left.
+ *
+ * @printable
+ */
+class QuotaExceeded < RemoteError {
+  class_name() {
+    return 'QuotaExceeded'
+  }
+}
+
+/**
+ * The server doesn't implement the command or extension this needs.
+ *
+ * @printable
+ */
+class NotSupported < RemoteError {
+  class_name() {
+    return 'NotSupported'
+  }
+}

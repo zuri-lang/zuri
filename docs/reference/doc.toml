@@ -17,7 +17,7 @@ output = "../../target/reference/html"
 # next generator run would overwrite the file it pointed at. The doc
 # block in `libs/` is what anyone should be editing.
 [site]
-url = "https://zuri-lang.github.io/zuri/reference/"
+url = "https://zurilang.org/reference/"
 repository = "https://github.com/zuri-lang/zuri"
 logo = "../site/zuri-butterfly.svg"
 favicon = "../site/zuri-butterfly.svg"
@@ -48,7 +48,7 @@ modules = ["html", "markdown", "wire", "url", "mime", "colors"]
 [[reference.groups]]
 title = "Data Formats"
 description = "Reading and writing the formats other programs speak."
-modules = ["json", "yaml", "toml", "csv", "base64", "struct"]
+modules = ["json", "yaml", "toml", "csv", "base64", "struct", "semver"]
 
 [[reference.groups]]
 title = "Numbers and Collections"
@@ -106,6 +106,11 @@ description = "Messages, the three protocols that move them, and the servers at 
 modules = ["mail"]
 
 [[reference.groups]]
+title = "Remote Access and File Transfer"
+description = "Logging in to other machines, running commands and tunnels there, and moving files to and from them."
+modules = ["ssh", "ftp"]
+
+[[reference.groups]]
 title = "Interoperability"
 description = "Calling C and Rust libraries, being called back by them, and linking static ones."
 modules = ["ffi"]
@@ -117,5 +122,5 @@ modules = ["types", "enum", "convert"]
 
 [[reference.groups]]
 title = "Metaprogramming"
-description = "Lexing, parsing and compiling Zuri source, and reflecting on live functions, classes and modules."
+description = "Lexing, parsing and compiling Zuri source, reflecting on live functions, classes and modules, and the rules for packages."
 modules = ["zuri"]

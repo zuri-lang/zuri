@@ -1,0 +1,183 @@
+/**
+ * @module pipe
+ *
+ * Windows named pipes, from the client's side: a stream to a server
+ * that listens on a name such as `\\.\pipe\openssh-ssh-agent`.
+ *
+ * A named pipe is how many Windows services take local connections,
+ * where a Unix service would listen on a Unix socket. OpenSSH's agent
+ * for Windows is one, and Docker Desktop's engine is another. Like a
+ * Unix socket, a pipe never touches the network, and Windows decides
+ * who may open it.
+ *
+ * ```zuri,ignore
+ * import net
+ *
+ * var agent = net.PipeStream().connect('\\\\.\\pipe\\openssh-ssh-agent', nil)
+ *
+ * agent.write_all(request)
+ * echo agent.read(4)
+ * agent.close()
+ * ```
+ *
+ * A `PipeStream` reads and writes as a `TcpStream` or `UnixStream`
+ * does, so code written for a socket works with it. Reads and writes
+ * wait until they are done: a pipe cannot be given to a `Poller`.
+ *
+ * Only Windows has these pipes. Elsewhere, `connect()` raises an error
+ * that says so, and `is_supported()` returns false.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import os
+
+# What Windows reports when every instance of a pipe is serving another
+# client: ERROR_PIPE_BUSY.
+var _BUSY = 'os error 231'
+
+/**
+ * Whether named pipes work on this machine: true on Windows, and false
+ * everywhere else.
+ *
+ * @returns bool
+ */
+def is_supported() {
+  return os.platform == 'windows'
+}
+
+/**
+ * A connection to a Windows named pipe.
+ *
+ * @printable
+ */
+class PipeStream {
+
+  @new() {
+    /**
+     * The pipe's name, once connected.
+     * @type ?string
+     */
+    self.path = nil
+    self._handle = nil
+  }
+
+  /**
+   * Connects to the pipe named `path`, which has the form
+   * `\\.\pipe\name`, or `\\server\pipe\name` for a pipe on another
+   * machine.
+   *
+   * A pipe whose instances are all serving other clients is tried
+   * again until `timeout` runs out.
+   *
+   * @param string path
+   * @param ?number timeout: milliseconds to keep trying a busy pipe,
+   *    5000 by default.
+   * @returns PipeStream itself.
+   * @throws Error if the pipe does not exist, stays busy, or this is
+   *    not Windows.
+   */
+  connect(path: string, timeout: ?number) {
+    if !is_supported() {
+      raise Error(
+        'named pipes are only available on Windows, and this is ${os.platform}',
+      )
+    }
+
+    var limit = timeout == nil ? 5000 : timeout
+    var waited = 0
+
+    while true {
+      catch {
+        var handle = file(path, 'rb+')
+
+        handle.open()
+        self._handle = handle
+        self.path = path
+
+        return self
+      } as error {
+        if !error.message.contains(_BUSY) or waited >= limit {
+          raise Error('cannot connect to ${path}: ${error.message}')
+        }
+      }
+
+      os.sleep(0.05)
+      waited += 50
+    }
+  }
+
+  _open() {
+    if self._handle == nil {
+      raise Error('the pipe is not connected')
+    }
+
+    return self._handle
+  }
+
+  /**
+   * Reads up to `length` bytes, waiting until at least one arrives.
+   *
+   * @param number length
+   * @returns bytes empty once the server has closed its end.
+   */
+  read(length: number) {
+    return self._open().read(length)
+  }
+
+  /**
+   * Writes `data`, all of it, before returning.
+   *
+   * @param {bytes|string} data
+   * @returns PipeStream itself.
+   */
+  write_all(data) {
+    self._open().write(data)
+
+    return self
+  }
+
+  /**
+   * Writes `data`. A pipe takes all of it, as `write_all()` does.
+   *
+   * @param {bytes|string} data
+   * @returns number the number of bytes written.
+   */
+  write(data) {
+    self._open().write(data)
+
+    return is_string(data) ? data.to_bytes().length() : data.length()
+  }
+
+  /**
+   * Whether the pipe is connected.
+   *
+   * @returns bool
+   */
+  is_connected() {
+    return self._handle != nil
+  }
+
+  /**
+   * Closes the connection.
+   */
+  close() {
+    if self._handle != nil {
+      catch {
+        self._handle.close()
+      } as error {
+        # Closed by the server already.
+      }
+
+      self._handle = nil
+    }
+  }
+
+  to_string() {
+    return '<PipeStream ${self.path or 'not connected'}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

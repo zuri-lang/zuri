@@ -31,8 +31,8 @@ import http.errors as http_errors
 import json
 import os
 import url
+import zuri.package.archive
 
-import .archive
 import .errors { CommandError }
 import .fsx
 import .paths
@@ -592,6 +592,7 @@ class Registry {
   owners(name: string) {
     var answer = self._json('GET', '/api/v1/packages/${name}/owners', {
       doing: 'listing the owners of ${name}',
+      auth: 'optional',
     })
 
     return answer.get('owners', [])

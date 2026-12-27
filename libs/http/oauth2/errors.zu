@@ -1,0 +1,123 @@
+#!-- part of the http module
+
+/**
+ * @module http.oauth2.errors
+ *
+ * The errors that `http.oauth2` raises. They all inherit from
+ * `OAuthError`, which inherits from `HttpError`, and each carries the
+ * error code and description from the OAuth response that caused it,
+ * when there was one.
+ *
+ * A description comes from the server, so it's for your logs. Show a
+ * visitor something of your own.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import ..errors { HttpError }
+
+/**
+ * The base of every error this module raises. It also covers a client
+ * that's set up wrongly, such as one without a `client_id`.
+ *
+ * @printable
+ */
+class OAuthError < HttpError {
+
+  /**
+   * The OAuth error code, such as `'invalid_grant'` or
+   * `'access_denied'`, or `nil` when the error didn't come from one.
+   * @type ?string
+   */
+  var error
+
+  /**
+   * The `error_description` the server sent, or `nil`.
+   * @type ?string
+   */
+  var description
+
+  /**
+   * The `error_uri` the server sent, or `nil`.
+   * @type ?string
+   */
+  var uri
+
+  /**
+   * @param string message
+   * @param ?string error
+   * @param ?string description
+   * @param ?string uri
+   */
+  @new(message, error, description, uri) {
+    parent(message)
+    self.error = error
+    self.description = description
+    self.uri = uri
+  }
+
+  to_string() {
+    return '<${typeof(self)}: ${self.message}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * Raised by `Client.callback()` when the provider sends the visitor
+ * back with an error instead of a code. The most common is
+ * `access_denied`, when the visitor declined.
+ *
+ * @printable
+ */
+class AuthorizationError < OAuthError {}
+
+/**
+ * Raised by `Client.callback()` for a callback that doesn't belong to a
+ * sign-in this server started: one without a `state`, with a `state`
+ * that's unknown, used or expired, with one that another client
+ * started, with an `iss` that names another server, or without a
+ * `code`.
+ *
+ * @printable
+ */
+class CallbackError < OAuthError {}
+
+/**
+ * Raised when an endpoint refuses a request or answers with something
+ * that isn't a valid response, such as `invalid_grant` for a code that
+ * was already used or a refresh token that was revoked.
+ *
+ * @printable
+ */
+class TokenError < OAuthError {
+
+  /**
+   * The HTTP status of the response, or `nil` when the error was found
+   * in a successful one.
+   * @type ?number
+   */
+  var status
+
+  /**
+   * @param string message
+   * @param ?string error
+   * @param ?string description
+   * @param ?string uri
+   * @param ?number status
+   */
+  @new(message, error, description, uri, status) {
+    parent(message, error, description, uri)
+    self.status = status
+  }
+}
+
+/**
+ * Raised when an OpenID Connect ID token fails a check: its signature,
+ * its issuer, its audience, its times or its `nonce`.
+ *
+ * @printable
+ */
+class IdTokenError < OAuthError {}

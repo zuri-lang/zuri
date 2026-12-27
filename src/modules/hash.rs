@@ -56,11 +56,24 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
   vec![
     ("id", native(vm, "id", 1, false, id_fn)),
     ("hash", native(vm, "hash", 2, false, hash_fn)),
+    ("blake2b", native(vm, "blake2b", 2, false, blake2b_fn)),
     ("fnv1", native(vm, "fnv1", 1, false, fnv1_fn)),
     ("fnv1_64", native(vm, "fnv1_64", 1, false, fnv1_64_fn)),
     ("fnv1a", native(vm, "fnv1a", 1, false, fnv1a_fn)),
     ("fnv1a_64", native(vm, "fnv1a_64", 1, false, fnv1a_64_fn)),
     ("gost", native(vm, "gost", 1, false, gost_fn)),
+    (
+      "hasher_new",
+      native(vm, "hasher_new", 1, false, hasher_new_fn),
+    ),
+    (
+      "hasher_update",
+      native(vm, "hasher_update", 2, false, hasher_update_fn),
+    ),
+    (
+      "hasher_finish",
+      native(vm, "hasher_finish", 1, false, hasher_finish_fn),
+    ),
   ]
 }
 
@@ -231,6 +244,119 @@ fn hash_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
   let algorithm = ctx.args[0].as_str().to_lowercase();
   let data = data_bytes(ctx.args[1])?;
   let out = digest_bytes(&algorithm, &data)?;
+  Ok(ctx.heap().alloc_bytes(out))
+}
+
+/// `_hash.blake2b(data, size)`: a BLAKE2b digest of 1 to 64 bytes. The size is
+/// part of the hash, so a shorter one is not the start of a longer one.
+fn blake2b_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
+  use blake2::digest::{Update, VariableOutput};
+
+  enforce_arg_count!(ctx, 2);
+  enforce_arg_type!(ctx, 1, ArgType::Number);
+
+  let data = data_bytes(ctx.args[0])?;
+  let size = ctx.args[1].as_number();
+
+  if size.fract() != 0.0 || !(1.0..=64.0).contains(&size) {
+    return Err("blake2b512(): the size must be a whole number from 1 to 64".to_string());
+  }
+
+  let mut digest = vec![0u8; size as usize];
+  let mut hasher = blake2::Blake2bVar::new(digest.len()).map_err(|e| e.to_string())?;
+
+  hasher.update(&data);
+  hasher
+    .finalize_variable(&mut digest)
+    .map_err(|e| e.to_string())?;
+
+  Ok(ctx.heap().alloc_bytes(digest))
+}
+
+pub const HASHER_NAME: &str = "zuri::hash::hasher";
+
+/// The algorithms a `Hasher` can compute a piece at a time: the ones
+/// `digest_bytes` handles whose crates implement `DynDigest`.
+fn new_hasher(algorithm: &str) -> Option<Box<dyn digest::DynDigest + Send>> {
+  use blake2::{Blake2b512, Blake2s256};
+  use md4::Md4;
+  use md5::Md5;
+  use ripemd::Ripemd160;
+  use sha1::Sha1;
+  use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
+  use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
+  use sm3::Sm3;
+  use whirlpool::Whirlpool;
+
+  Some(match algorithm {
+    "md4" => Box::new(Md4::new()),
+    "md5" => Box::new(Md5::new()),
+    "sha" | "sha1" => Box::new(Sha1::new()),
+    "sha224" => Box::new(Sha224::new()),
+    "sha256" => Box::new(Sha256::new()),
+    "sha384" => Box::new(Sha384::new()),
+    "sha512" => Box::new(Sha512::new()),
+    "sha512-224" => Box::new(Sha512_224::new()),
+    "sha512-256" => Box::new(Sha512_256::new()),
+    "sha3-224" => Box::new(Sha3_224::new()),
+    "sha3-256" => Box::new(Sha3_256::new()),
+    "sha3-384" => Box::new(Sha3_384::new()),
+    "sha3-512" => Box::new(Sha3_512::new()),
+    "ripemd160" => Box::new(Ripemd160::new()),
+    "whirlpool" => Box::new(Whirlpool::new()),
+    "blake2s256" => Box::new(Blake2s256::new()),
+    "blake2b512" => Box::new(Blake2b512::new()),
+    "sm3" => Box::new(Sm3::new()),
+    _ => return None,
+  })
+}
+
+/// `hasher_new(algorithm)`: an empty digest to feed with
+/// `hasher_update`.
+fn hasher_new_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_arg_count!(ctx, 1);
+  enforce_arg_type!(ctx, 0, ArgType::String);
+
+  let algorithm = ctx.args[0].as_str().to_lowercase();
+
+  match new_hasher(&algorithm) {
+    Some(hasher) => Ok(ctx.heap().alloc_ptr(HASHER_NAME, hasher)),
+    None => Err(format!(
+      "Hasher(): '{}' cannot be computed in pieces",
+      algorithm
+    )),
+  }
+}
+
+/// `hasher_update(hasher, data)`: adds data to the digest.
+fn hasher_update_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_arg_count!(ctx, 2);
+  enforce_arg_type!(ctx, 0, ArgType::PtrOf(HASHER_NAME));
+
+  let data = data_bytes(ctx.args[1])?;
+  let mut ptr = ctx.args[0].as_ptr_cell().borrow_mut();
+  let hasher = ptr
+    .downcast_mut::<Box<dyn digest::DynDigest + Send>>()
+    .unwrap();
+  hasher.update(&data);
+
+  Ok(Value::nil())
+}
+
+/// `hasher_finish(hasher)`: the digest of everything added so far. The
+/// hasher starts again empty afterwards.
+fn hasher_finish_fn(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_arg_count!(ctx, 1);
+  enforce_arg_type!(ctx, 0, ArgType::PtrOf(HASHER_NAME));
+
+  let out = {
+    let mut ptr = ctx.args[0].as_ptr_cell().borrow_mut();
+    let hasher = ptr
+      .downcast_mut::<Box<dyn digest::DynDigest + Send>>()
+      .unwrap();
+    hasher.finalize_reset().to_vec()
+  };
+
   Ok(ctx.heap().alloc_bytes(out))
 }
 

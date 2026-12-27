@@ -14,8 +14,8 @@
  */
 
 import os
+import zuri.package.archive
 
-import .._shared.archive
 import .._shared.fsx
 
 /**

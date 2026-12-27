@@ -1,0 +1,54 @@
+/**
+ * A deflate stream decoded as it arrives, in pieces, the way a protocol
+ * that compresses a connection (FTP's MODE Z, SSH's zlib) receives it.
+ */
+
+import compress.zlib
+import compress.deflate
+
+var encoder = zlib.ZlibEncoder(6)
+var decoder = zlib.ZlibDecoder(bytes(0))
+var sent = ''
+var received = ''
+
+iter var index = 0; index < 50; index++ {
+  var piece = 'line ${index} of a stream that keeps arriving\n'
+
+  sent += piece
+  encoder.write(piece)
+
+  var compressed = encoder.flush()
+
+  # Fed a byte at a time for some pieces, so a flush point never has to
+  # line up with a read.
+  if index % 7 == 0 {
+    iter var at = 0; at < compressed.length(); at++ {
+      received += decoder.feed(compressed[at, at + 1]).to_string()
+    }
+  } else {
+    received += decoder.feed(compressed).to_string()
+  }
+}
+
+echo 'zlib stream: ${received == sent} ${received.length()}'
+
+var raw_encoder = deflate.DeflateEncoder(9)
+var raw_decoder = deflate.DeflateDecoder(bytes(0))
+
+raw_encoder.write('raw deflate, as MODE Z ships it')
+echo 'raw deflate: ${raw_decoder.feed(raw_encoder.flush()).to_string()}'
+
+var bomb = zlib.ZlibEncoder(9)
+
+bomb.write('x' * 100000)
+
+var limited = zlib.ZlibDecoder(bytes(0))
+var stopped = false
+
+catch {
+  limited.feed(bomb.flush(), 32768)
+} as error {
+  stopped = error.message.contains('more than 32768')
+}
+
+echo 'limit enforced: ${stopped}'

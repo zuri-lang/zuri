@@ -1,0 +1,298 @@
+/**
+ * @module errors
+ *
+ * Every error the `ssh` module raises, with one base class.
+ *
+ * An SSH peer that ends a connection sends a reason code with its
+ * `DISCONNECT` message, and an error that comes from one keeps the code
+ * as `reason`, so a program can tell a host key it refused from a
+ * server that is shutting down.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+/**
+ * The reason codes of RFC 4253's `DISCONNECT` message, by name.
+ *
+ * @type dict
+ */
+var REASONS = {
+  host_not_allowed_to_connect: 1,
+  protocol_error: 2,
+  key_exchange_failed: 3,
+  reserved: 4,
+  mac_error: 5,
+  compression_error: 6,
+  service_not_available: 7,
+  protocol_version_not_supported: 8,
+  host_key_not_verifiable: 9,
+  connection_lost: 10,
+  by_application: 11,
+  too_many_connections: 12,
+  auth_cancelled_by_user: 13,
+  no_more_auth_methods_available: 14,
+  illegal_user_name: 15,
+}
+
+/**
+ * Base class for every error this module raises.
+ *
+ * @printable
+ */
+class SshError < Error {
+
+  /**
+   * @param string message
+   * @param ?number reason: a `DISCONNECT` reason code, when there is
+   *    one.
+   */
+  @new(message: string, reason: ?number) {
+    parent(message)
+    self.reason = reason
+  }
+
+  /**
+   * The name of the error's class, for messages.
+   *
+   * @returns string
+   */
+  class_name() {
+    return 'SshError'
+  }
+
+  to_string() {
+    return '<${self.class_name()}: ${self.message}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * The connection ended, or the peer disconnected with a reason.
+ *
+ * @printable
+ */
+class ConnectionClosed < SshError {
+  class_name() {
+    return 'ConnectionClosed'
+  }
+}
+
+/**
+ * The peer broke the protocol: a malformed packet, a message where
+ * another was required, a bad message authentication code.
+ *
+ * @printable
+ */
+class ProtocolError < SshError {
+  class_name() {
+    return 'ProtocolError'
+  }
+}
+
+/**
+ * The two sides found no algorithm in common for some part of the key
+ * exchange, or the exchange itself failed.
+ *
+ * @printable
+ */
+class KeyExchangeError < SshError {
+  class_name() {
+    return 'KeyExchangeError'
+  }
+}
+
+/**
+ * The server's host key was not the one expected, or no known key
+ * could vouch for it.
+ *
+ * @printable
+ */
+class HostKeyError < SshError {
+
+  /**
+   * @param string message
+   * @param ?any key: the `PublicKey` the server offered.
+   */
+  @new(message: string, key) {
+    parent(message, 9)
+    self.key = key
+  }
+
+  class_name() {
+    return 'HostKeyError'
+  }
+}
+
+/**
+ * The client has no record of the server's host key, and wasn't told to
+ * accept a new one.
+ *
+ * @printable
+ */
+class UnknownHostKey < HostKeyError {
+  class_name() {
+    return 'UnknownHostKey'
+  }
+}
+
+/**
+ * The server's host key differs from the one recorded for it. This is
+ * what a server impersonating another looks like, and also what a
+ * server whose key was replaced looks like, so the old record has to be
+ * removed before the client will connect.
+ *
+ * @printable
+ */
+class HostKeyMismatch < HostKeyError {
+  class_name() {
+    return 'HostKeyMismatch'
+  }
+}
+
+/**
+ * The server's host key is marked `@revoked` in `known_hosts`.
+ *
+ * @printable
+ */
+class RevokedHostKey < HostKeyError {
+  class_name() {
+    return 'RevokedHostKey'
+  }
+}
+
+/**
+ * No authentication method the client tried was accepted.
+ *
+ * @printable
+ */
+class AuthenticationError < SshError {
+
+  /**
+   * @param string message
+   * @param ?list methods: what the server would still accept.
+   */
+  @new(message: string, methods: ?list) {
+    parent(message, 14)
+    self.methods = methods or []
+  }
+
+  class_name() {
+    return 'AuthenticationError'
+  }
+}
+
+/**
+ * A channel could not be opened, or a request on one was refused.
+ *
+ * @printable
+ */
+class ChannelError < SshError {
+
+  /**
+   * @param string message
+   * @param ?number reason: the reason code of `CHANNEL_OPEN_FAILURE`.
+   */
+  @new(message: string, reason: ?number) {
+    parent(message, reason)
+  }
+
+  class_name() {
+    return 'ChannelError'
+  }
+}
+
+/**
+ * A key or a file of keys could not be read, or a passphrase was
+ * wrong. The two subclasses say which.
+ *
+ * @printable
+ */
+class KeyLoadError < SshError {
+  class_name() {
+    return 'KeyLoadError'
+  }
+}
+
+/**
+ * A key is in a format this module doesn't read, or is damaged.
+ *
+ * @printable
+ */
+class KeyFormatError < KeyLoadError {
+  class_name() {
+    return 'KeyFormatError'
+  }
+}
+
+/**
+ * A key is encrypted and no passphrase was given, or the passphrase is
+ * wrong.
+ *
+ * @printable
+ */
+class PassphraseError < KeyLoadError {
+  class_name() {
+    return 'PassphraseError'
+  }
+}
+
+/**
+ * An SSH agent couldn't be reached, or refused a request.
+ *
+ * @printable
+ */
+class AgentError < SshError {
+  class_name() {
+    return 'AgentError'
+  }
+}
+
+/**
+ * The other side ended the connection with a `DISCONNECT` message.
+ * `reason` holds its reason code, and `description` its text.
+ *
+ * @printable
+ */
+class DisconnectError < ConnectionClosed {
+
+  /**
+   * @param string message
+   * @param number reason
+   * @param string description: what the other side said.
+   */
+  @new(message: string, reason: number, description: string) {
+    parent(message, reason)
+    self.description = description
+  }
+
+  class_name() {
+    return 'DisconnectError'
+  }
+}
+
+/**
+ * A command run with `check: true` exited with a status other than 0.
+ * `result` is its `ExecResult`, with what it printed.
+ *
+ * @printable
+ */
+class CommandFailed < SshError {
+
+  /**
+   * @param string message
+   * @param any result: the command's `ExecResult`.
+   */
+  @new(message: string, result) {
+    parent(message, nil)
+    self.result = result
+  }
+
+  class_name() {
+    return 'CommandFailed'
+  }
+}

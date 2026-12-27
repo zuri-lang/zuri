@@ -61,6 +61,23 @@ echo yaml.parse('name: zuri\ntags:\n  - fast\n  - small')
 Anchors, aliases, tags, documents with several parts and block scalars are
 all supported.
 
+`parse_with_lines()` also returns the line of each value, so that you can
+point to a mistake in a file:
+
+```zuri
+import yaml
+
+var found = yaml.parse_with_lines('name: zuri\ntags:\n  - fast\n  - small')
+
+echo found.value.tags[1]
+echo found.line_of(['tags', 1])
+```
+
+```console
+small
+4
+```
+
 ### `toml`
 
 ```zuri
@@ -157,6 +174,21 @@ one
 
 The DOM supports traversal, changes and serialization, so you can use this
 one module for scraping, as a template backend or to sanitize HTML.
+
+Pass `{ xml: true }` to read an XML document into the same tree, with names
+kept as written, namespaces resolved and errors raised as `XmlError`:
+
+```zuri
+import html
+
+var pom = html.parse('<project><artifactId>tools</artifactId></project>', { xml: true })
+
+echo pom.query_selector('artifactId').text_content()
+```
+
+```console
+tools
+```
 
 ### `wire`
 
@@ -308,7 +340,27 @@ require.
 
 ### `crypto`
 
-RSA signatures and HKDF key derivation.
+Encryption, signatures, key exchange and key derivation, with functions for
+AES, ChaCha20-Poly1305, RSA, ECDSA, Ed25519, X25519 and others.
+
+`sealed_box` encrypts data for the owner of a public key, and only the private
+key can decrypt it:
+
+```zuri
+import crypto
+
+var keys = crypto.sealed_box.generate()
+var box = crypto.sealed_box.seal(keys.public_key, 'the password')
+
+echo crypto.sealed_box.open(keys.private_key, box).to_string()
+```
+
+```console
+the password
+```
+
+The boxes have the format of `crypto_box_seal()` in libsodium, so programs in
+other languages can create and open them too.
 
 ### `uuid`
 
@@ -352,8 +404,31 @@ echo schema.check({ name: 'a name that is far too long', age: 200.5 })
 ```
 
 ```console
-{valid: true, errors: []}
-{valid: false, errors: [{field: name, message: The name field must not exceed 10 characters.}, {field: age, message: The age field must be an integer.}]}
+{valid: true, errors: [], values: {name: Ada, age: 36}}
+{valid: false, errors: [{field: name, message: The name field must not exceed 10 characters.}, {field: age, message: The age field must be an integer.}], values: {name: a name that is far too long, age: 200.5}}
+```
+
+`message()` sets the error message of the rule before it. `trim()` and
+`transform()` change a value for the rules after them, and `values` in the
+result has the changed values:
+
+```zuri
+import validate
+
+var schema = validate.schema({
+  title: validate
+    .trim()
+    .required().message('Enter a title.')
+    .max_length(20),
+})
+
+echo schema.check({ title: '  Notes  ' }).values
+echo schema.check({ title: '   ' }).errors
+```
+
+```console
+{title: Notes}
+[{field: title, message: Enter a title.}]
 ```
 
 `check_or_raise()` raises an error instead of returning the result.
@@ -430,6 +505,44 @@ echo Color.RED
 ```
 
 Pass a dictionary instead of a list to choose the values yourself.
+
+### `semver`
+
+Compares [semantic versions](https://semver.org), and checks them against the
+same ranges that you can use in `project.toml`.
+
+```zuri
+import semver
+
+echo semver.compare('1.10.0', '1.9.3')
+echo semver.sorted(['1.10.0', '2.0.0-rc.1', '1.9.3'])
+
+var range = semver.Range('^1.4')
+
+echo range.satisfies('1.10.0')
+echo range.satisfies('2.0.0')
+echo semver.max_satisfying(['1.3.0', '1.4.2', '1.10.0', '2.0.0'], range)
+echo semver.max_satisfying(['1.10.0', '1.11.0-rc.1'], range)
+echo semver.max_satisfying(['1.10.0', '1.11.0-rc.1'], range, true)
+```
+
+```console
+1
+[1.9.3, 1.10.0, 2.0.0-rc.1]
+true
+false
+1.10.0
+1.10.0
+1.11.0-rc.1
+```
+
+Pre-releases only count with `true` as the last argument, or if the range
+names one of the same version.
+
+A range accepts pre-releases only if it names one. [Version
+Ranges](ch27-01-projects.md#version-ranges) lists every way to write a range.
+`parse()` raises a `SemverError` if a text isn't a version. To check a text
+first, use `is_valid()` or `is_valid_range()`.
 
 ### `array`
 

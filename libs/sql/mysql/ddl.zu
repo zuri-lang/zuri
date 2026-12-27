@@ -17,6 +17,8 @@
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
+import hash
+import os
 import ..ddl { DdlAdapter }
 import ..errors {
   ForeignKeyViolation,
@@ -29,10 +31,18 @@ import ..errors {
 # index whole and gives a default only as an expression.
 var _UNBOUNDED = ['text', 'binary', 'json']
 
-# How long, in seconds, one GET_LOCK call waits before it is asked
-# again. MariaDB refuses the negative timeout MySQL reads as no limit,
-# so the wait is a long one, repeated.
+# How long, in seconds, one GET_LOCK call waits before it is repeated on
+# a connection whose reads have no time limit. MariaDB rejects the
+# negative timeout that MySQL reads as no limit, so the wait is a long
+# one, repeated.
 var _LOCK_WAIT = 3600
+
+# How long, in seconds, to pause between attempts when the read timeout
+# is too short for GET_LOCK to wait.
+var _LOCK_PAUSE = 0.1
+
+# The longest lock name MySQL takes.
+var _LONGEST_LOCK_NAME = 64
 
 /**
  * Turns blueprints into the statements MySQL and MariaDB share.
@@ -364,6 +374,13 @@ class MySqlDdl < DdlAdapter {
    * waiting as long as necessary for another session holding it to
    * release it.
    *
+   * A `GET_LOCK` name covers the whole server, so the lock taken is
+   * `name` for the connection's current database, and runs in other
+   * databases on the same server do not wait for each other. Each
+   * `GET_LOCK` call waits at most half of the connection's read
+   * timeout and is then repeated, so a long wait does not fail with a
+   * read timeout.
+   *
    * @param Connection connection
    * @param string name
    * @param function body
@@ -372,17 +389,23 @@ class MySqlDdl < DdlAdapter {
    *    with an error, in which case `body` never runs.
    */
   migration_lock(connection, name: string, body: function) {
+    var lock = _lock_name(connection, name)
+    var wait = _lock_wait(connection)
     var granted = 0
 
     while granted == 0 {
       granted = connection.fetch_value('select get_lock(?, ?)', [
-        name,
-        _LOCK_WAIT,
+        lock,
+        wait,
       ], nil)
+
+      if granted == 0 and wait == 0 {
+        os.sleep(_LOCK_PAUSE)
+      }
     }
 
     if granted != 1 {
-      raise QueryError('the server would not take the lock ${name}')
+      raise QueryError('the server would not take the lock ${lock}')
     }
 
     var result
@@ -390,11 +413,11 @@ class MySqlDdl < DdlAdapter {
     catch {
       result = body()
     } as error {
-      connection.fetch_value('select release_lock(?)', [name], nil)
+      connection.fetch_value('select release_lock(?)', [lock], nil)
       raise error
     }
 
-    connection.fetch_value('select release_lock(?)', [name], nil)
+    connection.fetch_value('select release_lock(?)', [lock], nil)
 
     return result
   }
@@ -414,4 +437,37 @@ class MySqlDdl < DdlAdapter {
 
     return { schema: 'database()', values: [], name: table }
   }
+}
+
+# The lock named `name` for the connection's current database. MySQL
+# rejects a name longer than 64 characters, so a longer one is a digest
+# of it, which still differs from one database to the next.
+def _lock_name(connection, name: string) {
+  var database = connection.fetch_value('select database()', nil, nil)
+
+  if database == nil {
+    database = ''
+  }
+
+  var full = '${name}:${database}'
+
+  if full.length() <= _LONGEST_LOCK_NAME {
+    return full
+  }
+
+  return 'zuri_lock_' + hash.sha1(full)
+}
+
+# How long one GET_LOCK call may wait, in whole seconds, since MySQL
+# rounds a fraction to the nearest second. It must answer before the
+# connection stops reading, so it waits at most half of the read
+# timeout, and does not wait when that is under two seconds.
+def _lock_wait(connection) {
+  var timeout = connection.driver_connection().read_timeout()
+
+  if timeout <= 0 {
+    return _LOCK_WAIT
+  }
+
+  return (timeout / 2000).floor().min(_LOCK_WAIT)
 }

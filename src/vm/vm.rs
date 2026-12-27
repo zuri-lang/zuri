@@ -1,13 +1,12 @@
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::ops::{Neg, Shl, Shr};
+use std::ops::Neg;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use nu_ansi_term::{Color, Style};
 use num_bigint::BigInt;
-use num_traits::ToPrimitive;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::builtins;
@@ -21,7 +20,8 @@ use crate::vm::object::{
   UpvalueState, ZuriContext, write_barrier,
 };
 use crate::vm::value::{
-  Value, big_div, big_floordiv, big_pow, big_rem, num_rem, num_to_wrapped_i64,
+  Value, big_div, big_floordiv, big_pow, big_rem, big_shl, big_shr, big_ushr, num_rem,
+  num_to_wrapped_i64,
 };
 
 /// Interpreted recursion never touches the native stack, only heap-bounded
@@ -55,6 +55,10 @@ const MAX_DEOPT_REENTRANCY: u32 = 64;
 const TIERUP_RECHECK: u32 = 1024;
 
 const MAX_JIT_INVALIDATIONS: u32 = 3;
+/// How many times a young closure is entered interpreted before it is
+/// relocated so its compiled code can run: see
+/// `VM::declines_young_entry`.
+const YOUNG_CLOSURE_ENTRIES: u32 = 64;
 /// How many calls deep the optimizing tier's feedback follows callees.
 const TIER2_CALLEE_DEPTH: usize = crate::jit::ir::build::MAX_INLINE_DEPTH;
 /// How much callee bytecode one compile's feedback covers, twice what the
@@ -3884,7 +3888,9 @@ impl VM {
       .set(proto.jit.call_count.get().saturating_add(1));
     self.record_call_feedback(proto);
     let proto_value = closure_val.as_closure().function;
-    if let Some(entry) = self.tiered_entry(proto, proto_value) {
+    if let Some(entry) = self.tiered_entry(proto, proto_value)
+      && !self.declines_young_entry(closure_val)
+    {
       return self.invoke_compiled(entry, closure_val, -1);
     }
     self.run_until(stop_depth)
@@ -4035,7 +4041,7 @@ impl VM {
 
     let outcome = self.call_value(callback, &[])?;
 
-    if outcome.is_falsey() {
+    if outcome.is_falsey() && !os_util::signal::ignored_by_default(idx) {
       os_util::signal::perform_default_action(idx);
     }
 
@@ -4162,6 +4168,40 @@ impl VM {
     let new_val = self.pinned(mark);
     self.unpin(mark);
     new_val
+  }
+
+  /// Whether this call should run `closure_val` interpreted rather than
+  /// enter its compiled code.
+  ///
+  /// Compiled code needs its closure to stay put for the whole call, and
+  /// a young closure can only be made to by a minor collection that
+  /// promotes everything (`relocate_for_compiled_entry`), which walks
+  /// every remembered object in full. A closure made for one call, such
+  /// as a callback built inside a function and handed to `list.map`,
+  /// would pay for that collection on every call of the function, at a
+  /// cost that grows with whatever large lists the program is filling.
+  /// So a young closure runs interpreted until the same closure has been
+  /// entered `YOUNG_CLOSURE_ENTRIES` times. One called that often is
+  /// worth relocating, and a loop inside it reaches compiled code
+  /// sooner, through on-stack replacement, which relocates it then.
+  #[inline]
+  pub(crate) fn declines_young_entry(&self, closure_val: Value) -> bool {
+    Heap::is_young(closure_val.as_obj()) && Self::counts_young_entry(closure_val)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn counts_young_entry(closure_val: Value) -> bool {
+    let jit = &closure_val.as_closure().function.as_func().jit;
+    let bits = closure_val.to_bits();
+    if jit.young_closure.get() != bits {
+      jit.young_closure.set(bits);
+      jit.young_entries.set(1);
+      return true;
+    }
+    let entries = jit.young_entries.get().saturating_add(1);
+    jit.young_entries.set(entries);
+    entries <= YOUNG_CLOSURE_ENTRIES
   }
 
   /// Runs the current top frame as compiled machine code from `osr_id`
@@ -5350,7 +5390,9 @@ impl VM {
             .call_count
             .set(callee_fn.jit.call_count.get().saturating_add(1));
           self.record_call_feedback(callee_fn);
-          if let Some(entry) = self.tiered_entry(callee_fn, callee_closure.function) {
+          if let Some(entry) = self.tiered_entry(callee_fn, callee_closure.function)
+            && !self.declines_young_entry(callee)
+          {
             let ret = self.invoke_compiled(entry, callee, -1)?;
             self.set_reg(base, dst, ret);
           }
@@ -5443,7 +5485,9 @@ impl VM {
         .call_count
         .set(callee_fn.jit.call_count.get().saturating_add(1));
       self.record_call_feedback(callee_fn);
-      if let Some(entry) = self.tiered_entry(callee_fn, callee_closure.function) {
+      if let Some(entry) = self.tiered_entry(callee_fn, callee_closure.function)
+        && !self.declines_young_entry(callee)
+      {
         let ret = self.invoke_compiled(entry, callee, -1)?;
         self.set_reg(base, dst, ret);
       }
@@ -5767,21 +5811,21 @@ impl VM {
           Instr::BitAnd { dst, a, b } => {
             seen!(func, ip, base, a, b);
             tri!(
-              self.bitwise_numeric(base, dst, a, b, "&", "@and", |x, y| x & y, |x, y| &x & &y),
+              self.bitwise_numeric(base, dst, a, b, "&", "@and", |x, y| x & y, |x, y| Ok(&x & &y)),
               'step
             );
           },
           Instr::BitOr { dst, a, b } => {
             seen!(func, ip, base, a, b);
             tri!(
-              self.bitwise_numeric(base, dst, a, b, "|", "@or", |x, y| x | y, |x, y| &x | &y),
+              self.bitwise_numeric(base, dst, a, b, "|", "@or", |x, y| x | y, |x, y| Ok(&x | &y)),
               'step
             );
           },
           Instr::BitXor { dst, a, b } => {
             seen!(func, ip, base, a, b);
             tri!(
-              self.bitwise_numeric(base, dst, a, b, "^", "@xor", |x, y| x ^ y, |x, y| &x ^ &y),
+              self.bitwise_numeric(base, dst, a, b, "^", "@xor", |x, y| x ^ y, |x, y| Ok(&x ^ &y)),
               'step
             );
           },
@@ -5791,7 +5835,7 @@ impl VM {
               self.bitwise_numeric(
                 base, dst, a, b, "<<", "@lshift",
                 |x, y| x.checked_shl(y as u32).unwrap_or(0),
-                |x, y| x.shl(y.to_i64().unwrap_or(0)),
+                big_shl,
               ),
               'step
             );
@@ -5802,7 +5846,7 @@ impl VM {
               self.bitwise_numeric(
                 base, dst, a, b, ">>", "@rshift",
                 |x, y| x.checked_shr(y as u32).unwrap_or(0),
-                |x, y| x.shr(y.to_i64().unwrap_or(0)),
+                big_shr,
               ),
               'step
             );
@@ -5813,7 +5857,7 @@ impl VM {
               self.bitwise_numeric(
                 base, dst, a, b, ">>>", "@urshift",
                 |x, y| (x as u32).checked_shr(y as u32).unwrap_or(0) as i64,
-                |x, y| x.shr(y.to_i64().unwrap_or(0)),
+                big_ushr,
               ),
               'step
             );
@@ -7179,7 +7223,7 @@ impl VM {
   ) -> RunResult<()>
   where
     F: Fn(i64, i64) -> i64,
-    G: Fn(BigInt, BigInt) -> BigInt,
+    G: Fn(BigInt, BigInt) -> Result<BigInt, String>,
   {
     let va = self.get_reg(base, a);
     let vb = self.get_reg(base, b);
@@ -7193,9 +7237,11 @@ impl VM {
         ) as f64),
       ));
     } else if va.is_bigint() && vb.is_bigint() {
-      let v = self
-        .heap
-        .alloc_bigint(big_op(va.as_bigint().clone(), vb.as_bigint().clone()));
+      let big = match big_op(va.as_bigint().clone(), vb.as_bigint().clone()) {
+        Ok(big) => big,
+        Err(msg) => return Err(self.raise("RangeError", msg)),
+      };
+      let v = self.heap.alloc_bigint(big);
       return Ok(self.set_reg(base, dst, v));
     }
 
@@ -7816,8 +7862,10 @@ impl VM {
         if let Some(m) = f.globals_module {
           mark(m);
         }
-        for &(module, _) in f.jit.module_members.borrow().values() {
-          mark(module);
+        if let Some(members) = f.jit.module_members.get() {
+          for &(module, _) in members.values() {
+            mark(module);
+          }
         }
       },
       Obj::Closure(c) => {
@@ -7935,8 +7983,10 @@ impl VM {
         if let Some(m) = f.globals_module.as_mut() {
           relocate(m as *mut Value);
         }
-        for (module, _) in f.jit.module_members.get_mut().values_mut() {
-          relocate(module as *mut Value);
+        if let Some(members) = f.jit.module_members.get_mut() {
+          for (module, _) in members.values_mut() {
+            relocate(module as *mut Value);
+          }
         }
       },
       Obj::Closure(c) => {

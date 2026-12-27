@@ -63,9 +63,8 @@ def _addr_string(address) {
  * A host name often maps to several addresses, at least an IPv6 and an
  * IPv4 address, which is why this returns a list. `connect()` does its
  * own resolution when it's given a name, so this is mainly useful when
- * you need the actual address first: to connect with a timeout, which
- * requires an IP address, to prefer one address family, or just to find
- * out what a name points to.
+ * you need the actual address first: to prefer one address family, or
+ * just to find out what a name points to.
  *
  * ```zuri
  * import net
@@ -141,6 +140,9 @@ class Shutdown {
  */
 class TcpStream {
 
+  # The PROXY protocol header read from this stream, if one was.
+  var _proxied
+
   /**
    * Returns a new instance of a {TcpStream}.
    */
@@ -171,19 +173,16 @@ class TcpStream {
    * succeeds is used, so this call can succeed even if some of the
    * addresses were unreachable.
    *
-   * Pass `timeout` to limit how long the connection attempt can take.
-   * When a timeout is given, `address` must be an IP address and port,
-   * not a host name, because no DNS resolution is done, and so there's
-   * no fallback to other addresses.
+   * Pass `timeout` to limit how long each attempt can take. It applies
+   * to each address in turn, so a name with two unreachable addresses
+   * can take twice as long to fail.
    *
    * @note A timeout of `0` is the same as no timeout.
    * @param {string|SocketAddr} address: the host and port to connect to
-   * @param ?int timeout: the number of milliseconds to wait before
-   *    giving up. Leave it out for no time limit.
-   * @throws Error if resolution fails, if every resolved address
-   *    refuses the connection, or, when `timeout` is given, if
-   *    `address` isn't an IP address and port or the timeout passes
-   *    first.
+   * @param ?int timeout: the number of milliseconds to wait for each
+   *    address before giving up on it. Leave it out for no time limit.
+   * @throws Error if resolution fails, or if every resolved address
+   *    refuses the connection or lets the timeout pass.
    */
   connect(address, timeout) {
     _net_tcp.tcp_connect(self._ptr, _addr_string(address), timeout)
@@ -242,11 +241,48 @@ class TcpStream {
    * Returns the socket address of the remote peer this stream is
    * connected to.
    *
+   * Once a PROXY protocol header has been read from the stream, this is
+   * the client's address as the header gives it, and `proxy_address()`
+   * is the address of the load balancer at the other end of the stream.
+   *
    * @returns SocketAddr the peer's address
    * @throws Error if this instance is not a connected stream
    */
   peer_address() {
+    if self._proxied != nil and self._proxied.source != nil {
+      return self._proxied.source
+    }
+
     return SocketAddr.parse(_net_tcp.tcp_peer_address(self._ptr))
+  }
+
+  /**
+   * Returns the address of the load balancer or proxy that sent a PROXY
+   * protocol header on this stream, which is the peer the stream is
+   * connected to. See `net.proxy_protocol`.
+   *
+   * @returns ?SocketAddr the proxy's address, or `nil` if no header with
+   *    addresses was read
+   * @throws Error if this instance is not a connected stream
+   */
+  proxy_address() {
+    if self._proxied == nil or self._proxied.source == nil {
+      return nil
+    }
+
+    return SocketAddr.parse(_net_tcp.tcp_peer_address(self._ptr))
+  }
+
+  /**
+   * Takes the addresses of a PROXY protocol header read from this stream,
+   * for `peer_address()`, `local_address()` and `proxy_address()`.
+   * `net.proxy_protocol` calls this once it has read a header, and a
+   * program reading one some other way can too.
+   *
+   * @param ProxyHeader header
+   */
+  use_proxy_header(header) {
+    self._proxied = header
   }
 
   /**
@@ -257,11 +293,18 @@ class TcpStream {
    * This is particularly useful for discovering the actual port
    * chosen by the OS after binding to port `0`.
    *
+   * Once a PROXY protocol header has been read from the stream, this is
+   * the address the client connected to, as the header gives it.
+   *
    * @returns SocketAddr the local address
    * @throws Error if this instance is neither connected nor
    *    bound
    */
   local_address() {
+    if self._proxied != nil and self._proxied.destination != nil {
+      return self._proxied.destination
+    }
+
     return SocketAddr.parse(_net_tcp.tcp_local_address(self._ptr))
   }
 
@@ -406,6 +449,54 @@ class TcpStream {
    */
   get_ttl() {
     return _net_tcp.tcp_get_ttl(self._ptr)
+  }
+
+  /**
+   * Turns TCP keepalive on or off.
+   *
+   * With keepalive on, the operating system sends a probe after
+   * `interval` milliseconds without traffic, and again at the same
+   * interval, until the peer answers or the connection is declared
+   * dead. A connection that sits idle for a long time, such as an FTP
+   * control connection during a large transfer, needs this, because a
+   * NAT router or firewall forgets an idle connection after a few
+   * minutes and the next command then never arrives.
+   *
+   * @param ?number interval: milliseconds, at least 1000, or `nil` to
+   *    turn keepalive off
+   * @throws Error on an underlying I/O error
+   */
+  set_keepalive(interval) {
+    _net_tcp.tcp_set_keepalive(self._ptr, interval)
+  }
+
+  /**
+   * Sends data as TCP urgent data, which the receiver can see before
+   * anything still queued ahead of it.
+   *
+   * Telnet and FTP use it to interrupt the other side: an FTP client
+   * sends the Telnet Synch this way so that the server notices `ABOR`
+   * while it's busy sending a file. Send a single byte. Platforms
+   * disagree about how longer urgent data is delivered.
+   *
+   * @param bytes|string data
+   * @returns number the number of bytes sent
+   * @throws Error on an underlying I/O error
+   */
+  send_urgent(data) {
+    return _net_tcp.tcp_send_urgent(self._ptr, data)
+  }
+
+  /**
+   * Chooses whether urgent data arrives in the ordinary stream, in
+   * order with everything else. A server that reads urgent data as
+   * part of its command stream turns this on.
+   *
+   * @param bool inline
+   * @throws Error on an underlying I/O error
+   */
+  set_urgent_inline(inline) {
+    _net_tcp.tcp_set_urgent_inline(self._ptr, inline)
   }
 
   /**

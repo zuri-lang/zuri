@@ -25,7 +25,7 @@ its edge cases.
 
 | Module | What it's for | Book |
 | --- | --- | --- |
-| `html` | A WHATWG-conformant parser, a DOM and CSS selectors | [13](ch13-00-stdlib-tour.md) |
+| `html` | A WHATWG-conformant HTML parser, an XML reader, a DOM and CSS selectors | [13](ch13-00-stdlib-tour.md) |
 | `markdown` | CommonMark and GitHub Flavored Markdown to HTML, with Pandoc-style extensions | None |
 | `wire` | Templating, with directives as HTML attributes | [14](ch14-00-wire.md) |
 | `url` | Parse, build and percent-encode URLs | [13](ch13-00-stdlib-tour.md) |
@@ -44,7 +44,7 @@ its edge cases.
 | --- | --- | --- |
 | `hash` | Digests and HMACs, plus PBKDF2 | [10](ch10-00-binary-data.md) |
 | `bcrypt` | Password hashing | [13](ch13-00-stdlib-tour.md) |
-| `crypto` | RSA signing and HKDF | [13](ch13-00-stdlib-tour.md) |
+| `crypto` | Encryption, signatures, key exchange and key derivation | [13](ch13-00-stdlib-tour.md) |
 | `uuid` | UUID versions 1, 3, 4, 5, 6, 7 and 8 | [13](ch13-00-stdlib-tour.md) |
 | `jwt` | Sign, verify and decode JSON Web Tokens, with JWKS | [13](ch13-00-stdlib-tour.md) |
 
@@ -56,6 +56,7 @@ its edge cases.
 | `types` | Type checks, one for each type | [13](ch13-00-stdlib-tour.md) |
 | `set` | An ordered set with the usual algebra | [13](ch13-00-stdlib-tour.md) |
 | `enum` | Named constants from a list or a dictionary | [13](ch13-00-stdlib-tour.md) |
+| `semver` | Compare semantic versions and check them against ranges | [13](ch13-00-stdlib-tour.md) |
 | `array` | Typed fixed-width numeric arrays, `Int8` through `Double` | [13](ch13-00-stdlib-tour.md) |
 
 ## The Operating System
@@ -113,7 +114,7 @@ its edge cases.
 
 | Module | What it's for | Book |
 | --- | --- | --- |
-| `zuri` | Lexing, parsing, compiling and runtime reflection | [21](ch21-00-metaprogramming.md) |
+| `zuri` | Lexing, parsing, compiling, runtime reflection and package rules | [21](ch21-00-metaprogramming.md) |
 
 ## Packages and Their Submodules
 
@@ -176,9 +177,10 @@ class.
 | `html.node` | The document tree and everything you can do to it |
 | `html.selector` | Finding nodes with CSS selectors |
 | `html.serialize` | Writing a document back out, minified or pretty |
+| `html.xml` | Reading and writing XML documents, and `XmlError` |
 | `html.entities` | Named character references, both directions |
-| `html.elements` | The element tables tree construction consults |
-| `html.namespaces` | The five namespace URIs the parser deals in |
+| `html.elements` | The element tables used in tree construction |
+| `html.namespaces` | The six namespace URIs that the parsers use |
 
 ### `http`
 
@@ -195,6 +197,8 @@ class.
 | `http.cookies` | `Cookie` and `CookieJar` |
 | `http.session` | Server-side sessions, and the stores that keep them |
 | `http.session.sql` | Keeping sessions in a relational database |
+| `http.csrf` | Refusing forged cross-site requests |
+| `http.oauth2` | OAuth 2.0 and OpenID Connect, for clients and for APIs |
 | `http.body` | Reading and writing message bodies |
 | `http.multipart` | `multipart/form-data`, including file uploads |
 | `http.files` | Serving files from disk, with ranges and caching |
@@ -280,6 +284,7 @@ class.
 | `net.ip` | Parsing, formatting and classifying IP addresses |
 | `net.addr` | `SocketAddrV4` and `SocketAddrV6` |
 | `net.poll` | Asking which of a set of sockets is ready |
+| `net.proxy_protocol` | Reading and writing the PROXY protocol header that load balancers send |
 
 ### `os`
 
@@ -403,6 +408,12 @@ class.
 | `zuri.compile` | `compile()`, and the `Instr` type it returns |
 | `zuri.reflect` | Inspecting a live function, class, module or instance |
 | `zuri.watch` | Telling `zuri run --watch` about the files a program depends on |
+| `zuri.package` | The rules for packages: archives, names and `project.toml` |
+| `zuri.package.archive` | Packing, reading and unpacking package archives |
+| `zuri.package.names` | What a package can be called, and the name it's imported by |
+| `zuri.package.manifest` | Reading and changing `project.toml` |
+| `zuri.package.inspect` | Checking an upload the way a registry does |
+| `zuri.package.errors` | `PackageError` and the errors that extend it |
 
 ## Shadowing a Module
 

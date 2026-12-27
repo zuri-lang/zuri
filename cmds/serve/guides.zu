@@ -16,8 +16,8 @@
  */
 
 import os
+import zuri.package.names
 
-import .._shared.names
 import .plan { host_of }
 import .service
 

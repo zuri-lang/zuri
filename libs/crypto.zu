@@ -11,14 +11,17 @@
  *
  * | Family       | Algorithms                               |
  * |--------------|------------------------------------------|
- * | Symmetric    | AES-128/192/256-GCM, AES-128/192/256-CBC |
+ * | Symmetric    | AES-128/192/256-GCM, AES-128/192/256-CBC, AES-CTR |
  * | Stream AEAD  | ChaCha20-Poly1305                        |
+ * | Building blocks | The ChaCha20 keystream, Poly1305, HMAC |
  * | Asymmetric   | RSA-2048/4096 (OAEP and PSS-SHA256/384/512) |
- * | Signatures   | ECDSA P-256/P-384, Ed25519               |
- * | Key exchange | X25519 (Diffie-Hellman)                  |
+ * | Signatures   | ECDSA P-256/P-384/P-521, Ed25519         |
+ * | Key exchange | X25519, ECDH P-256/P-384/P-521, ML-KEM-768 |
+ * | Sealed boxes | X25519 with XSalsa20-Poly1305, as in libsodium |
  * | Password KDF | Argon2id                                 |
- * | Key stretch  | HKDF-SHA256                              |
+ * | Key stretch  | HKDF-SHA256, bcrypt_pbkdf                |
  * | Key import   | `jwk.to_pem()`: RSA, EC and OKP JWK to PEM |
+ * | Key formats  | `pem.read()` and `pem.write()`: PKCS#8, PKCS#1, SEC1, SPKI |
  * | Randomness   | The operating system's CSPRNG            |
  *
  * ### Choosing an algorithm
@@ -34,9 +37,10 @@
  * deterministic. Use `ecdsa` when working with systems that require
  * NIST curves, and only use `rsa` when a protocol requires it.
  *
- * **Asymmetric encryption**: use `rsa` with OAEP. For larger amounts of
- * data, use a hybrid scheme: exchange a symmetric key with RSA-OAEP,
- * and then encrypt the data with `aes_gcm`.
+ * **Asymmetric encryption**: use `sealed_box`, which takes data of any
+ * size. Use `rsa` with OAEP when a protocol requires it. For larger
+ * amounts of data, RSA needs a hybrid scheme: exchange a symmetric key
+ * with RSA-OAEP, and then encrypt the data with `aes_gcm`.
  *
  * **Key agreement**: use `x25519.exchange()`, followed by `hkdf()` to
  * derive a symmetric key from the shared secret.
@@ -253,29 +257,36 @@ var aes_gcm = _AesGcm()
 class _AesCbc {
 
   /**
-   * Encrypts plaintext with AES-CBC and PKCS#7 padding.
+   * Encrypts plaintext with AES-CBC, adding PKCS#7 padding unless
+   * `padding` is `false`.
    *
    * @param bytes key 16, 24, or 32 bytes.
    * @param bytes iv Exactly 16 bytes.
    * @param bytes plaintext
+   * @param ?bool padding `true` by default. With `false`, the plaintext
+   *    must be a multiple of 16 bytes, for formats that pad it
+   *    themselves, such as PuTTY's key files.
    * @return bytes
    * @throws CryptoError
    */
-  encrypt(key, iv, plaintext) {
-    return _crypto.aes_cbc_encrypt(key, iv, plaintext)
+  encrypt(key, iv, plaintext, padding: ?bool) {
+    return _crypto.aes_cbc_encrypt(key, iv, plaintext, padding)
   }
 
   /**
-   * Decrypts AES-CBC ciphertext and strips PKCS#7 padding.
+   * Decrypts AES-CBC ciphertext, removing PKCS#7 padding unless
+   * `padding` is `false`.
    *
    * @param bytes key The same key used to encrypt.
    * @param bytes iv The same IV used to encrypt.
    * @param bytes ciphertext
+   * @param ?bool padding `true` by default. With `false`, nothing is
+   *    removed, and the ciphertext must be a multiple of 16 bytes.
    * @return bytes
    * @throws CryptoError
    */
-  decrypt(key, iv, ciphertext) {
-    return _crypto.aes_cbc_decrypt(key, iv, ciphertext)
+  decrypt(key, iv, ciphertext, padding: ?bool) {
+    return _crypto.aes_cbc_decrypt(key, iv, ciphertext, padding)
   }
 }
 
@@ -352,6 +363,45 @@ class _ChaCha20 {
   decrypt(key, iv, ciphertext, aad) {
     return _crypto.chacha20_decrypt(key, iv, ciphertext, aad)
   }
+
+  /**
+   * XORs data with the bare ChaCha20 keystream, with no
+   * authentication. Encrypting and decrypting are the same call.
+   *
+   * This is for protocols that build their own construction from
+   * ChaCha20 and a separate MAC, such as SSH's
+   * `chacha20-poly1305@openssh.com`. For ordinary encryption, use
+   * `encrypt()`, which authenticates the result.
+   *
+   * An 8-byte nonce selects the original ChaCha20 with a 64-bit
+   * block counter, and a 12-byte nonce selects the RFC 8439 variant
+   * with a 32-bit counter.
+   *
+   * ```zuri
+   * import crypto
+   *
+   * var key = crypto.random_bytes(32)
+   * var nonce = bytes(8)
+   * var hidden = crypto.chacha20.stream(key, nonce, 'secret'.to_bytes(), 1)
+   *
+   * echo crypto.chacha20.stream(key, nonce, hidden, 1).to_string()
+   * ```
+   *
+   * ```console
+   * secret
+   * ```
+   *
+   * @param bytes key Exactly 32 bytes.
+   * @param bytes nonce 8 or 12 bytes.
+   * @param bytes data
+   * @param ?number counter The block to start at. Each block is 64
+   *    bytes. Defaults to 0.
+   * @return bytes
+   * @throws Error if the key or nonce has the wrong length.
+   */
+  stream(key, nonce, data, counter) {
+    return _crypto.chacha20_stream(key, nonce, data, counter)
+  }
 }
 
 /**
@@ -365,20 +415,23 @@ var chacha20 = _ChaCha20()
 # ---------------------------------------------------------------------------
 
 /**
- * RSA encryption (OAEP) and signing (PSS).
+ * RSA encryption (OAEP) and signing (PSS, or PKCS#1 v1.5 on request).
  *
  * RSA is widely deployed and many protocols require it. This module
- * always uses strong modern padding:
+ * uses strong modern padding unless told otherwise:
  *
  * - **Encryption:** RSA-OAEP with a SHA-256 digest and an MGF1-SHA-256
  *   mask. PKCS#1 v1.5 padding isn't available, because it's vulnerable
  *   to padding oracle attacks and shouldn't be used in new code.
  * - **Signing:** RSA-PSS with a SHA-256 digest, an MGF1-SHA-256 mask
  *   and a salt the same length as the digest. PKCS#1 v1.5 signatures
- *   (RSASSA-PKCS1) aren't available.
+ *   (RSASSA-PKCS1) are available through the `padding` argument of
+ *   `sign()` and `verify()`, for the standards that require them, such
+ *   as DKIM's `rsa-sha256` and JWT's `RS256`.
  *
- * **Key sizes:** 2048 or 4096 bits. Use 2048 for most applications, and
- * 4096 for long-lived keys or high-security environments.
+ * **Key sizes:** 2048, 3072 or 4096 bits. 2048 suits most
+ * applications. Use 3072, which OpenSSH makes by default, or 4096 for
+ * keys that have to stay secure beyond 2030.
  *
  * **Key format:** a PEM-encoded PKCS#8 private key, and a
  * SubjectPublicKeyInfo public key. These are the standard formats that
@@ -424,13 +477,14 @@ class _Rsa {
    * Generating keys is expensive, especially at 4096 bits. Generate
    * keys once and store them. Don't generate new keys for each request.
    *
-   * @param number bits 2048 or 4096.
+   * @param number bits 2048, 3072 or 4096. 3072 is what OpenSSH and
+   *    NIST recommend for keys meant to last beyond 2030.
    * @return dict{private_pem: string, public_pem: string}
    * @throws CryptoError
    */
   generate(bits) {
-    if bits != 2048 and bits != 4096 {
-      raise CryptoError('rsa.generate(): bits must be 2048 or 4096')
+    if bits != 2048 and bits != 3072 and bits != 4096 {
+      raise CryptoError('rsa.generate(): bits must be 2048, 3072 or 4096')
     }
     return _crypto.rsa_generate(bits)
   }
@@ -479,12 +533,14 @@ class _Rsa {
    * PSS is the scheme unless `padding` says otherwise, and is the one
    * to choose for anything new. PKCS#1 v1.5 is there for the older
    * standards that name it and accept nothing else, DKIM's
-   * `rsa-sha256` among them.
+   * `rsa-sha256` and JWT's `RS256` among them.
    *
    * @param string private_pem PEM-encoded private key.
    * @param bytes message The raw bytes to sign.
    * @param ?string hash The digest to use: one of `"sha256"`,
-   *    `"sha384"`, `"sha512"`. Default: `"sha256"`.
+   *    `"sha384"`, `"sha512"`. Default: `"sha256"`. `"sha1"` is also
+   *    accepted, for older protocols that require it. Do not use it
+   *    in a new design.
    * @param ?string padding `"pss"` or `"pkcs1"`. Default: `"pss"`.
    * @return bytes DER-encoded signature.
    * @throws CryptoError
@@ -494,7 +550,8 @@ class _Rsa {
   }
 
   /**
-   * Verifies an RSA-PSS signature.
+   * Verifies an RSA signature, made with PSS unless `padding` says
+   * otherwise.
    *
    * Returns `true` on a valid signature and `false` on any
    * mismatch. Unlike `decrypt`, this never raises for a bad
@@ -505,7 +562,8 @@ class _Rsa {
    * @param bytes message The message that was signed.
    * @param bytes signature DER-encoded signature from `sign`.
    * @param ?string hash The digest `sign()` used: one of
-   *    `"sha256"`, `"sha384"`, `"sha512"`. Default: `"sha256"`.
+   *    `"sha1"`, `"sha256"`, `"sha384"`, `"sha512"`. Default:
+   *    `"sha256"`.
    *    Must match whatever `sign()` was actually called with, or
    *    verification will fail.
    * @param ?string padding The scheme `sign()` used: `"pss"` or
@@ -525,26 +583,39 @@ class _Rsa {
 var rsa = _Rsa()
 
 # ---------------------------------------------------------------------------
-# ecdsa: ECDSA signatures (P-256 / P-384)
+# ecdsa: ECDSA signatures (P-256, P-384 and P-521)
 # ---------------------------------------------------------------------------
 
 /**
- * ECDSA digital signatures over NIST curves P-256 and P-384.
+ * ECDSA digital signatures over the NIST curves P-256, P-384 and P-521.
  *
  * ECDSA produces much smaller keys and signatures than RSA for
  * equivalent security:
  *
- * | Curve | Security | Private key | Signature |
- * |-------|----------|-------------|-----------|
- * | P-256 | ~128-bit | 32 bytes    | ~72 bytes |
- * | P-384 | ~192-bit | 48 bytes    | ~104 bytes|
+ * | Curve | Digest  | Security | Private key | Signature (DER) |
+ * |-------|---------|----------|-------------|-----------------|
+ * | P-256 | SHA-256 | ~128-bit | 32 bytes    | ~72 bytes       |
+ * | P-384 | SHA-384 | ~192-bit | 48 bytes    | ~104 bytes      |
+ * | P-521 | SHA-512 | ~256-bit | 66 bytes    | ~139 bytes      |
  *
- * ECDSA is widely deployed in TLS, JWT (ES256/ES384), and code
+ * ECDSA is widely deployed in TLS, JWT (ES256/ES384), SSH and code
  * signing. For new systems with no interoperability requirement,
  * prefer `ed25519` which is faster, has no hash-choice foot-gun,
  * and produces deterministic signatures.
  *
- * Signatures are DER-encoded and use SHA-256 as the digest.
+ * The message is hashed with the digest that goes with the key's
+ * curve, as the table shows. This is the pairing every other
+ * implementation uses, so a signature made here verifies elsewhere
+ * with `SHA256withECDSA` for P-256, `SHA384withECDSA` for P-384 and
+ * `SHA512withECDSA` for P-521.
+ *
+ * A key can be a PEM string (PKCS#8, SEC1 or SPKI) or raw bytes: the
+ * private scalar at the curve's width, or the public key as an SEC1
+ * point. The curve is worked out from the key.
+ *
+ * Signatures are DER-encoded unless `format` is `"raw"`, which gives
+ * the two integers `r` and `s` side by side, each at the curve's
+ * width, as JOSE and some other protocols expect.
  *
  * ### Example
  *
@@ -563,40 +634,45 @@ class _Ecdsa {
   /**
    * Generates an ECDSA key pair.
    *
-   * @param string curve `"P-256"` or `"P-384"`.
-   * @return dict{private_pem: string, public_pem: string}
+   * @param string curve `"P-256"`, `"P-384"` or `"P-521"`.
+   * @return dict{private_pem: string, public_pem: string,
+   *    private_key: bytes, public_key: bytes, curve: string} The key
+   *    as PEM, and as the raw scalar and uncompressed SEC1 point.
    * @throws CryptoError
    */
   generate(curve) {
-    if curve != 'P-256' and curve != 'P-384' {
-      raise CryptoError('ecdsa.generate(): curve must be "P-256" or "P-384"')
-    }
     return _crypto.ecdsa_generate(curve)
   }
 
   /**
-   * Signs message with ECDSA-SHA256.
+   * Signs a message, hashing it with the digest that goes with the
+   * key's curve.
    *
-   * @param string private_pem
+   * @param string|bytes private_pem The private key, as PEM or as the
+   *    raw scalar.
    * @param bytes message
-   * @return bytes DER-encoded signature.
+   * @param ?string format `"der"`, the default, or `"raw"`.
+   * @return bytes
    * @throws CryptoError
    */
-  sign(private_pem, message) {
-    return _crypto.ecdsa_sign(private_pem, message)
+  sign(private_pem, message, format) {
+    return _crypto.ecdsa_sign(private_pem, message, format)
   }
 
   /**
-   * Verifies an ECDSA-SHA256 signature.
+   * Verifies an ECDSA signature.
    *
-   * @param string public_pem
+   * @param string|bytes public_pem The public key, as PEM or as an
+   *    SEC1 point.
    * @param bytes message
-   * @param bytes signature DER-encoded signature from `sign`.
+   * @param bytes signature A signature from `sign()`.
+   * @param ?string format The format the signature is in: `"der"`,
+   *    the default, or `"raw"`.
    * @return bool
    * @throws CryptoError
    */
-  verify(public_pem, message, signature) {
-    return _crypto.ecdsa_verify(public_pem, message, signature)
+  verify(public_pem, message, signature, format) {
+    return _crypto.ecdsa_verify(public_pem, message, signature, format)
   }
 }
 
@@ -621,9 +697,10 @@ var ecdsa = _Ecdsa()
  * vulnerabilities caused by weak random number generators in
  * ECDSA signing.
  *
- * Keys are stored as PEM-encoded PKCS#8 (private) / SPKI
- * (public) strings, the same format used by the rest of the
- * `crypto` module.
+ * Keys are given either as PEM-encoded PKCS#8 (private) and SPKI
+ * (public) strings, or as raw bytes: the 32-byte seed for a private
+ * key, which may be followed by the 32-byte public key as OpenSSH
+ * and libsodium store it, and the 32-byte public key.
  *
  * ### Example
  *
@@ -641,7 +718,9 @@ class _Ed25519 {
   /**
    * Generates an Ed25519 key pair.
    *
-   * @return dict{private_pem: string, public_pem: string}
+   * @return dict{private_pem: string, public_pem: string,
+   *    private_key: bytes, public_key: bytes} The key as PEM and as
+   *    raw bytes.
    * @throws CryptoError
    */
   generate() {
@@ -651,7 +730,8 @@ class _Ed25519 {
   /**
    * Signs message with Ed25519.
    *
-   * @param string private_pem PEM-encoded Ed25519 private key.
+   * @param string|bytes private_pem PEM-encoded Ed25519 private key,
+   *    or the raw seed.
    * @param bytes message
    * @return bytes 64-byte raw Ed25519 signature.
    * @throws CryptoError
@@ -663,7 +743,8 @@ class _Ed25519 {
   /**
    * Verifies an Ed25519 signature.
    *
-   * @param string public_pem PEM-encoded Ed25519 public key.
+   * @param string|bytes public_pem PEM-encoded Ed25519 public key,
+   *    or the raw 32 bytes.
    * @param bytes message
    * @param bytes signature 64-byte signature from `sign`.
    * @return bool
@@ -731,7 +812,9 @@ class _X25519 {
   /**
    * Generates an X25519 key pair.
    *
-   * @return dict{private_pem: string, public_pem: string}
+   * @return dict{private_pem: string, public_pem: string,
+   *    private_key: bytes, public_key: bytes} The key as PEM and as
+   *    raw bytes.
    * @throws CryptoError
    */
   generate() {
@@ -745,9 +828,13 @@ class _X25519 {
    * Always derive a symmetric key from the result using `hkdf`
    * before using it for encryption.
    *
-   * @param string private_pem Your X25519 private key (PEM).
-   * @param string peer_public_pem The other party's X25519
-   *    public key (PEM).
+   * A peer key of small order, which would give an all-zero secret,
+   * raises an error.
+   *
+   * @param string|bytes private_pem Your X25519 private key, as PEM
+   *    or as the raw 32 bytes.
+   * @param string|bytes peer_public_pem The other party's X25519
+   *    public key, as PEM or as the raw 32 bytes.
    * @return bytes 32-byte raw shared secret.
    * @throws CryptoError
    */
@@ -761,6 +848,85 @@ class _X25519 {
  * @see _X25519
  */
 var x25519 = _X25519()
+
+# ---------------------------------------------------------------------------
+# sealed_box: encryption for the owner of a public key
+# ---------------------------------------------------------------------------
+
+/**
+ * Encrypts data for the owner of an X25519 key pair.
+ *
+ * Anyone who has the public key can seal a box, and only the private key
+ * opens it. The sender stays anonymous: a box does not show who sealed
+ * it, and the sender cannot open it again either. A box is 48 bytes
+ * longer than its content.
+ *
+ * The format is the one of libsodium's `crypto_box_seal()`, so boxes can
+ * be exchanged with any program that uses libsodium.
+ *
+ * ### Example
+ *
+ * ```zuri
+ * import crypto
+ *
+ * var receiver = crypto.sealed_box.generate()
+ * var box = crypto.sealed_box.seal(receiver.public_key, 'the password')
+ *
+ * echo box.length()
+ * echo crypto.sealed_box.open(receiver.private_key, box).to_string()
+ * ```
+ *
+ * ```console
+ * 60
+ * the password
+ * ```
+ */
+class _SealedBox {
+
+  /**
+   * Generates a key pair. It is the same as `x25519.generate()`.
+   *
+   * @return dict{private_pem: string, public_pem: string,
+   *    private_key: bytes, public_key: bytes} The key as PEM and as
+   *    raw bytes. libsodium uses the raw ones.
+   * @throws CryptoError
+   */
+  generate() {
+    return x25519.generate()
+  }
+
+  /**
+   * Encrypts data for the owner of a public key.
+   *
+   * @param string|bytes public_key The receiver's X25519 public key, as
+   *    PEM or as the raw 32 bytes.
+   * @param string|bytes data
+   * @return bytes
+   * @throws Error if the key is invalid.
+   */
+  seal(public_key: string|bytes, data: string|bytes) {
+    return _crypto.sealed_box_seal(public_key, data)
+  }
+
+  /**
+   * Decrypts a box.
+   *
+   * @param string|bytes private_key Your X25519 private key, as PEM or as
+   *    the raw 32 bytes.
+   * @param bytes box
+   * @return bytes
+   * @throws Error if the box was changed or was sealed for another key.
+   */
+  open(private_key: string|bytes, box: bytes) {
+    return _crypto.sealed_box_open(private_key, box)
+  }
+}
+
+/**
+ * Sealed box namespace.
+ * @see _SealedBox
+ */
+var sealed_box = _SealedBox()
 
 # ---------------------------------------------------------------------------
 # jwk: build a usable public key PEM from raw JWK key material
@@ -911,7 +1077,8 @@ class _Argon2 {
    * | t_cost   | number | 3       | Number of iterations                 |
    * | m_cost   | number | 65536   | Memory usage in KiB (min 8)          |
    * | threads  | number | 4       | Degree of parallelism                |
-   * | hash_len | number | 32      | Length of the raw output hash        |
+   * | hash_len | number | 32      | Length of the hash in bytes: at most 64 for an encoded string, any length with `return_bytes` |
+   * | variant  | string | `argon2id` | `argon2i` or `argon2d` for formats that name them |
    *
    * @param string password
    * @param bytes salt At least 8 bytes. Generate with
@@ -1001,3 +1168,395 @@ var argon2 = _Argon2()
 def hkdf(ikm, salt, info, length) {
   return _crypto.hkdf(ikm, salt, info, length)
 }
+
+# ---------------------------------------------------------------------------
+# aes_ctr: AES in counter mode
+# ---------------------------------------------------------------------------
+
+/**
+ * One AES-CTR keystream, which keeps its position between calls.
+ *
+ * Counter mode has no authentication of its own, so use it only where
+ * a protocol pairs it with a MAC, as SSH's `aes256-ctr` does. For
+ * ordinary encryption, use `aes_gcm`.
+ *
+ * @printable
+ */
+class AesCtrCipher {
+
+  /**
+   * @param bytes key 16, 24 or 32 bytes, for AES-128, AES-192 or
+   *    AES-256.
+   * @param bytes iv The 16-byte initial counter block.
+   * @throws Error if the key or counter block has the wrong length.
+   */
+  @new(key: bytes, iv: bytes) {
+    self._ptr = _crypto.aes_ctr_new(key, iv)
+  }
+
+  /**
+   * Encrypts or decrypts the next stretch of data. Both are the same
+   * operation in counter mode, and each call carries on from where
+   * the last one stopped.
+   *
+   * @param bytes data
+   * @return bytes
+   */
+  apply(data: bytes) {
+    return _crypto.aes_ctr_apply(self._ptr, data)
+  }
+
+  to_string() {
+    return '<AesCtrCipher>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * AES in counter mode.
+ *
+ * ```zuri
+ * import crypto
+ *
+ * var key = crypto.random_bytes(32)
+ * var iv = crypto.random_bytes(16)
+ * var sender = crypto.aes_ctr.cipher(key, iv)
+ * var receiver = crypto.aes_ctr.cipher(key, iv)
+ *
+ * var first = sender.apply('first '.to_bytes())
+ * var second = sender.apply('second'.to_bytes())
+ *
+ * echo receiver.apply(first + second).to_string()
+ * ```
+ *
+ * ```console
+ * first second
+ * ```
+ */
+class _AesCtr {
+
+  /**
+   * Starts a keystream.
+   *
+   * @param bytes key 16, 24 or 32 bytes.
+   * @param bytes iv The 16-byte initial counter block.
+   * @return AesCtrCipher
+   */
+  cipher(key: bytes, iv: bytes) {
+    return AesCtrCipher(key, iv)
+  }
+}
+
+/**
+ * AES-CTR namespace.
+ * @see _AesCtr
+ */
+var aes_ctr = _AesCtr()
+
+# ---------------------------------------------------------------------------
+# MACs and comparison
+# ---------------------------------------------------------------------------
+
+/**
+ * Computes the 16-byte Poly1305 authenticator of a message.
+ *
+ * Poly1305 is a one-time authenticator: a key must never be used for
+ * a second message. Protocols derive a fresh key for each message,
+ * usually from ChaCha20, as `chacha20.encrypt()` does internally.
+ *
+ * @param bytes key Exactly 32 bytes.
+ * @param bytes|string data
+ * @return bytes
+ * @throws Error if the key is not 32 bytes.
+ */
+def poly1305(key: bytes, data: bytes|string) {
+  return _crypto.poly1305(key, data)
+}
+
+/**
+ * Computes an HMAC and returns the raw bytes.
+ *
+ * ```zuri
+ * import crypto
+ *
+ * var tag = crypto.hmac('sha256', 'key', 'The quick brown fox jumps over the lazy dog')
+ *
+ * echo tag.length()
+ * ```
+ *
+ * ```console
+ * 32
+ * ```
+ *
+ * @param string algorithm `"sha256"`, `"sha384"`, `"sha512"`, or
+ *    `"sha1"` and `"md5"` for older protocols that require them.
+ * @param bytes|string key
+ * @param bytes|string data
+ * @return bytes
+ * @throws Error if the algorithm is not one of those.
+ */
+def hmac(algorithm: string, key: bytes|string, data: bytes|string) {
+  return _crypto.hmac(algorithm, key, data)
+}
+
+/**
+ * Compares two values in a time that depends only on their lengths.
+ *
+ * Use this to check a MAC, a token or anything else secret. An
+ * ordinary `==` stops at the first difference, and the time it takes
+ * tells an attacker how much of a guess was right.
+ *
+ * @param bytes|string a
+ * @param bytes|string b
+ * @return bool
+ */
+def secure_equals(a: bytes|string, b: bytes|string) {
+  return _crypto.secure_equals(a, b)
+}
+
+# ---------------------------------------------------------------------------
+# ecdh: elliptic-curve Diffie-Hellman on the NIST curves
+# ---------------------------------------------------------------------------
+
+/**
+ * Elliptic-curve Diffie-Hellman on P-256, P-384 and P-521.
+ *
+ * This is the NIST-curve counterpart of `x25519`, for protocols that
+ * require those curves. Keys are raw bytes: the private scalar and
+ * the public key as an uncompressed SEC1 point, which is how
+ * protocols send them. As with `x25519`, pass the shared secret
+ * through `hkdf` or the protocol's own derivation before using it as
+ * a key.
+ *
+ * ```zuri
+ * import crypto
+ *
+ * var alice = crypto.ecdh.generate('P-256')
+ * var bob = crypto.ecdh.generate('P-256')
+ *
+ * var one = crypto.ecdh.exchange(alice.private_key, bob.public_key)
+ * var two = crypto.ecdh.exchange(bob.private_key, alice.public_key)
+ *
+ * echo one == two
+ * ```
+ *
+ * ```console
+ * true
+ * ```
+ */
+class _Ecdh {
+
+  /**
+   * Generates a key pair for one exchange.
+   *
+   * @param string curve `"P-256"`, `"P-384"` or `"P-521"`.
+   * @return dict{private_key: bytes, public_key: bytes, curve: string}
+   */
+  generate(curve: string) {
+    return _crypto.ecdh_generate(curve)
+  }
+
+  /**
+   * Computes the shared secret, which is the x-coordinate of the
+   * shared point at the curve's width. The peer's point is checked to
+   * lie on the curve first.
+   *
+   * @param bytes|string private_key Your private key, as the raw
+   *    scalar or as PEM.
+   * @param bytes|string peer_public_key The other party's public key,
+   *    as an SEC1 point or as PEM.
+   * @return bytes
+   * @throws Error if either key is invalid, or they are on different
+   *    curves.
+   */
+  exchange(private_key: bytes|string, peer_public_key: bytes|string) {
+    return _crypto.ecdh_exchange(private_key, peer_public_key)
+  }
+}
+
+/**
+ * ECDH namespace.
+ * @see _Ecdh
+ */
+var ecdh = _Ecdh()
+
+# ---------------------------------------------------------------------------
+# mlkem768: ML-KEM-768 key encapsulation
+# ---------------------------------------------------------------------------
+
+/**
+ * ML-KEM-768 key encapsulation (FIPS 203), the post-quantum key
+ * agreement that hybrid schemes such as SSH's
+ * `mlkem768x25519-sha256` combine with X25519.
+ *
+ * One side generates a key pair and sends the public key. The other
+ * side encapsulates against it, keeps the shared key and sends back
+ * the ciphertext. The first side decapsulates the ciphertext and gets
+ * the same shared key.
+ *
+ * ```zuri
+ * import crypto
+ *
+ * var receiver = crypto.mlkem768.generate()
+ * var sent = crypto.mlkem768.encapsulate(receiver.public_key)
+ * var received = crypto.mlkem768.decapsulate(receiver.private_key, sent.ciphertext)
+ *
+ * echo received == sent.shared_key
+ * ```
+ *
+ * ```console
+ * true
+ * ```
+ */
+class _MlKem768 {
+
+  /**
+   * Generates a key pair.
+   *
+   * @return dict{private_key: bytes, public_key: bytes} A 2400-byte
+   *    private key and a 1184-byte public key.
+   */
+  generate() {
+    return _crypto.mlkem768_generate()
+  }
+
+  /**
+   * Creates a shared key and the ciphertext that carries it to the
+   * holder of the private key.
+   *
+   * @param bytes public_key 1184 bytes.
+   * @return dict{ciphertext: bytes, shared_key: bytes} A 1088-byte
+   *    ciphertext and a 32-byte shared key.
+   * @throws Error if the public key has the wrong length.
+   */
+  encapsulate(public_key: bytes) {
+    return _crypto.mlkem768_encapsulate(public_key)
+  }
+
+  /**
+   * Recovers the shared key from a ciphertext.
+   *
+   * A damaged or forged ciphertext doesn't raise an error. It gives a
+   * different shared key, which the protocol then finds doesn't
+   * match. This is how ML-KEM is designed.
+   *
+   * @param bytes private_key 2400 bytes.
+   * @param bytes ciphertext 1088 bytes.
+   * @return bytes The 32-byte shared key.
+   * @throws Error if either argument has the wrong length.
+   */
+  decapsulate(private_key: bytes, ciphertext: bytes) {
+    return _crypto.mlkem768_decapsulate(private_key, ciphertext)
+  }
+}
+
+/**
+ * ML-KEM-768 namespace.
+ * @see _MlKem768
+ */
+var mlkem768 = _MlKem768()
+
+# ---------------------------------------------------------------------------
+# bcrypt_pbkdf and key formats
+# ---------------------------------------------------------------------------
+
+/**
+ * Derives key material from a passphrase with bcrypt_pbkdf, the
+ * function OpenSSH uses to protect private keys.
+ *
+ * This exists to read and write OpenSSH's key format. To store a
+ * password, use `argon2`.
+ *
+ * @param bytes|string password
+ * @param bytes salt
+ * @param number rounds OpenSSH uses 16 by default, and more rounds
+ *    make each attempt slower.
+ * @param number length The number of bytes to produce, up to 1024.
+ * @return bytes
+ * @throws Error if `rounds` or `length` is out of range.
+ */
+def bcrypt_pbkdf(
+  password: bytes|string,
+  salt: bytes,
+  rounds: number,
+  length: number,
+) {
+  return _crypto.bcrypt_pbkdf(password, salt, rounds, length)
+}
+
+/**
+ * Reads and writes keys in PEM, and gives the raw parts of a key.
+ *
+ * `read()` accepts every PEM key that OpenSSL writes: PKCS#8, with or
+ * without a passphrase (PBES2), PKCS#1 for RSA, SEC1 for EC keys, and
+ * SubjectPublicKeyInfo for public keys. It returns a dictionary whose
+ * `type` is `rsa`, `ecdsa`, `ed25519` or `x25519`, with the parts as
+ * raw big-endian bytes:
+ *
+ * | `type` | Parts |
+ * | - | - |
+ * | `rsa` | `n`, `e`, and for a private key `d`, `p`, `q` and `iqmp` |
+ * | `ecdsa` | `curve`, `public_key` (an SEC1 point), and for a private key `private_key` |
+ * | `ed25519`, `x25519` | `public_key`, and for a private key `private_key` |
+ *
+ * Every dictionary also has `private`, which says which kind of key it
+ * is. `write()` takes the same shape back.
+ *
+ * ```zuri
+ * import crypto
+ *
+ * var pair = crypto.ed25519.generate()
+ * var parts = crypto.pem.read(pair.private_pem, nil)
+ *
+ * echo parts.type
+ * echo parts.public_key == pair.public_key
+ * echo crypto.pem.write(parts, false, nil) == pair.public_pem
+ * ```
+ *
+ * ```console
+ * ed25519
+ * true
+ * true
+ * ```
+ */
+class _Pem {
+
+  /**
+   * Reads a key out of a PEM block.
+   *
+   * @param string text The PEM text.
+   * @param ?bytes|string passphrase The passphrase of an encrypted
+   *    PKCS#8 key.
+   * @return dict
+   * @throws Error if the block isn't a key, the key is encrypted and
+   *    no passphrase was given, or the passphrase is wrong.
+   */
+  read(text: string, passphrase: ?bytes|string) {
+    return _crypto.key_from_pem(text, passphrase)
+  }
+
+  /**
+   * Writes a key as PEM: PKCS#8 for a private key, encrypted with
+   * PBES2 when a passphrase is given, and SubjectPublicKeyInfo for a
+   * public key.
+   *
+   * @param dict parts A dictionary in the shape `read()` returns.
+   * @param bool private Whether to write the private key. A private
+   *    key's parts can also be written as its public key.
+   * @param ?bytes|string passphrase
+   * @return string
+   * @throws Error if a part is missing or invalid.
+   */
+  write(parts: dict, private: bool, passphrase: ?bytes|string) {
+    return _crypto.key_to_pem(parts, private, passphrase)
+  }
+}
+
+/**
+ * PEM key namespace.
+ * @see _Pem
+ */
+var pem = _Pem()

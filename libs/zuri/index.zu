@@ -26,6 +26,11 @@
  * - `zuri.watch` tells `zuri run --watch` about files that a program
  *   depends on besides its own source, so that a change to one of them
  *   restarts the program. See {zuri.watch}.
+ * - `zuri.package` holds the rules for packages: packing and checking
+ *   archives, what a package can be called, and reading
+ *   `project.toml`. The `zuri` commands and Nyssa use it. Few programs
+ *   need it, so `import zuri` doesn't load it: import `zuri.package`
+ *   itself. See {zuri.package}.
  *
  * In practice, you usually start with a file on disk, not a string of
  * source, so each of these also has a `_file` version that reads `path`

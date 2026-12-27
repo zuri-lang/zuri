@@ -251,6 +251,56 @@ assert file_problems[0].message == "'continue' used outside of a loop",
 ok('check_file() reads and checks a real file')
 
 # ---------------------------------------------------------------------------
+# Many imports in one file
+# ---------------------------------------------------------------------------
+var imports_dir = os.create_temp_dir('zuri-many-imports-')
+
+def write_module(name, lines) {
+  var path = os.join_paths(imports_dir, name)
+  var module = file(path, 'w')
+
+  module.write('\n'.join(lines) + '\n')
+  module.close()
+
+  return path
+}
+
+write_module('leaf.zu', ['var value = 7', 'var other = 8'])
+
+# An exported import is a global, so it doesn't use up a register.
+var exporting = zuri.import_file(
+  write_module(
+    'exporting.zu',
+    (0..300).to_list().map(@(i) => 'import @.leaf as e${i}') +
+        ['import @.leaf { value, other }', 'var last = [e0, e299, value]'],
+  ),
+)
+assert exporting.e0.value == 7 and exporting.e299.value == 7,
+    'every exported import is a member of the module'
+assert exporting.value == 7 and exporting.other == 8,
+    'and so is every name that was imported from another module'
+assert exporting.last[1].value == 7 and exporting.last[2] == 7,
+    'the module itself can use them'
+ok('a file can have any number of exported imports')
+
+# Any other import needs one register for each name.
+var binding = zuri.import_file(
+  write_module(
+    'binding.zu',
+    (0..200).to_list().map(@(i) => 'import .leaf as l${i}') +
+        [
+          'import .leaf { value, other }',
+          'def sum() {',
+          '  return l0.value + l199.other + value * other',
+          '}',
+          'var total = sum()',
+        ],
+  ),
+)
+assert binding.total == 7 + 8 + 56, 'each name keeps its own value'
+ok('a name that is imported uses a single register')
+
+# ---------------------------------------------------------------------------
 # import_file()
 # ---------------------------------------------------------------------------
 var helper_path = os.join_paths(os.dir_name(__file__), 'zuri_compile_helper.zu')

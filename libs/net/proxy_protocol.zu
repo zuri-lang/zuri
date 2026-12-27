@@ -1,0 +1,825 @@
+/**
+ * @module proxy_protocol
+ *
+ * The PROXY protocol, which load balancers use to pass on the addresses
+ * of the client's connection.
+ *
+ * A load balancer that passes TCP connections on, such as HAProxy,
+ * nginx's `stream` module or Amazon's Network Load Balancer, makes a
+ * connection of its own to the server, so the server sees the
+ * balancer's address instead of the client's. With the PROXY protocol,
+ * the balancer sends a short header before anything else, with the
+ * addresses of the connection it took. Version 1 of the header is a
+ * line of text and version 2 is binary. This module reads both, and
+ * writes both for a client or a test.
+ *
+ * Only read a header from balancers you run. Anyone else could send one
+ * and claim any address. `Networks` holds the addresses and ranges to
+ * trust, and `http.serve()` and `net.cluster` take them as the
+ * `proxy_protocol` option, which reads the header for you:
+ *
+ * ```zuri,ignore
+ * import net.cluster
+ *
+ * cluster.serve(build, { port: 2222, proxy_protocol: ['10.0.0.0/8'] })
+ * ```
+ *
+ * To read a header yourself, `read()` waits for it on a blocking
+ * socket, and `HeaderReader` reads it in pieces from a socket in
+ * non-blocking mode. Both read only the bytes of the header, so what the
+ * client sends after it, such as the start of a TLS handshake, stays on
+ * the socket. Once the header is read,
+ * `peer_address()` and `local_address()` of the `TcpStream` give the
+ * addresses in it, and `proxy_address()` gives the balancer's:
+ *
+ * ```zuri,ignore
+ * import net
+ * import net.proxy_protocol
+ *
+ * var client = listener.accept()
+ *
+ * proxy_protocol.read(client, 5000)
+ * echo client.peer_address()
+ * echo client.proxy_address()
+ * ```
+ *
+ * A header with the `LOCAL` command, which a balancer sends for its own
+ * health checks, or one without addresses, leaves the addresses of the
+ * socket as they are.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import .addr { SocketAddr }
+import .ip { Ip }
+
+# The start of a header of version 2.
+var _SIGNATURE = bytes([13, 10, 13, 10, 0, 13, 10, 81, 85, 73, 84, 10])
+
+# The start of a header of version 1.
+var _TEXT = 'PROXY '
+
+# The longest header of version 1, with its line break.
+var _LONGEST_TEXT = 107
+
+# The fields of a TCP header of version 1 after `PROXY `: the protocol,
+# both addresses and both ports.
+var _FIELDS = 5
+
+/**
+ * The connection did not start with a valid PROXY protocol header, or
+ * ended or ran out of time before the header was complete.
+ *
+ * @printable
+ */
+class ProxyProtocolError < Error {
+  @new(message: string) {
+    parent(message)
+  }
+
+  to_string() {
+    return '<ProxyProtocolError: ${self.message}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * A header that was read.
+ *
+ * @printable
+ */
+class ProxyHeader {
+
+  /**
+   * `1` or `2`.
+   * @type number
+   */
+  var version
+
+  /**
+   * Whether the balancer made the connection for itself, such as for a
+   * health check. The header then has no addresses.
+   * @type bool
+   */
+  var is_local = false
+
+  /**
+   * Where the client connected from, or `nil` when the header does not
+   * say.
+   * @type ?SocketAddr
+   */
+  var source
+
+  /**
+   * Where the client connected to, or `nil` when the header does not say.
+   * @type ?SocketAddr
+   */
+  var destination
+
+  /**
+   * The extra fields of a header of version 2, each as a list of its
+   * type and its value, such as `[1, bytes]` for the ALPN protocol.
+   * @type list
+   */
+  var fields
+
+  /**
+   * The length of the header in bytes.
+   * @type number
+   */
+  var length
+
+  @new(version: number, length: number) {
+    self.version = version
+    self.length = length
+    self.fields = []
+  }
+
+  to_string() {
+    if self.source == nil {
+      return '<ProxyHeader v${self.version} without addresses>'
+    }
+
+    return '<ProxyHeader v${self.version} ${self.source.to_string()} -> ${self.destination.to_string()}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * IP addresses and ranges, such as `10.0.0.0/8`, `192.168.1.4`,
+ * `fd00::/8` or `::1`.
+ *
+ * An IPv4 address that a socket listening on IPv6 reports in its mapped
+ * form, `::ffff:10.1.2.3`, is matched as the IPv4 address.
+ *
+ * @printable
+ */
+class Networks {
+  var _ranges
+
+  /**
+   * @param list items
+   * @throws ValueError if an item is not an address or a range
+   */
+  @new(items: list) {
+    self._ranges = []
+
+    for item in items {
+      self._ranges.append(_range_of(item))
+    }
+  }
+
+  /**
+   * Whether there are no addresses.
+   *
+   * @returns bool
+   */
+  is_empty() {
+    return self._ranges.is_empty()
+  }
+
+  /**
+   * Whether an address is one of these.
+   *
+   * @param {Ip|SocketAddr|string} address: a `SocketAddr` is matched by its IP
+   *    address
+   * @returns bool
+   */
+  contains(address) {
+    if self._ranges.is_empty() or address == nil {
+      return false
+    }
+
+    var units = _units_of(address)
+
+    for range in self._ranges {
+      if _within(units, range) {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  to_string() {
+    return '<Networks ${self._ranges.length()}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# The parts of an address as a list of numbers: four of 8 bits for IPv4,
+# or eight of 16 bits for IPv6.
+def _units_of(address) {
+  var ip = address
+
+  if is_string(address) {
+    ip = Ip.parse(address)
+  } else if instance_of(address, SocketAddr) {
+    ip = address.ip()
+  }
+
+  var units = ip.to_list()
+
+  # ::ffff:a.b.c.d
+  if units.length() == 8 and
+      units[0] == 0 and
+      units[1] == 0 and
+      units[2] == 0 and
+      units[3] == 0 and
+      units[4] == 0 and
+      units[5] == 65535 {
+    return [
+      (units[6] / 256).floor(),
+      units[6] % 256,
+      (units[7] / 256).floor(),
+      units[7] % 256,
+    ]
+  }
+
+  return units
+}
+
+# A range as its units, the width of a unit in bits and the length of
+# its prefix in bits.
+def _range_of(item) {
+  if !is_string(item) {
+    raise ValueError('a network must be text, such as 10.0.0.0/8')
+  }
+
+  var parts = item.trim().split('/')
+
+  if parts.length() > 2 {
+    raise ValueError("'${item}' isn't an IP address or a range")
+  }
+
+  var units = nil
+
+  catch {
+    units = _units_of(Ip.parse(parts[0]))
+  } as _invalid {
+    raise ValueError("'${item}' isn't an IP address or a range")
+  }
+
+  var width = units.length() == 4 ? 8 : 16
+  var bits = units.length() * width
+  var prefix = bits
+
+  if parts.length() == 2 {
+    var text = parts[1]
+
+    if text.is_empty() or !text.match('/^[0-9]+$/') {
+      raise ValueError("'${item}' has no valid prefix length")
+    }
+
+    prefix = text.to_number()
+
+    if prefix > bits {
+      raise ValueError("'${item}' has a prefix longer than ${bits} bits")
+    }
+  }
+
+  return { units, width, prefix }
+}
+
+def _within(units, range) {
+  if units.length() != range.units.length() {
+    return false
+  }
+
+  var left = range.prefix
+  var index = 0
+
+  while left > 0 {
+    if left >= range.width {
+      if units[index] != range.units[index] {
+        return false
+      }
+
+      left -= range.width
+    } else {
+      var size = 2 ** (range.width - left)
+
+      if (units[index] / size).floor() != (range.units[index] / size).floor() {
+        return false
+      }
+
+      left = 0
+    }
+
+    index++
+  }
+
+  return true
+}
+
+/**
+ * How many more bytes of a header can be read without reading past it:
+ * `0` once the header is complete. Text that cannot start a header raises
+ * an error as soon as that is clear.
+ *
+ * @param bytes data: what has been read so far
+ * @returns number
+ * @throws ProxyProtocolError
+ */
+def wanted(data: bytes) {
+  var count = data.length()
+
+  if count < _SIGNATURE.length() {
+    if !_starts_like(data, _SIGNATURE) and
+        !_starts_like(data, _TEXT.to_bytes()) {
+      raise ProxyProtocolError(
+        "the connection doesn't start with a PROXY protocol header",
+      )
+    }
+
+    # The shortest header of either version is longer than this.
+    return _SIGNATURE.length() - count
+  }
+
+  if _starts_like(data, _SIGNATURE) {
+    if count < 16 {
+      return 16 - count
+    }
+
+    return 16 + data[14] * 256 + data[15] - count
+  }
+
+  if !_starts_like(data, _TEXT.to_bytes()) {
+    raise ProxyProtocolError(
+      "the connection doesn't start with a PROXY protocol header",
+    )
+  }
+
+  return _text_wanted(data)
+}
+
+# Whether `data` and `start` agree as far as both go.
+def _starts_like(data, start) {
+  var length = data.length() < start.length() ? data.length() : start.length()
+
+  iter var index = 0; index < length; index++ {
+    if data[index] != start[index] {
+      return false
+    }
+  }
+
+  return true
+}
+
+# The least that can still come of a header of version 1. Each field
+# has at least one character, so no read of this size goes past the end
+# of a valid header.
+def _text_wanted(data) {
+  var count = data.length()
+
+  iter var index = 0; index < count; index++ {
+    var byte = data[index]
+
+    if byte == 10 {
+      if index != count - 1 or data[index - 1] != 13 {
+        raise ProxyProtocolError('the PROXY protocol header is malformed')
+      }
+
+      return 0
+    }
+
+    if byte == 13 {
+      # Only as the end of the line.
+      if index < count - 2 or (index == count - 2 and data[count - 1] != 10) {
+        raise ProxyProtocolError('the PROXY protocol header is malformed')
+      }
+    } else if byte < 32 or byte > 126 {
+      raise ProxyProtocolError(
+        'the PROXY protocol header has a byte that is not text',
+      )
+    }
+  }
+
+  if count >= _LONGEST_TEXT {
+    raise ProxyProtocolError('the PROXY protocol header is too long')
+  }
+
+  if data[count - 1] == 13 {
+    return 1
+  }
+
+  var rest = data[_TEXT.length(), count].to_string()
+
+  if 'UNKNOWN'.starts_with(rest) {
+    return 'UNKNOWN\r\n'.length() - rest.length()
+  }
+
+  if rest.starts_with('UNKNOWN') {
+    return 2
+  }
+
+  var tokens = rest.split(' ')
+
+  if tokens.length() > _FIELDS {
+    raise ProxyProtocolError('the PROXY protocol header has too many fields')
+  }
+
+  var current = tokens.last()
+  var after = (_FIELDS - tokens.length()) * 2
+
+  if tokens.length() == 1 {
+    if !'TCP4'.starts_with(current) and !'TCP6'.starts_with(current) {
+      raise ProxyProtocolError(
+        'the PROXY protocol header has an unknown protocol',
+      )
+    }
+
+    return 4 - current.length() + after + 2
+  }
+
+  if tokens[0] != 'TCP4' and tokens[0] != 'TCP6' {
+    raise ProxyProtocolError(
+      'the PROXY protocol header has an unknown protocol',
+    )
+  }
+
+  return (current.is_empty() ? 1 : 0) + after + 2
+}
+
+/**
+ * Reads a complete header.
+ *
+ * @param bytes data: the whole header and nothing after it, as `wanted()`
+ *    measures it
+ * @returns ProxyHeader
+ * @throws ProxyProtocolError if it is not valid
+ */
+def parse(data: bytes) {
+  if wanted(data) != 0 {
+    raise ProxyProtocolError('the PROXY protocol header is incomplete')
+  }
+
+  if _starts_like(data, _SIGNATURE) {
+    return _parse_binary(data)
+  }
+
+  return _parse_text(data)
+}
+
+def _parse_text(data) {
+  var line = data[_TEXT.length(), data.length() - 2].to_string()
+  var header = ProxyHeader(1, data.length())
+
+  if line == 'UNKNOWN' or line.starts_with('UNKNOWN ') {
+    return header
+  }
+
+  var parts = line.split(' ')
+
+  if parts.length() != _FIELDS or (parts[0] != 'TCP4' and parts[0] != 'TCP6') {
+    raise ProxyProtocolError('the PROXY protocol header is malformed')
+  }
+
+  var is_v6 = parts[0] == 'TCP6'
+
+  header.source = _address(parts[1], parts[3], is_v6)
+  header.destination = _address(parts[2], parts[4], is_v6)
+
+  return header
+}
+
+# An address and port of a header of version 1.
+def _address(ip, port, is_v6) {
+  if is_v6 != ip.contains(':') {
+    raise ProxyProtocolError(
+      'the PROXY protocol header has an address of the wrong family',
+    )
+  }
+
+  if !port.match('/^(0|[1-9][0-9]{0,4})$/') or port.to_number() > 65535 {
+    raise ProxyProtocolError('the PROXY protocol header has an invalid port')
+  }
+
+  catch {
+    return SocketAddr.parse(is_v6 ? '[${ip}]:${port}' : '${ip}:${port}')
+  } as _invalid {
+    raise ProxyProtocolError('the PROXY protocol header has an invalid address')
+  }
+}
+
+def _parse_binary(data) {
+  var version = (data[12] / 16).floor()
+  var command = data[12] % 16
+  var family = (data[13] / 16).floor()
+  var transport = data[13] % 16
+  var header = ProxyHeader(2, data.length())
+
+  if version != 2 {
+    raise ProxyProtocolError(
+      'a binary PROXY protocol header must have version 2, and this one has ${version}',
+    )
+  }
+
+  if command > 1 {
+    raise ProxyProtocolError('the PROXY protocol header has an unknown command')
+  }
+
+  if transport > 2 or family > 3 {
+    raise ProxyProtocolError(
+      'the PROXY protocol header has an unknown kind of address',
+    )
+  }
+
+  var sizes = [0, 12, 36, 216]
+  var size = sizes[family]
+
+  if 16 + size > data.length() {
+    raise ProxyProtocolError('the PROXY protocol header is too short')
+  }
+
+  header.is_local = command == 0
+
+  # Addresses of Unix sockets mean nothing to the server.
+  if !header.is_local and (family == 1 or family == 2) {
+    var at = 16
+    var length = family == 1 ? 4 : 16
+
+    header.source = _binary_address(data, at, at + 2 * length, family)
+    header.destination = _binary_address(
+      data,
+      at + length,
+      at + 2 * length + 2,
+      family,
+    )
+  }
+
+  header.fields = _fields(data, 16 + size)
+
+  return header
+}
+
+def _binary_address(data, at, port_at, family) {
+  var port = data[port_at] * 256 + data[port_at + 1]
+
+  if family == 1 {
+    return SocketAddr.parse(
+      '${data[at]}.${data[at + 1]}.${data[at + 2]}.${data[at + 3]}:${port}',
+    )
+  }
+
+  var groups = []
+
+  iter var index = 0; index < 8; index++ {
+    var value = data[at + index * 2] * 256 + data[at + index * 2 + 1]
+
+    groups.append(value.hex())
+  }
+
+  return SocketAddr.parse('[${Ip.parse(":".join(groups)).to_string()}]:${port}')
+}
+
+def _fields(data, at) {
+  var found = []
+
+  while at < data.length() {
+    if at + 3 > data.length() {
+      raise ProxyProtocolError('the PROXY protocol header has a broken field')
+    }
+
+    var kind = data[at]
+    var length = data[at + 1] * 256 + data[at + 2]
+
+    if at + 3 + length > data.length() {
+      raise ProxyProtocolError('the PROXY protocol header has a broken field')
+    }
+
+    found.append([kind, data[at + 3, at + 3 + length]])
+    at += 3 + length
+  }
+
+  return found
+}
+
+/**
+ * Reads a header from a socket in non-blocking mode, a piece at a time,
+ * for a loop that waits for the socket to be readable between calls.
+ *
+ * ```zuri,ignore
+ * var reader = proxy_protocol.HeaderReader(client)
+ *
+ * # Whenever the socket is readable:
+ * var header = reader.step()
+ *
+ * if header != nil {
+ *   # The header is complete. What follows is the client's data.
+ * }
+ * ```
+ *
+ * @printable
+ */
+class HeaderReader {
+  var _socket
+  var _data
+
+  /**
+   * @param TcpStream socket
+   */
+  @new(socket) {
+    self._socket = socket
+    self._data = bytes(0)
+  }
+
+  /**
+   * Reads what has arrived of the header, without waiting.
+   *
+   * @returns ?ProxyHeader: the header once it is complete, after which the
+   *    socket has its addresses, or `nil` until then
+   * @throws ProxyProtocolError if the header is not valid, or the connection
+   *    closed first
+   */
+  step() {
+    while true {
+      var more = wanted(self._data)
+
+      if more == 0 {
+        return _apply(self._socket, parse(self._data))
+      }
+
+      var piece = self._socket.try_read(more)
+
+      if piece == nil {
+        return nil
+      }
+
+      if piece.is_empty() {
+        raise ProxyProtocolError(
+          'the connection closed before its PROXY protocol header was complete',
+        )
+      }
+
+      self._data.extend(piece)
+    }
+  }
+
+  to_string() {
+    return '<HeaderReader ${self._data.length()} bytes>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * Reads a header from a socket in blocking mode.
+ *
+ * @param TcpStream socket
+ * @param number timeout: how long to wait for the whole header, in
+ *    milliseconds
+ * @returns ProxyHeader: the socket has its addresses from then on
+ * @throws ProxyProtocolError if the header is not valid, or it did not arrive
+ *    in time
+ */
+def read(socket, timeout: number) {
+  var before = socket.get_read_timeout()
+  var deadline = time() + timeout / 1000
+  var data = bytes(0)
+  var header = nil
+
+  catch {
+    while header == nil {
+      var more = wanted(data)
+
+      if more == 0 {
+        header = parse(data)
+        break
+      }
+
+      var left = ((deadline - time()) * 1000).ceil()
+
+      if left <= 0 {
+        raise ProxyProtocolError(
+          'the PROXY protocol header did not arrive in ${timeout} ms',
+        )
+      }
+
+      socket.set_read_timeout(left)
+
+      var piece = nil
+
+      catch {
+        piece = socket.read(more)
+      } as problem {
+        raise ProxyProtocolError(
+          'the PROXY protocol header did not arrive in ${timeout} ms: ${problem.message}',
+        )
+      }
+
+      if piece == nil or piece.is_empty() {
+        raise ProxyProtocolError(
+          'the connection closed before its PROXY protocol header was complete',
+        )
+      }
+
+      data.extend(piece)
+    }
+  } as problem
+
+  socket.set_read_timeout(before)
+
+  if problem != nil {
+    raise problem
+  }
+
+  return _apply(socket, header)
+}
+
+def _apply(socket, header) {
+  socket.use_proxy_header(header)
+
+  return header
+}
+
+/**
+ * Writes a header, as a load balancer sends it.
+ *
+ * @param ?SocketAddr source: where the client connected from, or `nil`
+ *    for a header without addresses
+ * @param ?SocketAddr destination: where it connected to
+ * @param ?number version: `1` or `2`, by default `2`
+ * @returns bytes
+ * @throws ValueError if only one address is given, or they are of
+ *    different families
+ */
+def encode(source, destination, version: ?number) {
+  var chosen = version == nil ? 2 : version
+
+  if chosen != 1 and chosen != 2 {
+    raise ValueError('the PROXY protocol has versions 1 and 2')
+  }
+
+  if (source == nil) != (destination == nil) {
+    raise ValueError('a header has both addresses or neither')
+  }
+
+  var is_v6 = false
+
+  if source != nil {
+    is_v6 = source.ip().to_list().length() == 8
+
+    if is_v6 != (destination.ip().to_list().length() == 8) {
+      raise ValueError('both addresses of a header are of the same family')
+    }
+  }
+
+  if chosen == 1 {
+    if source == nil {
+      return 'PROXY UNKNOWN\r\n'.to_bytes()
+    }
+
+    return 'PROXY ${is_v6 ? "TCP6" : "TCP4"} ${source.ip().to_string()} ${destination.ip().to_string()} ${source.port()} ${destination.port()}\r\n'
+        .to_bytes()
+  }
+
+  var data = _SIGNATURE.clone()
+
+  if source == nil {
+    data.extend(bytes([32, 0, 0, 0]))
+
+    return data
+  }
+
+  var body = bytes(0)
+
+  for address in [source, destination] {
+    for unit in address.ip().to_list() {
+      if is_v6 {
+        body.append((unit / 256).floor())
+        body.append(unit % 256)
+      } else {
+        body.append(unit)
+      }
+    }
+  }
+
+  for address in [source, destination] {
+    body.append((address.port() / 256).floor())
+    body.append(address.port() % 256)
+  }
+
+  data.extend(
+    bytes([
+      33,
+      is_v6 ? 33 : 17,
+      (body.length() / 256).floor(),
+      body.length() % 256,
+    ]),
+  )
+  data.extend(body)
+
+  return data
+}

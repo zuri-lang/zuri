@@ -166,4 +166,8 @@ jobs:
           # The site is fully regenerated each time, so the branch holds
           # the current render rather than an accumulation of old ones.
           force_orphan: true
+          # Pages serves this branch and keeps its custom domain in a
+          # CNAME file at the root. A branch replaced without that file
+          # loses the domain, so the file is written on each publish.
+          cname: zurilang.org
           commit_message: 'docs: publish ${{ github.sha }}'

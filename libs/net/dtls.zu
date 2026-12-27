@@ -95,9 +95,8 @@ class DtlsConfig {
    * Chooses where trusted root certificate authorities come
    * from. Same meaning as `tls.TlsConfig.set_root_store()`.
    *
-   * @param string mode: `'bundled'` or `'native'`
-   * @throws Error if `mode` is neither, or (for `'native'`) if
-   *    the OS trust store can't be read
+   * @param string mode: `'system'`, `'native'` or `'bundled'`
+   * @throws Error if `mode` is none of these
    */
   set_root_store(mode) {
     _net_dtls.dtls_config_set_root_store(self._ptr, mode)
@@ -108,7 +107,7 @@ class DtlsConfig {
    * trusted roots. Same meaning as `tls.TlsConfig.add_ca_pem()`.
    *
    * @param string pem: One or more PEM-encoded CA certificates
-   * @throws Error if none of the certificates in `pem` could be
+   * @throws Error if `pem` holds no certificate, or one that cannot be
    *    parsed
    */
   add_ca_pem(pem) {

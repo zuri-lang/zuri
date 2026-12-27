@@ -10,8 +10,8 @@ import net
 import os
 import os.process { spawn }
 import test { * }
+import zuri.package.archive
 
-import ..archive
 import ..fsx
 import ..releases
 

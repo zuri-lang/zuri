@@ -1,0 +1,406 @@
+/**
+ * @module wire
+ *
+ * The data types SSH messages are built from, as RFC 4251 defines them:
+ * bytes, booleans, 32- and 64-bit integers in network order, strings
+ * with a length in front, multiple-precision integers and comma-separated
+ * name lists.
+ *
+ * ```zuri
+ * import ssh.wire { Reader, Writer }
+ *
+ * var data = Writer().byte(20).string('ssh-ed25519').name_list(['a', 'b']).uint32(7).to_bytes()
+ * var reader = Reader(data)
+ *
+ * echo reader.byte()
+ * echo reader.text()
+ * echo reader.name_list()
+ * echo reader.uint32()
+ * echo reader.is_done()
+ * ```
+ *
+ * ```console
+ * 20
+ * ssh-ed25519
+ * [a, b]
+ * 7
+ * true
+ * ```
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import convert
+import struct
+
+import .errors { ProtocolError }
+
+/**
+ * Builds a message one field at a time.
+ *
+ * @printable
+ */
+class Writer {
+
+  @new() {
+    self._data = bytes(0)
+  }
+
+  /**
+   * @param number value: 0 to 255.
+   * @returns Writer itself.
+   */
+  byte(value: number) {
+    self._data.append(value)
+
+    return self
+  }
+
+  /**
+   * @param bool value
+   * @returns Writer itself.
+   */
+  boolean(value: bool) {
+    self._data.append(value ? 1 : 0)
+
+    return self
+  }
+
+  /**
+   * @param number value
+   * @returns Writer itself.
+   */
+  uint32(value: number) {
+    self._data.extend(struct.pack('N', value))
+
+    return self
+  }
+
+  /**
+   * @param number value
+   * @returns Writer itself.
+   */
+  uint64(value: number) {
+    self._data.extend(struct.pack('J', value))
+
+    return self
+  }
+
+  /**
+   * A string: its length as a `uint32`, then its bytes. Text is written
+   * as UTF-8.
+   *
+   * @param {string|bytes} value
+   * @returns Writer itself.
+   */
+  string(value: string|bytes) {
+    var data = is_string(value) ? value.to_bytes() : value
+
+    self._data.extend(struct.pack('N', data.length()))
+    self._data.extend(data)
+
+    return self
+  }
+
+  /**
+   * A multiple-precision integer, in two's complement with no leading
+   * byte it doesn't need. Bytes are read as an unsigned number, the
+   * way key parts and shared secrets come.
+   *
+   * @param {bytes|bigint} value
+   * @returns Writer itself.
+   */
+  mpint(value) {
+    return self.string(encode_mpint(value))
+  }
+
+  /**
+   * A comma-separated list of names.
+   *
+   * @param list names
+   * @returns Writer itself.
+   */
+  name_list(names: list) {
+    return self.string(','.join(names))
+  }
+
+  /**
+   * Bytes as they are, with no length in front.
+   *
+   * @param bytes data
+   * @returns Writer itself.
+   */
+  raw(data: bytes) {
+    self._data.extend(data)
+
+    return self
+  }
+
+  /**
+   * How many bytes have been written.
+   *
+   * @returns number
+   */
+  length() {
+    return self._data.length()
+  }
+
+  /**
+   * What has been written.
+   *
+   * @returns bytes
+   */
+  to_bytes() {
+    return self._data
+  }
+
+  to_string() {
+    return '<Writer ${self._data.length()} bytes>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * Reads a message one field at a time.
+ *
+ * Every read raises `ProtocolError` when the message ends before the
+ * field does, so a malformed message from a peer never reads past its
+ * end.
+ *
+ * @printable
+ */
+class Reader {
+
+  /**
+   * @param bytes data
+   * @param ?number offset: where to start.
+   */
+  @new(data: bytes, offset: ?number) {
+    self._data = data
+    self._at = offset or 0
+  }
+
+  _need(count: number) {
+    if self._at + count > self._data.length() {
+      raise ProtocolError('a message ended in the middle of a field', 2)
+    }
+  }
+
+  /**
+   * @returns number
+   */
+  byte() {
+    self._need(1)
+
+    var value = self._data[self._at]
+
+    self._at++
+
+    return value
+  }
+
+  /**
+   * @returns bool
+   */
+  boolean() {
+    return self.byte() != 0
+  }
+
+  /**
+   * @returns number
+   */
+  uint32() {
+    self._need(4)
+
+    var value = struct.unpack('N:v', self._data, self._at).v
+
+    self._at += 4
+
+    return value
+  }
+
+  /**
+   * @returns number
+   */
+  uint64() {
+    self._need(8)
+
+    var value = struct.unpack('J:v', self._data, self._at).v
+
+    self._at += 8
+
+    return value
+  }
+
+  /**
+   * A string, as bytes.
+   *
+   * @returns bytes
+   */
+  string() {
+    var length = self.uint32()
+
+    self._need(length)
+
+    var value = self._data[self._at, self._at + length]
+
+    self._at += length
+
+    return value
+  }
+
+  /**
+   * A string, as UTF-8 text.
+   *
+   * @returns string
+   */
+  text() {
+    return self.string().to_string()
+  }
+
+  /**
+   * A multiple-precision integer, as the unsigned big-endian bytes of
+   * its value without any leading zero byte, which is how keys and
+   * shared secrets use one.
+   *
+   * @returns bytes
+   * @throws ProtocolError if the number is negative.
+   */
+  mpint() {
+    var value = self.string()
+
+    if !value.is_empty() and value[0] >= 0x80 {
+      raise ProtocolError('a negative number where none can be', 2)
+    }
+
+    return value.length() > 0 and value[0] == 0 ? value[1, value.length()] : value
+  }
+
+  /**
+   * A multiple-precision integer, as a bigint.
+   *
+   * @returns bigint
+   */
+  bigint() {
+    var value = self.mpint()
+
+    return value.is_empty() ? 0n : convert.bytes_to_hex(value).to_bigint(16)
+  }
+
+  /**
+   * A comma-separated list of names.
+   *
+   * @returns list
+   */
+  name_list() {
+    var text = self.text()
+
+    return text == '' ? [] : text.split(',')
+  }
+
+  /**
+   * The next `count` bytes as they are.
+   *
+   * @param number count
+   * @returns bytes
+   */
+  raw(count: number) {
+    self._need(count)
+
+    var value = self._data[self._at, self._at + count]
+
+    self._at += count
+
+    return value
+  }
+
+  /**
+   * Everything not yet read.
+   *
+   * @returns bytes
+   */
+  rest() {
+    var value = self._data[self._at, self._data.length()]
+
+    self._at = self._data.length()
+
+    return value
+  }
+
+  /**
+   * How many bytes are left.
+   *
+   * @returns number
+   */
+  remaining() {
+    return self._data.length() - self._at
+  }
+
+  /**
+   * Whether every byte has been read.
+   *
+   * @returns bool
+   */
+  is_done() {
+    return self._at >= self._data.length()
+  }
+
+  /**
+   * Where the next read starts.
+   *
+   * @returns number
+   */
+  position() {
+    return self._at
+  }
+
+  to_string() {
+    return '<Reader ${self._at}/${self._data.length()}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * The bytes of a multiple-precision integer: two's complement, big
+ * endian, with no leading byte it doesn't need. Bytes are read as an
+ * unsigned number, and a zero byte goes in front when the top bit is
+ * set, so it stays positive.
+ *
+ * @param {bytes|bigint} value
+ * @returns bytes
+ */
+def encode_mpint(value) {
+  if is_bigint(value) {
+    return value.is_zero() ? bytes(0) : value.to_bytes('big')
+  }
+
+  var at = 0
+
+  while at < value.length() and value[at] == 0 {
+    at++
+  }
+
+  if at == value.length() {
+    return bytes(0)
+  }
+
+  var digits = at == 0 ? value : value[at, value.length()]
+
+  if digits[0] >= 0x80 {
+    var padded = bytes([0])
+
+    padded.extend(digits)
+
+    return padded
+  }
+
+  return digits
+}

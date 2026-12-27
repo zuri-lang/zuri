@@ -1,0 +1,80 @@
+/**
+ * A child process on a pseudo-terminal, with its output collected
+ * through a notifier socket on a `net.Poller` instead of blocking reads.
+ * Pseudo-terminals are Unix only, so Windows prints the same lines
+ * without running anything.
+ */
+
+import net
+import os
+
+var expected = [
+  'first size: 30 100',
+  'terminal: yes',
+  'second size: 40 120',
+  'got: hello',
+]
+
+def collect(process, poller, notifier, until: string) {
+  var seen = ''
+
+  while !seen.contains(until) {
+    var ready = poller.wait(10000)
+
+    if ready.is_empty() {
+      raise Error('timed out waiting for "${until}", have ${seen}')
+    }
+
+    notifier.try_read(64)
+
+    var chunk = process.try_read_stdout()
+
+    if chunk == nil {
+      break
+    }
+
+    seen += chunk.to_string()
+  }
+
+  return seen.replace('\r', '')
+}
+
+if os.platform == 'windows' {
+  for line in expected {
+    echo line
+  }
+} else {
+  var script = 'echo "first size: $(stty size)"; [ -t 0 ] && echo "terminal: yes"; ' +
+      'read line; echo "second size: $(stty size)"; echo "got: $line"'
+  var child = os.spawn(
+    'sh',
+    ['-c', script],
+    {
+      pty: {
+        cols: 100,
+        rows: 30,
+        modes: { ECHO: 0 },
+      },
+      notify: true,
+    },
+  )
+  var notifier = child.notifier()
+  var poller = net.Poller()
+
+  poller.add(notifier, 1, net.READABLE)
+
+  var output = collect(child, poller, notifier, 'terminal: yes')
+
+  child.resize(120, 40)
+  child.write_stdin('hello\n')
+  output += collect(child, poller, notifier, 'got: hello')
+  child.wait()
+
+  for line in output.split('\n') {
+    if line.trim() != '' {
+      echo line.trim()
+    }
+  }
+
+  assert child.has_pty(), 'expected a pty'
+}

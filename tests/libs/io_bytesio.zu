@@ -213,6 +213,37 @@ assert raises(@() {
     'reading from a deleted BytesIO must raise'
 ok('BytesIO.delete() disables further use')
 
+var given = 'hello'.to_bytes()
+var editor = io.BytesIO(given, 'r+')
+editor.seek(1, io.SEEK_SET)
+editor.puts('EY')
+assert editor.source.to_string() == 'hEYlo',
+    'a write after seek() must overwrite at that position'
+assert given.to_string() == 'hello',
+    'writing must never change the bytes the BytesIO was given'
+editor.seek(7, io.SEEK_SET)
+editor.puts('!')
+assert editor.source == bytes([0x68, 0x45, 0x59, 0x6c, 0x6f, 0, 0, 0x21]),
+    'a write past the end must leave a gap of zero bytes'
+ok('BytesIO writes where seek() left it, and only on its own copy')
+
+var appender = io.BytesIO('ab'.to_bytes(), 'a')
+appender.seek(0, io.SEEK_SET)
+appender.puts('c')
+assert appender.source.to_string() == 'abc',
+    'a BytesIO opened with a must write at the end whatever its position'
+ok('BytesIO in a mode always appends')
+
+var grown = io.BytesIO(bytes(0), 'w+')
+iter var piece = 0; piece < 64; piece++ {
+  grown.puts(bytes(65536))
+}
+assert grown.source.length() == 64 * 65536,
+    'many writes must add up to the whole buffer'
+assert grown.read().length() == 64 * 65536,
+    'what was written must be readable back from the start'
+ok('BytesIO grows across many writes and reads back whole')
+
 # ===========================================================================
 # Final summary
 # ===========================================================================

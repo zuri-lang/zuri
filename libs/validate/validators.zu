@@ -869,6 +869,30 @@ def not_nil() {
 }
 
 # ---------------------------------------------------------------------------
+# Cleaning
+# ---------------------------------------------------------------------------
+
+/**
+ * Removes the whitespace around a string before the rules after it run.
+ *
+ * @returns Validator
+ */
+def trim() {
+  return Validator().trim()
+}
+
+/**
+ * Replaces the value with what `fn` returns for it before the rules after
+ * it run. `fn` isn't called for nil.
+ *
+ * @param  function fn  `@(value) -> any`
+ * @returns Validator
+ */
+def transform(fn: function) {
+  return Validator().transform(fn)
+}
+
+# ---------------------------------------------------------------------------
 # Custom rules
 # ---------------------------------------------------------------------------
 

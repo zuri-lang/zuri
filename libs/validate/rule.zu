@@ -78,6 +78,18 @@ class Rule {
   }
 
   /**
+   * Returns the value that this rule and the rules after it check, and that
+   * ends up in the `values` of the result. Override it in a rule that cleans
+   * the value, such as `trim()`. By default, the value stays as it is.
+   *
+   * @param  any  value  The value of the field being validated.
+   * @returns any
+   */
+  clean(value) {
+    return value
+  }
+
+  /**
    * Returns `true` when the value satisfies this rule, `false` otherwise.
    *
    * @param  any  value  The value of the field being validated.

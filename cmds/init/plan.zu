@@ -419,7 +419,9 @@ def wants_git(parsed, directory: string) {
 }
 
 /**
- * Whether `directory`, or anything above it, already holds a `.git`.
+ * Whether `directory`, or anything above it, already holds a `.git`. It
+ * is a directory in a repository, and a file in a worktree or a
+ * submodule.
  *
  * @param string directory
  * @returns bool
@@ -428,7 +430,9 @@ def inside_git_repo(directory: string) {
   var here = os.abs_path(directory)
 
   while true {
-    if os.dir_exists(os.join_paths(here, '.git')) {
+    var mark = os.join_paths(here, '.git')
+
+    if os.dir_exists(mark) or file(mark).exists() {
       return true
     }
 

@@ -21,13 +21,13 @@
 
 import os
 import os.process { spawn }
+import zuri.package.archive
+import zuri.package.manifest as manifest_module
+import zuri.package.names
 
-import .archive
 import .errors { CommandError }
 import .files
 import .fsx
-import .manifest as manifest_module
-import .names
 import .paths
 import .registry { cached_archive }
 
@@ -289,7 +289,7 @@ def _read_manifest_from(path: string) {
     raise GitError('the repository doesn\'t have a project.toml at its root')
   }
 
-  return manifest_module.parse(text, 'project.toml')
+  return manifest_module.parse_manifest(text, 'project.toml')
 }
 
 /**
@@ -315,7 +315,7 @@ def pack_checkout(
     )
   }
 
-  var found = manifest_module.load(manifest_path)
+  var found = manifest_module.load_manifest(manifest_path)
   var declared = found.name()
 
   if declared == nil {

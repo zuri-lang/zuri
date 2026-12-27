@@ -1,0 +1,1163 @@
+#!-- part of the http module
+
+/**
+ * @module http.oauth2.client
+ *
+ * `Client`, an application's registration with an OAuth 2.0
+ * authorization server, and everything it can ask that server for.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import ..request { build_query_string, parse_query_string }
+import ..util
+import .auth { BearerAuth }
+import .errors { * }
+import .login {
+  AuthorizationRequest,
+  PENDING_LIFETIME,
+  challenge,
+  keep,
+  random_value,
+  take,
+}
+import .metadata { KeySet, check_endpoint, new_http_client }
+import .resource { Introspector }
+import .token { DeviceAuthorization, Token }
+
+import base64
+import json
+import jwt
+import os
+
+# Every option a client takes.
+var _OPTIONS = [
+  'client_id',
+  'client_secret',
+  'redirect_uri',
+  'scopes',
+  'issuer',
+  'authorization_url',
+  'token_url',
+  'revocation_url',
+  'introspection_url',
+  'userinfo_url',
+  'device_authorization_url',
+  'jwks_url',
+  'token_auth_method',
+  'signer',
+  'pkce',
+  'clock_tolerance',
+  'http_client',
+  'metadata',
+]
+
+var _ENDPOINTS = [
+  'authorization_url',
+  'token_url',
+  'revocation_url',
+  'introspection_url',
+  'userinfo_url',
+  'device_authorization_url',
+  'jwks_url',
+]
+
+var _AUTH_METHODS = [
+  'client_secret_basic',
+  'client_secret_post',
+  'private_key_jwt',
+  'none',
+]
+
+# The parameters an authorization request sets itself, which `params`
+# can't replace.
+var _RESERVED = [
+  'response_type',
+  'client_id',
+  'redirect_uri',
+  'scope',
+  'state',
+  'code_challenge',
+  'code_challenge_method',
+  'nonce',
+]
+
+# What an ID token may be signed with. The HMAC algorithms are only
+# accepted from a client with a secret, which is their key.
+var _ID_TOKEN_ALGORITHMS = [
+  'RS256',
+  'RS384',
+  'RS512',
+  'PS256',
+  'PS384',
+  'PS512',
+  'ES256',
+  'ES384',
+  'EdDSA',
+]
+var _HMAC_ALGORITHMS = ['HS256', 'HS384', 'HS512']
+
+var _DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
+var _ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
+
+/**
+ * An application's registration with one authorization server.
+ *
+ * Build one with `oauth2.discover()`, which reads the server's endpoints
+ * from its metadata, or with `oauth2.client()`, which takes them as
+ * options. A client keeps a connection to the server open between
+ * calls, so build it once, in each worker's `setup` when the server runs
+ * on several.
+ *
+ * Every call that reaches the server waits for its answer, and a
+ * handler that makes one holds its worker until the answer comes.
+ *
+ * @printable
+ */
+class Client {
+
+  /**
+   * The client's identifier at the authorization server.
+   * @type string
+   */
+  var client_id
+
+  /**
+   * The authorization server's issuer identifier, or `nil` when it's
+   * not known.
+   * @type ?string
+   */
+  var issuer
+
+  /**
+   * Where the provider sends a visitor back to after a sign-in, or
+   * `nil` when the client doesn't sign anyone in.
+   * @type ?string
+   */
+  var redirect_uri
+
+  /**
+   * The scopes asked for when a call doesn't name its own.
+   * @type list
+   */
+  var scopes = []
+
+  var _secret
+  var _endpoints = {}
+  var _method
+  var _signer
+  var _pkce = true
+  var _tolerance = 60
+  var _http
+  var _metadata = {}
+  var _keys
+
+  /**
+   * @param dict options: see `oauth2.client()`
+   * @throws OAuthError if an option is missing or can't be meant
+   */
+  @new(options: dict) {
+    for name in options.keys() {
+      if !_OPTIONS.contains(name) {
+        raise OAuthError("'${name}' is not an oauth2 client option")
+      }
+    }
+
+    var client_id = options.get('client_id', nil)
+
+    if !is_string(client_id) or client_id.is_empty() {
+      raise OAuthError('an oauth2 client needs its client_id')
+    }
+
+    var secret = options.get('client_secret', nil)
+
+    if secret != nil and (!is_string(secret) or secret.is_empty()) {
+      raise OAuthError('client_secret has to be a string')
+    }
+
+    self.client_id = client_id
+    self._secret = secret
+    self._endpoints = {}
+
+    for name in _ENDPOINTS {
+      var value = options.get(name, nil)
+
+      check_endpoint(name, value)
+
+      if value != nil {
+        self._endpoints[name] = value
+      }
+    }
+
+    var issuer = options.get('issuer', nil)
+
+    if issuer != nil and !is_string(issuer) {
+      raise OAuthError('issuer has to be a URL')
+    }
+
+    self.issuer = issuer
+
+    var redirect_uri = options.get('redirect_uri', nil)
+
+    if redirect_uri != nil and
+        (!is_string(redirect_uri) or !redirect_uri.contains('://')) {
+      raise OAuthError(
+        'redirect_uri has to be an absolute URL, the one registered with ' +
+            'the provider',
+      )
+    }
+
+    self.redirect_uri = redirect_uri
+    self.scopes = _scope_list(options.get('scopes', []), 'scopes')
+
+    var metadata = options.get('metadata', nil)
+    self._metadata = is_dict(metadata) ? metadata : {}
+
+    self._signer = options.get('signer', nil)
+    self._method = self._auth_method(options.get('token_auth_method', nil))
+
+    var pkce = options.get('pkce', true)
+
+    if !is_bool(pkce) {
+      raise OAuthError('pkce has to be true or false')
+    }
+
+    self._pkce = pkce
+
+    var tolerance = options.get('clock_tolerance', 60)
+
+    if !is_number(tolerance) or tolerance < 0 {
+      raise OAuthError('clock_tolerance has to be a number of seconds')
+    }
+
+    self._tolerance = tolerance
+    self._http = options.get('http_client', nil) or new_http_client()
+  }
+
+  /**
+   * The authorization server's metadata, as `oauth2.discover()` fetched
+   * it, or an empty dictionary for a client built with
+   * `oauth2.client()`.
+   *
+   * @returns dict
+   */
+  metadata() {
+    return self._metadata.clone()
+  }
+
+  # ----------------------------------------------------------------
+  # Signing in
+  # ----------------------------------------------------------------
+
+  /**
+   * Starts a sign-in: keeps what checking the visitor's return needs in
+   * their session, and redirects them to the provider.
+   *
+   * ```zuri,ignore
+   * server.get('/auth/github', @(request, response) {
+   *   github.redirect(request, response)
+   * })
+   * ```
+   *
+   * It needs `http.session()`. The session cookie has to be sent when
+   * the provider sends the visitor back, which a `same_site` of `'Lax'`
+   * (the default) or `'None'` allows and `'Strict'` doesn't.
+   *
+   * @param HttpRequest request
+   * @param HttpResponse response
+   * @param ?dict options: as for `authorization_request()`
+   * @returns AuthorizationRequest
+   * @throws OAuthError if the client has no authorization endpoint or
+   *    redirect URI
+   * @throws SessionError if `http.session()` isn't registered
+   */
+  redirect(request, response, options: ?dict) {
+    var pending = self.authorization_request(options)
+
+    keep(request.session(), pending)
+    response.redirect(pending.url, 302)
+
+    return pending
+  }
+
+  /**
+   * Finishes a sign-in when the provider sends the visitor back, and
+   * returns their token.
+   *
+   * ```zuri,ignore
+   * server.get('/auth/github/callback', @(request, response) {
+   *   var token = github.callback(request)
+   *
+   *   request.session().regenerate()
+   *   request.session().set('account', account_for(token))
+   *   response.redirect('/')
+   * })
+   * ```
+   *
+   * The sign-in it finishes is taken out of the session, so the same
+   * callback can't be used twice. Call `regenerate()` on the session
+   * once the visitor is signed in, as for any other sign-in.
+   *
+   * @param HttpRequest request
+   * @returns Token
+   * @throws AuthorizationError if the provider sent an error, such as
+   *    `access_denied` when the visitor declined
+   * @throws CallbackError if the callback isn't the end of a sign-in
+   *    that this client started in this session
+   * @throws TokenError if the token endpoint refuses the code
+   * @throws IdTokenError if the ID token fails a check
+   */
+  callback(request) {
+    var params = _first_values(request.query)
+    var state = params.get('state', nil)
+
+    if !is_string(state) or state.is_empty() {
+      raise CallbackError(
+        'the callback carries no state, so it is not the end of a sign-in ' +
+            'this server started',
+      )
+    }
+
+    var session = request.session()
+    var pending = take(session, state)
+
+    if pending == nil {
+      var hint = session.is_new()
+          ? '. The request came without a session this server knows: a ' +
+                'SameSite=Strict session cookie is not sent on the ' +
+                "provider's redirect, and an expired session loses its " +
+                'sign-ins'
+          : ''
+
+      raise CallbackError(
+        "the callback's state matches no sign-in in progress" + hint,
+      )
+    }
+
+    return self.complete(params, pending)
+  }
+
+  /**
+   * The first half of a sign-in without a session: where to send the
+   * visitor, and what `complete()` needs when they come back. Keep it
+   * where only this server can read it.
+   *
+   * @param ?dict options: `scopes` (the client's own by default),
+   *    `redirect_uri` (the client's own by default) and `params`, a
+   *    dictionary of further parameters for the provider, such as
+   *    `prompt`, `login_hint` or `access_type`
+   * @returns AuthorizationRequest
+   * @throws OAuthError if the client has no authorization endpoint or
+   *    redirect URI, or `params` tries to set a parameter the client
+   *    sets itself
+   */
+  authorization_request(options: ?dict) {
+    var settings = options == nil ? {} : options
+    var redirect_uri = settings.get('redirect_uri', self.redirect_uri)
+
+    if redirect_uri == nil {
+      raise OAuthError('a sign-in needs a redirect_uri')
+    }
+
+    var scopes = _scope_list(settings.get('scopes', self.scopes), 'scopes')
+    var extra = settings.get('params', nil) or {}
+
+    for name in extra.keys() {
+      if _RESERVED.contains(name) {
+        raise OAuthError("params can't set '${name}', which the client sets")
+      }
+    }
+
+    var openid = scopes.contains('openid')
+
+    if openid and self.issuer == nil {
+      raise OAuthError(
+        'a sign-in that asks for openid needs the issuer to check the ID ' +
+            'token against; give the client one, or build it with discover()',
+      )
+    }
+
+    var state = random_value()
+    var verifier = self._pkce ? random_value() : nil
+    var nonce = openid ? random_value() : nil
+
+    var query = {
+      response_type: 'code',
+      client_id: self.client_id,
+      redirect_uri,
+    }
+
+    if !scopes.is_empty() {
+      query['scope'] = ' '.join(scopes)
+    }
+
+    query['state'] = state
+
+    if verifier != nil {
+      query['code_challenge'] = challenge(verifier)
+      query['code_challenge_method'] = 'S256'
+    }
+
+    if nonce != nil {
+      query['nonce'] = nonce
+    }
+
+    query.extend(extra)
+
+    var base = self._endpoint('authorization_url')
+    var joiner = base.contains('?') ? '&' : '?'
+
+    return AuthorizationRequest({
+      url: base + joiner + build_query_string(query),
+      state,
+      nonce,
+      code_verifier: verifier,
+      redirect_uri,
+      scopes,
+      client: self._identity(),
+      created_at: time(),
+    })
+  }
+
+  /**
+   * The second half of a sign-in without a session: checks the
+   * parameters the provider sent the visitor back with against
+   * `pending`, and exchanges the code for a token.
+   *
+   * @param dict params: the callback's query parameters, one value each
+   * @param {AuthorizationRequest|dict} pending: what
+   *    `authorization_request()` returned, or its `to_dict()`
+   * @returns Token
+   * @throws AuthorizationError if the provider sent an error
+   * @throws CallbackError if the parameters don't belong to `pending`
+   * @throws TokenError if the token endpoint refuses the code
+   * @throws IdTokenError if the ID token fails a check
+   */
+  complete(params: dict, pending) {
+    if is_dict(pending) {
+      pending = AuthorizationRequest.from_dict(pending)
+    }
+
+    var state = params.get('state', nil)
+
+    if !is_string(state) or !util.secure_equals(state, pending.state) {
+      raise CallbackError(
+        "the callback's state is not the one its sign-in sent",
+      )
+    }
+
+    if pending.client != self._identity() {
+      raise CallbackError('the sign-in was started by another client')
+    }
+
+    if pending.is_expired() {
+      raise CallbackError(
+        'the sign-in started more than ${PENDING_LIFETIME} seconds ago',
+      )
+    }
+
+    # RFC 9207: a provider that names itself in the response must be
+    # the one this client sent the visitor to.
+    var iss = params.get('iss', nil)
+
+    if iss != nil {
+      if iss != self.issuer {
+        raise CallbackError(
+          "the callback's iss is '${iss}', and this client's issuer is " +
+              "'${self.issuer}'",
+        )
+      }
+    } else if self._metadata.get(
+          'authorization_response_iss_parameter_supported',
+          false,
+        ) ==
+        true {
+      raise CallbackError(
+        'the callback has no iss, which this provider says it always sends',
+      )
+    }
+
+    var error = params.get('error', nil)
+
+    if error != nil {
+      raise AuthorizationError(
+        'the provider refused the sign-in: ${error}',
+        error,
+        params.get('error_description', nil),
+        params.get('error_uri', nil),
+      )
+    }
+
+    var code = params.get('code', nil)
+
+    if !is_string(code) or code.is_empty() {
+      raise CallbackError('the callback carries no code')
+    }
+
+    var form = {
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: pending.redirect_uri,
+    }
+
+    if pending.code_verifier != nil {
+      form['code_verifier'] = pending.code_verifier
+    }
+
+    var token = self._token_request(form, pending.scopes)
+
+    if pending.scopes.contains('openid') {
+      if token.id_token == nil {
+        raise IdTokenError(
+          'the provider sent no ID token for a sign-in that asked for openid',
+        )
+      }
+
+      token.claims = self._check_id_token(token.id_token, pending.nonce, nil)
+    }
+
+    return token
+  }
+
+  # ----------------------------------------------------------------
+  # Other grants
+  # ----------------------------------------------------------------
+
+  /**
+   * Gets a token for the application itself, with the client
+   * credentials grant.
+   *
+   * @param ?dict options: `scopes` (the client's own by default),
+   *    `resource`, the API or APIs the token is for (RFC 8707), and
+   *    `params`, further parameters for the token endpoint, such as the
+   *    `audience` that some providers want
+   * @returns Token
+   * @throws TokenError if the token endpoint refuses
+   */
+  client_credentials(options: ?dict) {
+    var settings = options == nil ? {} : options
+    var scopes = _scope_list(settings.get('scopes', self.scopes), 'scopes')
+    var form = { grant_type: 'client_credentials' }
+
+    if !scopes.is_empty() {
+      form['scope'] = ' '.join(scopes)
+    }
+
+    var resource = settings.get('resource', nil)
+
+    if resource != nil {
+      form['resource'] = resource
+    }
+
+    _add_params(form, settings.get('params', nil))
+
+    return self._token_request(form, scopes)
+  }
+
+  /**
+   * Gets a new token with a refresh token.
+   *
+   * A server that doesn't send a new refresh token expects the old one
+   * to be used again, so the new token keeps it. A new ID token is
+   * checked against the old one's subject.
+   *
+   * @param {Token|string} token: the token to renew, or its refresh
+   *    token
+   * @returns Token
+   * @throws OAuthError if `token` has no refresh token
+   * @throws TokenError if the token endpoint refuses, which for
+   *    `invalid_grant` means the visitor has to sign in again
+   */
+  refresh(token) {
+    var previous = is_string(token) ? nil : token
+    var refresh_token = is_string(token) ? token : token.refresh_token
+
+    if !is_string(refresh_token) or refresh_token.is_empty() {
+      raise OAuthError('the token has no refresh token to renew it with')
+    }
+
+    var fresh = self._token_request({
+      grant_type: 'refresh_token',
+      refresh_token,
+    }, previous == nil ? nil : previous.scopes)
+
+    if fresh.refresh_token == nil {
+      fresh.refresh_token = refresh_token
+    }
+
+    if previous != nil and previous.claims != nil {
+      if fresh.id_token != nil {
+        fresh.claims = self._check_id_token(
+          fresh.id_token,
+          nil,
+          previous.claims,
+        )
+      } else {
+        fresh.id_token = previous.id_token
+        fresh.claims = previous.claims
+      }
+    }
+
+    return fresh
+  }
+
+  /**
+   * Starts a sign-in on a device without a browser, such as a
+   * command-line tool (RFC 8628). Show the person the result's
+   * `user_code` and `verification_uri`, then call `wait_for_device()`.
+   *
+   * ```zuri,ignore
+   * var device = github.device_authorization()
+   *
+   * echo 'Open ${device.verification_uri} and enter ${device.user_code}'
+   *
+   * var token = github.wait_for_device(device)
+   * ```
+   *
+   * @param ?dict options: `scopes` (the client's own by default) and
+   *    `params`
+   * @returns DeviceAuthorization
+   * @throws TokenError if the endpoint refuses
+   */
+  device_authorization(options: ?dict) {
+    var settings = options == nil ? {} : options
+    var scopes = _scope_list(settings.get('scopes', self.scopes), 'scopes')
+    var form = {}
+
+    if !scopes.is_empty() {
+      form['scope'] = ' '.join(scopes)
+    }
+
+    _add_params(form, settings.get('params', nil))
+
+    var response = self._post(self._endpoint('device_authorization_url'), form)
+    var body = _decode(response)
+
+    if !_succeeded(response, body) {
+      raise _refusal('the device authorization endpoint', response, body)
+    }
+
+    return DeviceAuthorization(body)
+  }
+
+  /**
+   * Waits for the person to approve a device sign-in, polling the token
+   * endpoint as often as the server allows, and returns the token.
+   *
+   * @param DeviceAuthorization device
+   * @returns Token
+   * @throws TokenError if the person declined (`access_denied`), or the
+   *    codes expired before they approved (`expired_token`)
+   */
+  wait_for_device(device) {
+    var interval = device.interval
+
+    while true {
+      if time() + interval >= device.expires_at {
+        raise TokenError(
+          'the device code expired before the sign-in was approved',
+          'expired_token',
+          nil,
+          nil,
+          nil,
+        )
+      }
+
+      os.sleep(interval)
+
+      var response = self._post(self._endpoint('token_url'), {
+        grant_type: _DEVICE_GRANT,
+        device_code: device.device_code,
+      })
+      var body = _decode(response)
+
+      if _succeeded(response, body) {
+        return Token.from_response(body, nil)
+      }
+
+      var code = is_dict(body) ? body.get('error', nil) : nil
+
+      if code == 'authorization_pending' {
+        continue
+      }
+
+      # RFC 8628 §3.5: this and every later poll waits five seconds
+      # longer.
+      if code == 'slow_down' {
+        interval += 5
+        continue
+      }
+
+      raise _refusal('the token endpoint', response, body)
+    }
+  }
+
+  # ----------------------------------------------------------------
+  # About tokens
+  # ----------------------------------------------------------------
+
+  /**
+   * Revokes a token (RFC 7009). For a `Token` with a refresh token, the
+   * refresh token is revoked, which ends the grant and the access tokens
+   * issued under it.
+   *
+   * @param {Token|string} token
+   * @throws TokenError if the revocation endpoint refuses
+   */
+  revoke(token) {
+    var form
+
+    if is_string(token) {
+      form = { token }
+    } else if token.refresh_token != nil {
+      form = { token: token.refresh_token, token_type_hint: 'refresh_token' }
+    } else {
+      form = { token: token.access_token, token_type_hint: 'access_token' }
+    }
+
+    var response = self._post(self._endpoint('revocation_url'), form)
+
+    if response.status != 200 {
+      raise _refusal('the revocation endpoint', response, _decode(response))
+    }
+  }
+
+  /**
+   * Fetches the claims an OpenID Connect provider holds about the
+   * token's user. When the token has checked ID token claims, the
+   * answer has to be about the same subject.
+   *
+   * @param {Token|string} token
+   * @returns dict
+   * @throws TokenError if the endpoint refuses
+   * @throws IdTokenError if the answer is about another subject
+   */
+  userinfo(token) {
+    var response = self._http.get(self._endpoint('userinfo_url'), {
+      auth: is_string(token) ? ['bearer', token] : token,
+      headers: { Accept: 'application/json' },
+      follow_redirects: false,
+    })
+    var body = _decode(response)
+
+    if response.status != 200 or !is_dict(body) {
+      raise _refusal('the userinfo endpoint', response, body)
+    }
+
+    if !is_string(token) and token.claims != nil {
+      if body.get('sub', nil) != token.claims.get('sub', nil) {
+        raise IdTokenError(
+          'the userinfo answer is about another subject than the ID token',
+        )
+      }
+    }
+
+    return body
+  }
+
+  /**
+   * Asks the server whether a token is active, and what it was issued
+   * for (RFC 7662). The answer is the server's own, with `active` set.
+   *
+   * @param {Token|string} token
+   * @returns dict
+   * @throws TokenError if the introspection endpoint refuses
+   */
+  introspect(token) {
+    var response = self._post(self._endpoint('introspection_url'), {
+      token: is_string(token) ? token : token.access_token,
+      token_type_hint: 'access_token',
+    })
+    var body = _decode(response)
+
+    if response.status != 200 or !is_dict(body) {
+      raise _refusal('the introspection endpoint', response, body)
+    }
+
+    return body
+  }
+
+  # ----------------------------------------------------------------
+  # Credentials for HttpClient and middleware
+  # ----------------------------------------------------------------
+
+  /**
+   * Credentials for an `HttpClient` that send `token`, and renew it with
+   * its refresh token when it expires or is refused.
+   *
+   * @param {Token|dict} token: a token, or what its `to_dict()` returned
+   * @param ?dict options: `on_refresh`, called with each new token so
+   *    that you can keep it, and `leeway`, how many seconds before it
+   *    expires a token is renewed (default `30`)
+   * @returns BearerAuth
+   */
+  bearer(token, options: ?dict) {
+    return BearerAuth(token, @(current) {
+      if current == nil or current.refresh_token == nil {
+        return nil
+      }
+
+      return self.refresh(current)
+    }, options)
+  }
+
+  /**
+   * Credentials for an `HttpClient` that get the application's own
+   * tokens with the client credentials grant, and get a new one when
+   * the last expires or is refused.
+   *
+   * @param ?dict options: as for `client_credentials()`, plus
+   *    `on_refresh` and `leeway` as for `bearer()`
+   * @returns BearerAuth
+   */
+  credentials(options: ?dict) {
+    var settings = options == nil ? {} : options
+
+    return BearerAuth(nil, @(current) {
+      return self.client_credentials(settings)
+    }, settings)
+  }
+
+  /**
+   * A verifier for `middleware.jwt_auth()` that asks the server about
+   * each token with `introspect()`, for access tokens that aren't JWTs.
+   *
+   * ```zuri,ignore
+   * server.use(middleware.jwt_auth(issuer.introspector()))
+   * ```
+   *
+   * @param ?dict options: `cache_for`, how many seconds an answer for an
+   *    active token is kept (default `60`)
+   * @returns Introspector
+   */
+  introspector(options: ?dict) {
+    return Introspector(self, options)
+  }
+
+  # ----------------------------------------------------------------
+  # Talking to the server
+  # ----------------------------------------------------------------
+
+  # Which method the client authenticates to the token endpoint with:
+  # the one asked for, or the one its credentials and the server's
+  # metadata point to.
+  _auth_method(asked) {
+    var method = asked
+
+    if method == nil {
+      if self._signer != nil {
+        method = 'private_key_jwt'
+      } else if self._secret == nil {
+        method = 'none'
+      } else {
+        # RFC 8414 makes client_secret_basic the default, and some
+        # servers only take the secret in the body.
+        var supported = self._metadata.get(
+          'token_endpoint_auth_methods_supported',
+          nil,
+        )
+
+        method = is_list(supported) and
+                !supported.contains('client_secret_basic') and
+                supported.contains('client_secret_post')
+            ? 'client_secret_post'
+            : 'client_secret_basic'
+      }
+    }
+
+    if !_AUTH_METHODS.contains(method) {
+      raise OAuthError(
+        "token_auth_method is '${method}'; it has to be one of " +
+            "${', '.join(_AUTH_METHODS)}",
+      )
+    }
+
+    if method.starts_with('client_secret') and self._secret == nil {
+      raise OAuthError('${method} needs a client_secret')
+    }
+
+    if method == 'private_key_jwt' and self._signer == nil {
+      raise OAuthError(
+        'private_key_jwt needs a signer, such as a jwt.Signer holding the ' +
+            "client's private key",
+      )
+    }
+
+    return method
+  }
+
+  _endpoint(name) {
+    var value = self._endpoints.get(name, nil)
+
+    if value == nil {
+      raise OAuthError(
+        'the client has no ${name}; give it one, or build it with discover()',
+      )
+    }
+
+    return value
+  }
+
+  # What a sign-in records about the client that started it.
+  _identity() {
+    var server = self.issuer or self._endpoints.get('authorization_url', '')
+
+    return '${self.client_id} at ${server}'
+  }
+
+  # Posts a form to one of the server's endpoints, authenticated as
+  # this client.
+  _post(address, form) {
+    var fields = form.clone()
+    var headers = { Accept: 'application/json' }
+
+    if self._method == 'client_secret_basic' {
+      # RFC 6749 §2.3.1: both halves are form-encoded first, which a
+      # secret containing ':' depends on.
+      var pair = util.percent_encode(self.client_id) +
+          ':' +
+          util.percent_encode(self._secret)
+
+      headers['Authorization'] = 'Basic ' + base64.encode(pair.to_bytes())
+    } else if self._method == 'client_secret_post' {
+      fields['client_id'] = self.client_id
+      fields['client_secret'] = self._secret
+    } else if self._method == 'private_key_jwt' {
+      fields['client_id'] = self.client_id
+      fields['client_assertion_type'] = _ASSERTION_TYPE
+      fields['client_assertion'] = self._signer.sign(
+        {
+          iss: self.client_id,
+          sub: self.client_id,
+          aud: self._endpoints.get('token_url', address),
+          jti: random_value(),
+        },
+        { expires_in: 60 },
+      )
+    } else {
+      fields['client_id'] = self.client_id
+    }
+
+    return self._http.post(address, nil, {
+      form: fields,
+      headers,
+      follow_redirects: false,
+    })
+  }
+
+  _token_request(form, requested) {
+    var response = self._post(self._endpoint('token_url'), form)
+    var body = _decode(response)
+
+    if !_succeeded(response, body) {
+      raise _refusal('the token endpoint', response, body)
+    }
+
+    return Token.from_response(body, requested)
+  }
+
+  _key_set() {
+    if self._keys == nil {
+      self._keys = KeySet(self._endpoint('jwks_url'), self._http)
+    }
+
+    return self._keys
+  }
+
+  # Checks an ID token as OpenID Connect Core §3.1.3.7 sets out, and
+  # returns its claims. `previous` is the claims of the ID token it
+  # replaces, when a refresh brings a new one.
+  _check_id_token(id_token, nonce, previous) {
+    var header
+
+    catch {
+      header = jwt.header(id_token)
+    } as error {
+      raise IdTokenError('the ID token is malformed: ${error.message}')
+    }
+
+    var alg = header.get('alg', nil)
+    var listed = self._metadata.get(
+      'id_token_signing_alg_values_supported',
+      nil,
+    )
+
+    if is_list(listed) and !listed.contains(alg) {
+      raise IdTokenError(
+        "the ID token is signed with '${alg}', which the provider doesn't " +
+            'list among its algorithms',
+      )
+    }
+
+    var options = {
+      algorithms: [alg],
+      issuer: self.issuer,
+      audience: self.client_id,
+      clock_tolerance: self._tolerance,
+    }
+
+    var claims
+
+    catch {
+      if _HMAC_ALGORITHMS.contains(alg) and self._secret != nil {
+        # The client secret is the key for an HMAC-signed ID token.
+        claims = jwt.verify(id_token, self._secret, options)
+      } else if _ID_TOKEN_ALGORITHMS.contains(alg) {
+        claims = self._key_set().verify(id_token, options)
+      }
+    } as error {
+      raise IdTokenError('the ID token failed a check: ${error.message}')
+    }
+
+    if claims == nil {
+      raise IdTokenError(
+        "the ID token is signed with '${alg}', which isn't accepted",
+      )
+    }
+
+    for name in ['sub', 'exp', 'iat'] {
+      if !claims.contains(name) {
+        raise IdTokenError('the ID token has no ${name} claim')
+      }
+    }
+
+    var audience = claims.get('aud', nil)
+    var azp = claims.get('azp', nil)
+
+    if is_list(audience) and audience.length() > 1 and azp == nil {
+      raise IdTokenError(
+        'the ID token has several audiences and no azp to say which is the ' +
+            'client',
+      )
+    }
+
+    if azp != nil and azp != self.client_id {
+      raise IdTokenError('the ID token was issued to another client')
+    }
+
+    if nonce != nil and !util.secure_equals(claims.get('nonce', nil), nonce) {
+      raise IdTokenError(
+        'the ID token carries another nonce than its sign-in sent',
+      )
+    }
+
+    if previous != nil and claims.sub != previous.get('sub', nil) {
+      raise IdTokenError(
+        'the refreshed ID token is about another subject than the first',
+      )
+    }
+
+    return claims
+  }
+
+  to_string() {
+    return '<oauth2.Client ${self._identity()}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# The list of scopes in `value`, which is a list of strings, or one
+# string of them separated by spaces.
+def _scope_list(value, name) {
+  if is_string(value) {
+    var scopes = []
+
+    for part in value.split(' ') {
+      if !part.is_empty() {
+        scopes.append(part)
+      }
+    }
+
+    return scopes
+  }
+
+  if !is_list(value) {
+    raise OAuthError('${name} has to be a list of scopes')
+  }
+
+  for scope in value {
+    if !is_string(scope) or scope.is_empty() or scope.contains(' ') {
+      raise OAuthError("${name} holds '${scope}', which isn't a scope")
+    }
+  }
+
+  return value.clone()
+}
+
+def _add_params(form, params) {
+  if params == nil {
+    return
+  }
+
+  for name, value in params {
+    if form.contains(name) or name == 'grant_type' {
+      raise OAuthError("params can't set '${name}', which the client sets")
+    }
+
+    form[name] = value
+  }
+}
+
+# A query or form dictionary with the first value of each name.
+def _first_values(fields) {
+  var result = {}
+
+  for name, values in fields {
+    if is_list(values) {
+      if !values.is_empty() {
+        result[name] = values[0]
+      }
+    } else {
+      result[name] = values
+    }
+  }
+
+  return result
+}
+
+# An endpoint's answer as a dictionary, from JSON or a form, or `nil`.
+def _decode(response) {
+  if response.body == nil or response.body.length() == 0 {
+    return nil
+  }
+
+  var text = response.body.to_string()
+
+  if response.media_type() == 'application/x-www-form-urlencoded' {
+    return _first_values(parse_query_string(text))
+  }
+
+  var decoded
+
+  catch {
+    decoded = json.decode(text)
+  } as error {
+    return nil
+  }
+
+  return is_dict(decoded) ? decoded : nil
+}
+
+# Whether an answer carries what was asked for. GitHub, for one,
+# answers a refused token request with a 200 and an error in the body.
+def _succeeded(response, body) {
+  return response.status >= 200 and
+      response.status < 300 and
+      is_dict(body) and
+      !body.contains('error')
+}
+
+def _refusal(endpoint, response, body) {
+  var code = is_dict(body) ? body.get('error', nil) : nil
+  var description = is_dict(body) ? body.get('error_description', nil) : nil
+  var uri = is_dict(body) ? body.get('error_uri', nil) : nil
+
+  var message = code != nil
+      ? '${endpoint} refused the request: ${code}'
+      : '${endpoint} answered ${response.status} without an OAuth response'
+
+  return TokenError(message, code, description, uri, response.status)
+}

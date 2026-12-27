@@ -1,0 +1,317 @@
+#!-- part of the http module
+
+/**
+ * @module http.oauth2.metadata
+ *
+ * Finding an authorization server's endpoints from its issuer, and its
+ * signing keys from its key set.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import ..client { HttpClient }
+import .errors { OAuthError }
+
+import jwt
+import url
+
+# The least time between two fetches of a key set, in seconds. A token
+# with an unknown `kid` has the key set fetched again, since the
+# provider may have rotated its keys, and this keeps a stream of made-up
+# tokens from turning into a stream of requests to the provider.
+var _REFETCH_INTERVAL = 60
+
+# Hosts that are this machine, where plain http is allowed.
+var _LOOPBACK = ['localhost', '127.0.0.1', '::1', '[::1]']
+
+/**
+ * A client for talking to an authorization server. It never follows a
+ * redirect: a token endpoint that redirected a request would have the
+ * code and the client's credentials sent on to wherever it pointed.
+ *
+ * @returns HttpClient
+ * @internal Used by the other parts of http.oauth2.
+ */
+def new_http_client() {
+  return HttpClient(nil, { follow_redirects: false })
+}
+
+/**
+ * Refuses an endpoint that isn't `https`, unless it's on this machine.
+ *
+ * @param string name: the option the endpoint was given as
+ * @param ?string value
+ * @throws OAuthError
+ * @internal Used by the other parts of http.oauth2.
+ */
+def check_endpoint(name, value) {
+  if value == nil {
+    return
+  }
+
+  if !is_string(value) {
+    raise OAuthError('${name} has to be a URL')
+  }
+
+  var parsed
+
+  catch {
+    parsed = url.parse(value)
+  } as error {
+    raise OAuthError("${name} is '${value}', which isn't a URL")
+  }
+
+  var scheme = parsed.scheme == nil ? '' : parsed.scheme.lower()
+  var host = parsed.host == nil ? '' : parsed.host.lower()
+
+  if scheme == 'https' and !host.is_empty() {
+    return
+  }
+
+  if scheme == 'http' and _LOOPBACK.contains(host) {
+    return
+  }
+
+  raise OAuthError(
+    "${name} is '${value}'; OAuth needs https, except on this machine's " +
+        'loopback addresses',
+  )
+}
+
+/**
+ * Fetches an authorization server's metadata: the OpenID Connect
+ * discovery document, or failing that, the RFC 8414 one.
+ *
+ * The document's `issuer` has to be the issuer asked for, which is what
+ * stops one server from describing itself as another (RFC 8414 §3.3).
+ * A trailing slash is the only difference allowed, and the document's
+ * spelling is the one tokens carry.
+ *
+ * @param string issuer
+ * @param HttpClient http_client
+ * @returns dict
+ * @throws OAuthError if neither document can be fetched, or the one
+ *    fetched names another issuer
+ * @internal Used by the other parts of http.oauth2.
+ */
+def fetch_metadata(issuer: string, http_client) {
+  check_endpoint('issuer', issuer)
+
+  var parsed = url.parse(issuer)
+  var base = issuer.ends_with('/') ? issuer[0, issuer.length() - 1] : issuer
+  var path = parsed.path == nil or parsed.path == '/' ? '' : parsed.path
+
+  if path.ends_with('/') {
+    path = path[0, path.length() - 1]
+  }
+
+  var origin = base[0, base.length() - path.length()]
+
+  # OpenID Connect appends its well-known path to the issuer, and RFC
+  # 8414 puts its own between the host and the issuer's path.
+  var candidates = [
+    base + '/.well-known/openid-configuration',
+    origin + '/.well-known/oauth-authorization-server' + path,
+  ]
+
+  var document = nil
+  var tried = []
+
+  for address in candidates {
+    document = fetch_json(http_client, address)
+
+    if document != nil {
+      break
+    }
+
+    tried.append(address)
+  }
+
+  if document == nil {
+    var places = ' or '.join(tried)
+
+    raise OAuthError('no authorization server metadata at ${places}')
+  }
+
+  var named = document.get('issuer', nil)
+
+  if !is_string(named) or _strip_slash(named) != _strip_slash(issuer) {
+    raise OAuthError(
+      "the metadata for '${issuer}' names its issuer as '${named}'",
+    )
+  }
+
+  return document
+}
+
+/**
+ * Fetches a JSON object, or returns `nil` when the answer isn't a `200`
+ * with one in it.
+ *
+ * @param HttpClient http_client
+ * @param string address
+ * @returns ?dict
+ * @internal Used by the other parts of http.oauth2.
+ */
+def fetch_json(http_client, address: string) {
+  var response = http_client.get(address, {
+    headers: { Accept: 'application/json' },
+    follow_redirects: false,
+  })
+
+  if response.status != 200 {
+    return nil
+  }
+
+  var decoded
+
+  catch {
+    decoded = response.as_dict()
+  } as error {
+    return nil
+  }
+
+  return is_dict(decoded) ? decoded : nil
+}
+
+def _strip_slash(text) {
+  return text.ends_with('/') ? text[0, text.length() - 1] : text
+}
+
+/**
+ * A provider's signing keys, fetched from its `jwks_uri` when first
+ * needed, and again when a token names a key that isn't in it.
+ *
+ * @printable
+ */
+class KeySet {
+
+  var _address
+  var _http
+  var _keys
+  var _fetched_at = 0
+  var _interval = 60
+
+  /**
+   * @param string address: the key set's URL
+   * @param HttpClient http_client
+   * @param ?number refetch_interval: the least time between two
+   *    fetches, in seconds. Defaults to `60`.
+   */
+  @new(address: string, http_client, refetch_interval: ?number) {
+    check_endpoint('jwks_url', address)
+
+    self._address = address
+    self._http = http_client
+    self._interval = refetch_interval == nil
+        ? _REFETCH_INTERVAL
+        : refetch_interval
+  }
+
+  /**
+   * Verifies `token` with the key it names, and returns its claims.
+   *
+   * @param string token
+   * @param dict options: as for `jwt.verify()`
+   * @returns dict
+   * @throws OAuthError if no key in the set matches the token
+   * @throws JwtError if the token fails verification
+   */
+  verify(token: string, options: dict) {
+    var header = jwt.header(token)
+    var key = self._key_for(header)
+    var kid = header.get('kid', '')
+    var alg = header.get('alg', '')
+
+    if key == nil {
+      raise OAuthError(
+        "no key in the provider's key set matches the token's kid '${kid}'",
+      )
+    }
+
+    var pinned = key.get('alg', nil)
+
+    # A key published for one algorithm isn't used with another.
+    if pinned != nil and pinned != alg {
+      raise OAuthError(
+        "the token is signed with '${alg}', and its key is for '${pinned}'",
+      )
+    }
+
+    var named = key.clone()
+    named['kid'] = 'key'
+
+    var pem = jwt.Jwks({
+      keys: [named],
+    }).to_pem('key')
+
+    return jwt.verify(token, pem, options)
+  }
+
+  _key_for(header) {
+    if self._keys == nil {
+      self._fetch()
+    }
+
+    var key = self._find(header)
+
+    if key == nil and time() - self._fetched_at >= self._interval {
+      self._fetch()
+      key = self._find(header)
+    }
+
+    return key
+  }
+
+  # The key a token names, or the only signing key when it names none.
+  _find(header) {
+    var kid = header.get('kid', nil)
+    var signing = []
+
+    for key in self._keys {
+      if key.get('use', 'sig') == 'sig' {
+        signing.append(key)
+      }
+    }
+
+    if kid == nil {
+      return signing.length() == 1 ? signing[0] : nil
+    }
+
+    for key in signing {
+      if key.get('kid', nil) == kid {
+        return key
+      }
+    }
+
+    return nil
+  }
+
+  _fetch() {
+    self._fetched_at = time()
+
+    var document = fetch_json(self._http, self._address)
+
+    if document == nil or !is_list(document.get('keys', nil)) {
+      raise OAuthError('no key set at ${self._address}')
+    }
+
+    var keys = []
+
+    for key in document['keys'] {
+      if is_dict(key) {
+        keys.append(key)
+      }
+    }
+
+    self._keys = keys
+  }
+
+  to_string() {
+    return '<KeySet ${self._address}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

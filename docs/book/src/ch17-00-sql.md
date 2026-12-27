@@ -1975,7 +1975,7 @@ Methods of a `Connection`:
 | `stream`, `prepare` | Create a cursor or a compiled statement |
 | `insert`, `insert_many`, `update`, `delete`, `find`, `find_one`, `count` | Run the common statements without writing SQL |
 | `transaction`, `begin`, `in_transaction` | Work with transactions |
-| `schema` | Introspection, plus `create_table`, `alter_table`, `rename_table` and `drop_table` |
+| `schema` | Introspection, plus `create_table`, `alter_table`, `rename_table`, `drop_table` and `reset_identity` |
 | `model` | Query a model's rows |
 | `driver`, `driver_name`, `capabilities`, `supports` | Describe the engine |
 | `native` | The adapter underneath |

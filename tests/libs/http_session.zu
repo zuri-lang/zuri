@@ -429,7 +429,11 @@ ok('values are read, written and removed across requests')
 # ---------------------------------------------------------------------------
 
 var rotated = visit(plain, first.cookie, @(s) {
+  assert !s.is_regenerated(), 'a session starts out with the identifier it had'
+
   s.regenerate()
+
+  assert s.is_regenerated(), 'and is true once regenerate() has replaced it'
 })
 
 assert rotated.cookie != nil, 'regenerating sends the new identifier'
@@ -469,8 +473,16 @@ ok('destroy() ends a session and expires its cookie')
 
 var restarted = visit(plain, nil, @(s) {
   s.set('user', 'alan')
+
+  assert !s.is_regenerated(),
+      'a first write gives the session its first identifier'
+
+  s.regenerate()
   s.destroy()
   s.set('user', 'anonymous')
+
+  assert !s.is_regenerated(),
+      'and is false for the session that starts after destroy()'
 })
 
 assert restarted.cookie != nil,

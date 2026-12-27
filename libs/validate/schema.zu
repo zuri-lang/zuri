@@ -18,7 +18,8 @@
  *   for people to read.
  * - A field with `required()` that's missing from the data altogether
  *   is reported.
- * - `check(data)` returns `{ valid: bool, errors: list }`.
+ * - `trim()` and `transform()` clean a value for the rules after them.
+ * - `check(data)` returns `{ valid: bool, errors: list, values: dict }`.
  * - `check_or_raise(data)` raises a `ValidationError` if validation
  *   fails.
  */
@@ -126,15 +127,35 @@ def _is_blank(value) {
   return false
 }
 
-# Run a single Validator chain against a value.
-# Returns a list of error strings (empty when all pass).
-def _run_chain(validator, field_name, value, data) {
+# Sets the value at a dot-notation key. The nested dictionaries on the way
+# are copied, because they can belong to the caller.
+def _set_nested(data, key, value) {
+  if !key.contains('.') {
+    data[key] = value
+    return
+  }
 
-  var errors = []
+  var parts = key.split('.')
+
+  for part in parts[0, parts.length() - 1] {
+    var inner = data.get(part, nil)
+
+    inner = is_dict(inner) ? inner.clone() : {}
+    data[part] = inner
+    data = inner
+  }
+
+  data[parts.last()] = value
+}
+
+# Run a single Validator chain against a value.
+# Adds an error to `errors` for every rule that fails, and returns the
+# value as the rules have cleaned it.
+def _run_chain(validator, field, label, value, data, errors) {
   var nullable = false
 
-  for entry in validator {
-    var rule = instantiate_rule(entry, field_name)
+  for index, entry in validator {
+    var rule = instantiate_rule(entry, label)
 
     # Inject data when the rule requests it.
     if rule.needs_data() {
@@ -153,6 +174,8 @@ def _run_chain(validator, field_name, value, data) {
       continue
     }
 
+    value = rule.clean(value)
+
     if !rule.validate(value) {
 
       # If this rule wants to break out of all rules, that should happen here.
@@ -160,14 +183,18 @@ def _run_chain(validator, field_name, value, data) {
         break
       }
 
-      errors.append(rule.error())
+      errors.append({
+        field,
+        message: validator.message_of(index) or rule.error(),
+      })
+
       if validator.bail_enabled() {
         break
       }
     }
   }
 
-  return errors
+  return value
 }
 
 # ---------------------------------------------------------------------------
@@ -291,9 +318,24 @@ class Schema {
    * ```
    * {
    *   valid:  bool,
-   *   errors: list<{ field: string, message: string }>
+   *   errors: list<{ field: string, message: string }>,
+   *   values: dict
    * }
    * ```
+   *
+   * `values` has the fields of the schema that are in the data, with what
+   * `trim()` and `transform()` made of them. `data` itself isn't changed.
+   *
+   * ```zuri
+   * import validate
+   *
+   * var schema = validate.schema({ title: validate.trim().required() })
+   *
+   * echo schema.check({ title: ' Hello ', page: 1 }).values   # {title: Hello}
+   * ```
+   *
+   * A rule that compares fields sees the cleaned value of a field that
+   * comes before it in the schema.
    *
    * Fields that are in the data but not in the schema are ignored. A
    * field that's in the schema but missing from the data is checked
@@ -310,15 +352,21 @@ class Schema {
     }
 
     var errors = []
+    var values = {}
+
+    # What the rules see: the data, with the values cleaned so far.
+    var current = data.clone()
 
     for field_key, validator in self._ruleset {
 
       # Wildcard expansion: "field.*" validates each item of a list.
       if field_key.ends_with('.*') {
         var base_key = field_key[0, field_key.length() - 2]
-        var list_val = _get_nested(data, base_key)
+        var list_val = _get_nested(current, base_key)
 
         if is_list(list_val) {
+          var cleaned = []
+
           iter var i = 0; i < list_val.length(); i++ {
             var item_key = '${base_key}.${i}'
             var item_value = list_val[i]
@@ -326,14 +374,24 @@ class Schema {
             var label = validator.get_label() ? validator.get_label() : item_key
 
             if validator.is_sometimes() and _is_blank(item_value) {
+              cleaned.append(item_value)
               continue
             }
 
-            var field_errors = _run_chain(validator, label, item_value, data)
-            for msg in field_errors {
-              errors.append({ field: item_key, message: msg })
-            }
+            cleaned.append(
+              _run_chain(
+                validator,
+                item_key,
+                label,
+                item_value,
+                current,
+                errors,
+              ),
+            )
           }
+
+          _set_nested(current, base_key, cleaned)
+          _set_nested(values, base_key, cleaned)
         } else {
           # Base list absent: treat as absent field; required() catches it.
           var label = validator.get_label() ? validator.get_label() : base_key
@@ -342,34 +400,43 @@ class Schema {
             continue
           }
 
-          var field_errors = _run_chain(validator, label, nil, data)
-
-          for msg in field_errors {
-            errors.append({ field: base_key, message: msg })
-          }
+          _run_chain(validator, base_key, label, nil, current, errors)
         }
 
         continue
       }
 
       # Regular field (including dot-notation paths).
-      var field_present = _has_nested(data, field_key)
-      var field_value = _get_nested(data, field_key)
+      var field_present = _has_nested(current, field_key)
+      var field_value = _get_nested(current, field_key)
       var label = validator.get_label() ? validator.get_label() : field_key
 
       # `sometimes`: skip entirely when absent.
       if validator.is_sometimes() and
           (!field_present or _is_blank(field_value)) {
+        if field_present {
+          _set_nested(values, field_key, field_value)
+        }
+
         continue
       }
 
-      var field_errors = _run_chain(validator, label, field_value, data)
-      for msg in field_errors {
-        errors.append({ field: field_key, message: msg })
+      field_value = _run_chain(
+        validator,
+        field_key,
+        label,
+        field_value,
+        current,
+        errors,
+      )
+
+      if field_present or field_value != nil {
+        _set_nested(current, field_key, field_value)
+        _set_nested(values, field_key, field_value)
       }
     }
 
-    return { valid: errors.is_empty(), errors }
+    return { valid: errors.is_empty(), errors, values }
   }
 
   /**

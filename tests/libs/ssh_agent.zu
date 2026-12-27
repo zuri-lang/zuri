@@ -1,0 +1,171 @@
+# @platform: unix
+#
+# Agent forwarding between an `SshClient` and an `SshServer` over
+# loopback.
+#
+# The client's agent is a `KeyAgent` on a Unix socket, holding the
+# fixture key `ada`. The client logs in with it and forwards it. The
+# server reaches it two ways: a handler through `session.agent()`, and
+# a command through the socket `SSH_AUTH_SOCK` names. The agent and the
+# server each run in an isolate of their own (see `ssh_server_app.zu`).
+#
+# Gated to unix: the agent here listens on a Unix socket, which Zuri
+# does not open on Windows.
+
+import isolate
+import os
+import ssh
+import ssh.known_hosts { KnownHosts }
+
+import .ssh_server_app
+
+isolate.configure(3)
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def section(title) {
+  echo ''
+  echo '== ${title} =='
+}
+
+var here = os.dir_name(__file__)
+var fixtures = os.join_paths(here, 'ssh_fixture')
+var ada = ssh
+    .parse_public(file(os.join_paths(fixtures, 'ada-cert.pub')).read())
+    .certificate
+    .key
+var listed = '${ada.fingerprint(nil)} ada'
+var host = file(os.join_paths(fixtures, 'host_ed25519.pub')).read().trim()
+
+var folder = os.create_temp_dir('zuri-ssh-agent-test')
+var agent_path = os.join_paths(folder, 'agent.sock')
+var agent_channel = isolate.channel()
+var agent_task = isolate.spawn(ssh_server_app.agent, agent_channel, agent_path)
+
+agent_channel.recv()
+
+# Something of the server's own, which its commands must not see.
+os.set_env('ZURI_SSH_SERVER_ONLY', 'secret', true)
+
+var channel = isolate.channel()
+var task = isolate.spawn(ssh_server_app.forwarding, channel, 2)
+var port = channel.recv()
+
+# Logs in with the agent and forwards it, or with the key itself and
+# no agent at all.
+def connect(forward) {
+  var options = {
+    key_files: [],
+    known_hosts: KnownHosts(nil).read('[127.0.0.1]:${port} ${host}'),
+  }
+
+  if forward {
+    options.agent = agent_path
+    options.forward_agent = true
+  } else {
+    options.agent = false
+    options.keys = [file(os.join_paths(fixtures, 'ada')).read()]
+  }
+
+  return ssh.connect('ada@127.0.0.1:${port}', options)
+}
+
+section('forwarded')
+
+var client = connect(true)
+
+check('the client logged in with the agent\'s key', client.method, 'publickey')
+check(
+  'a handler lists the agent\'s keys',
+  client.subsystem('agent-keys').read_all().to_string().trim(),
+  listed,
+)
+
+var helper = os.join_paths(here, 'ssh_agent_helper.zu')
+var listing = client.exec('"${os.exe_path}" run "${helper}"', nil)
+
+check(
+  'a command lists them through SSH_AUTH_SOCK',
+  listing.stdout.to_string().trim(),
+  listed,
+)
+check('and succeeds', listing.exit_status, 0)
+
+var socket = client
+    .exec('test -S "$SSH_AUTH_SOCK" && echo "$SSH_AUTH_SOCK"', nil)
+    .stdout
+    .to_string()
+    .trim()
+
+check('the socket is a socket', socket != '', true)
+check(
+  'in a directory only the server\'s user can enter',
+  os.stat(os.dir_name(socket), true).mode & 0c777,
+  0c700,
+)
+client.close()
+
+section('not forwarded')
+
+var plain = connect(false)
+var refused = plain.subsystem('agent-keys').read_all()
+
+check('a handler gets nothing', refused.length(), 0)
+check(
+  'and an error says why',
+  channel.recv(),
+  'the client has not forwarded its agent',
+)
+check(
+  'a command has no SSH_AUTH_SOCK',
+  plain.exec('echo "\${SSH_AUTH_SOCK:-none}"', nil).stdout.to_string().trim(),
+  'none',
+)
+check(
+  'nor anything else of the server\'s own',
+  plain
+      .exec('echo "\${ZURI_SSH_SERVER_ONLY:-none}"', nil)
+      .stdout
+      .to_string()
+      .trim(),
+  'none',
+)
+check(
+  'but has the account\'s',
+  plain
+      .exec('test -n "$HOME" && test -n "$PATH" && echo yes', nil)
+      .stdout
+      .to_string()
+      .trim(),
+  'yes',
+)
+plain.close()
+
+check('the server served every connection', channel.recv(), 'done')
+task.join(nil)
+agent_task.join(nil)
+check(
+  'the socket goes with the connection',
+  file(socket).exists() or os.dir_exists(os.dir_name(socket)),
+  false,
+)
+
+os.remove_dir(folder, true)
+
+echo ''
+echo '${_passed} passed, ${_failed} failed'

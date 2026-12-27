@@ -239,6 +239,7 @@ class Session {
   var _exists = false
   var _dirty = false
   var _rotated = false
+  var _regenerated = false
   var _destroyed = false
 
   /**
@@ -284,6 +285,17 @@ class Session {
     self._load()
 
     return !self._exists
+  }
+
+  /**
+   * Whether `regenerate()` gave the session a new identifier during
+   * this request. After `destroy()`, this is `false` again, and a later
+   * write starts a new session.
+   *
+   * @returns bool
+   */
+  is_regenerated() {
+    return self._regenerated
   }
 
   /**
@@ -414,6 +426,7 @@ class Session {
     self._created = time()
     self._touched = self._created
     self._rotated = true
+    self._regenerated = true
     self._dirty = true
     self._destroyed = false
 
@@ -452,6 +465,7 @@ class Session {
     self._exists = false
     self._dirty = false
     self._rotated = false
+    self._regenerated = false
     self._destroyed = true
 
     return self

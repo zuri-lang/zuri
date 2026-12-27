@@ -1184,6 +1184,20 @@ impl Chunk {
     }
   }
 
+  /// Gives back the room the vectors grew into while the chunk was being
+  /// compiled. Nothing adds to a finished function's chunk.
+  pub fn shrink(&mut self) {
+    self.code.shrink_to_fit();
+    self.lines.shrink_to_fit();
+    self.constants.shrink_to_fit();
+    self.jump_tables.shrink_to_fit();
+    self.param_checks.shrink_to_fit();
+    for check in &mut self.param_checks {
+      check.types.shrink_to_fit();
+      check.param_name.shrink_to_fit();
+    }
+  }
+
   pub fn add_constant(&mut self, v: Value) -> u16 {
     self.constants.push(v);
     (self.constants.len() - 1) as u16

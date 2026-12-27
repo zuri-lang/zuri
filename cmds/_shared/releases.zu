@@ -28,11 +28,11 @@ import compress.zip
 import hash
 import http
 import os
+import semver
 
 import .errors { CommandError }
 import .fsx
 import .paths
-import .semver
 
 /** Where releases are listed unless `ZURI_RELEASES_URL` says otherwise. */
 var DEFAULT_URL = 'https://api.github.com/repos/zuri-lang/zuri/releases'

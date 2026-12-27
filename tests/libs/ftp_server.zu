@@ -1,0 +1,542 @@
+/**
+ * The FTP client against the FTP server over real sockets: plain FTP
+ * over memory, FTPS over a directory on disk with every data connection
+ * resuming the control connection's TLS session, and a server holding
+ * its sessions to a rate.
+ *
+ * Every server runs in a spawned isolate (see `ftp_server_app.zu`) so
+ * that both ends live in one test process.
+ */
+
+import ftp
+import hash
+import isolate
+import net.tls
+import os
+
+import .ftp_server_app
+
+isolate.configure(4)
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def ok(label, condition) {
+  check(label, condition, true)
+}
+
+def raised(body) {
+  catch {
+    body()
+
+    return nil
+  } as error {
+    return error
+  }
+}
+
+def section(title) {
+  echo ''
+  echo '== ${title} =='
+}
+
+var ca_cert = '-----BEGIN CERTIFICATE-----
+MIIBnDCCAUOgAwIBAgIUeWaA1kIpfHmP8pCrmYnl7E501IUwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRWnVyaSBUZXN0IFJvb3QgQ0EwHhcNMjYwODI4MDE1MjE1WhcN
+MzYwODI1MDE1MjE1WjAcMRowGAYDVQQDDBFadXJpIFRlc3QgUm9vdCBDQTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABFAaDC18AhIebjzRZpFvvbvzcuboDHU5lMqS
+ikGzkBAJSpBvmNiilC6S87CtECJcSyUH99BGoXW1V7ZKPyY8fJijYzBhMB0GA1Ud
+DgQWBBQ3dj3HS36c++2sfxUEXvzdETg99zAfBgNVHSMEGDAWgBQ3dj3HS36c++2s
+fxUEXvzdETg99zAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggq
+hkjOPQQDAgNHADBEAiB9+2A7FyeRsuGsGYMK8doy3Il6VM9aaoeg44Z+VhpdogIg
+O/OaIrLQfEgEqK/tBQDGYtaFpM2SiUwNlGYCpDYL2OM=
+-----END CERTIFICATE-----
+'
+
+var server_cert = '-----BEGIN CERTIFICATE-----
+MIIBxjCCAWugAwIBAgIUKY6KD8+UhDTVfnuwbeg/aqGZjEUwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRWnVyaSBUZXN0IFJvb3QgQ0EwHhcNMjYwODI4MDE1MjE1WhcN
+MzYwODI1MDE1MjE1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAQktM0xvAHGLQrfkjDG9GgqlkQ7Jp/M3J5nouQxtkO2DRbN
+8wTgShvkOwPLtTn4QsZzNvNcfYd5yVw3QEbWUygko4GSMIGPMAwGA1UdEwEB/wQC
+MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQT
+MBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQUYWdSTBIeJ8/+kYIfmzI1jQtz
+t3owHwYDVR0jBBgwFoAUN3Y9x0t+nPvtrH8VBF783RE4PfcwCgYIKoZIzj0EAwID
+SQAwRgIhAKyTEhmIrP+F4HYULeh1NlzYB+Fn8xgSY3OHQEemXM0eAiEA+zIv/TKY
+ygqPPVtOmV8uMme4Jp3vxdZJhkGY4OPTTUQ=
+-----END CERTIFICATE-----
+'
+
+var server_key = '-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIKCvr/d71GiDa9QHie6zXXMk+h/PJ6j2mc2dr31IL/xIoAoGCCqGSM49
+AwEHoUQDQgAEJLTNMbwBxi0K35IwxvRoKpZEOyafzNyeZ6LkMbZDtg0WzfME4Eob
+5DsDy7U5+ELGczbzXH2HeclcN0BG1lMoJA==
+-----END EC PRIVATE KEY-----
+'
+
+def trusting_config() {
+  var config = tls.TlsConfig()
+
+  config.add_ca_pem(ca_cert)
+
+  return config
+}
+
+var local = os.create_temp_dir('zuri-ftp-server')
+
+def local_path(name) {
+  return os.join_paths(local, name)
+}
+
+# Bytes that do not compress to nothing, so a transfer is real work.
+def sample(size) {
+  var out = bytes(0)
+  var state = 7
+
+  while out.length() < size {
+    state = (state * 1103515245 + 12345) % 2147483648
+    out.append(state % 256)
+  }
+
+  return out
+}
+
+section('plain ftp')
+
+var plain_channel = isolate.channel()
+var plain_task = isolate.spawn(ftp_server_app.plain_server, plain_channel)
+var plain_port = plain_channel.recv()
+var plain_url = 'ftp://ada:secret@127.0.0.1:${plain_port}'
+
+var refused = raised(@() {
+  ftp.FtpClient.connect(plain_url, { tls: 'disable' })
+})
+
+ok('a password is not sent in the clear unless asked', refused != nil)
+
+var client = ftp.FtpClient.connect(plain_url, {
+  tls: 'disable',
+  plaintext_password: true,
+})
+
+check('the session starts at the root', client.pwd(), '/')
+ok('the server offers MLST', client.supports('MLST'))
+ok('the control connection is plain', !client.is_secure())
+
+client.mkdir('/docs/2026/q3', true)
+client.cd('/docs/2026')
+check('cd moves the working directory', client.pwd(), '/docs/2026')
+client.cdup()
+check('cdup goes up one', client.pwd(), '/docs')
+
+client.write('2026/q3/hello.txt', 'Hello, FTP\n', nil)
+check(
+  'a relative upload lands under the working directory',
+  client.read('/docs/2026/q3/hello.txt', nil).to_string(),
+  'Hello, FTP\n',
+)
+check('size', client.size('/docs/2026/q3/hello.txt'), 11)
+ok('exists finds a file', client.exists('/docs/2026/q3/hello.txt'))
+ok(
+  'exists does not find what is not there',
+  !client.exists('/docs/missing.txt'),
+)
+
+var listed = client.list('/docs/2026/q3', nil)
+
+check('MLSD lists the file', listed.map(@(entry) => entry.name), ['hello.txt'])
+check('MLSD gives its type', listed[0].type, 'file')
+check('MLSD gives its size', listed[0].size, 11)
+check('NLST names it', client.names('/docs/2026/q3'), [
+  '/docs/2026/q3/hello.txt',
+])
+
+var described = client.stat('/docs/2026/q3/hello.txt')
+
+check(
+  'MLST describes one file',
+  [described.name, described.size, described.is_file()],
+  ['hello.txt', 11, true],
+)
+
+client.set_modified('/docs/2026/q3/hello.txt', 1709555696)
+check(
+  'MFMT sets the modification time',
+  client.modified('/docs/2026/q3/hello.txt'),
+  1709555696,
+)
+
+section('transfers')
+
+var payload = sample(300000)
+
+file(local_path('payload.bin'), 'wb').write(payload)
+client.upload(local_path('payload.bin'), '/payload.bin', { verify: true })
+check('an upload arrives whole', client.size('/payload.bin'), payload.length())
+check(
+  'HASH matches the local digest',
+  client.checksum('/payload.bin', 'sha256'),
+  hash.sha256(payload),
+)
+check('XCRC is answered too', client.command('XCRC /payload.bin').code, 250)
+
+client.download('/payload.bin', local_path('copy.bin'), { verify: true })
+ok(
+  'a download comes back byte for byte',
+  file(local_path('copy.bin'), 'rb').read() == payload,
+)
+
+file(local_path('partial.bin'), 'wb').write(payload[0, 100000])
+client.download('/payload.bin', local_path('partial.bin'), { resume: true })
+ok(
+  'a download resumes from where the local copy stopped',
+  file(local_path('partial.bin'), 'rb').read() == payload,
+)
+
+client.write('/half.bin', payload[0, 150000], nil)
+file(local_path('payload.bin'), 'wb').write(payload)
+client.upload(local_path('payload.bin'), '/half.bin', { resume: true })
+ok('an upload resumes with APPE', client.read('/half.bin', nil) == payload)
+
+client.upload(local_path('payload.bin'), '/atomic.bin', { atomic: true })
+check(
+  'an atomic upload ends under its own name',
+  client.size('/atomic.bin'),
+  payload.length(),
+)
+check(
+  'and leaves no temporary file behind',
+  client.names('/').filter(@(name) => name.contains('.part')),
+  [],
+)
+
+client.write('/notes.txt', 'one\ntwo\n', { mode: 'ascii' })
+check(
+  'ASCII mode stores the server\'s own line endings',
+  client.read('/notes.txt', nil).to_string(),
+  'one\ntwo\n',
+)
+check(
+  'and reads back the same in ASCII mode',
+  client.read('/notes.txt', { mode: 'ascii' }).to_string(),
+  'one\ntwo\n',
+)
+
+var text = ('the same line over and over\n' * 20000).to_bytes()
+
+client.write('/repeat.txt', text, { compress: true })
+check('MODE Z uploads', client.size('/repeat.txt'), text.length())
+ok('MODE Z downloads', client.read('/repeat.txt', { compress: true }) == text)
+
+var stream = client.open('/payload.bin', 'r', nil)
+
+check('a remote file reads in pieces', stream.read(1000), payload[0, 1000])
+stream.close()
+client.noop()
+check(
+  'closing early aborts, and the session carries on',
+  client.command('NOOP').code,
+  200,
+)
+check(
+  'the session is still in a good state after ABOR',
+  client.size('/payload.bin'),
+  payload.length(),
+)
+
+var appended = client.open('/log.txt', 'w', nil)
+
+appended.write('first\n')
+appended.close()
+
+var more = client.open('/log.txt', 'a', nil)
+
+more.write('second\n')
+more.close()
+check(
+  'open in a appends',
+  client.read('/log.txt', nil).to_string(),
+  'first\nsecond\n',
+)
+
+section('files and directories')
+
+client.rename('/log.txt', '/docs/log.txt')
+ok(
+  'rename moves a file',
+  client.exists('/docs/log.txt') and !client.exists('/log.txt'),
+)
+client.delete('/docs/log.txt')
+ok('delete removes it', !client.exists('/docs/log.txt'))
+
+var missing = raised(@() {
+  client.delete('/docs/log.txt')
+})
+
+ok(
+  'deleting what is not there raises a RemoteError',
+  instance_of(missing, ftp.RemoteError),
+)
+check('with the 550 the server sent', missing.code, 550)
+
+client.chmod('/notes.txt', 0c600)
+check(
+  'SITE CHMOD sets the mode',
+  client.stat('/notes.txt').permissions & 0c777,
+  0c600,
+)
+
+client.symlink('/notes.txt', '/notes-link')
+check(
+  'SITE SYMLINK makes a link',
+  client.read('/notes-link', nil).to_string(),
+  'one\ntwo\n',
+)
+
+ok('AVBL reports space', client.space_available('/') > 0)
+
+var everything = client.walk('/docs', nil).map(@(entry) => entry.path)
+
+ok('walk goes down every level', everything.contains('/docs/2026/q3/hello.txt'))
+
+client.rmdir('/docs', true)
+ok('rmdir with recursive empties and removes a tree', !client.exists('/docs'))
+
+var site = client.command('SITE WHO')
+
+check(
+  'a handler can add a SITE command',
+  [site.code, site.lines[1].trim()],
+  [200, 'ada'],
+)
+check('an unknown command is refused', client.command('XYZZY').code, 502)
+
+client.quit()
+
+section('active mode and PASV')
+
+var active = ftp.FtpClient.connect(plain_url, {
+  tls: 'disable',
+  plaintext_password: true,
+  passive: false,
+})
+
+check(
+  'active mode downloads',
+  active.read('/notes.txt', nil).to_string(),
+  'one\ntwo\n',
+)
+active.write('/active.txt', 'sent the other way\n', nil)
+check(
+  'active mode uploads',
+  active.read('/active.txt', nil).to_string(),
+  'sent the other way\n',
+)
+active.quit()
+
+var classic = ftp.FtpClient.connect(plain_url, {
+  tls: 'disable',
+  plaintext_password: true,
+  epsv: false,
+})
+
+check(
+  'PASV works without EPSV',
+  classic.read('/notes.txt', nil).to_string(),
+  'one\ntwo\n',
+)
+classic.quit()
+
+section('anonymous and refused logins')
+
+var visitor = ftp.FtpClient.connect('ftp://127.0.0.1:${plain_port}', {
+  tls: 'disable',
+})
+
+check(
+  'an anonymous login reads the public area',
+  visitor.read('/readme.txt', nil).to_string(),
+  'Read me.\n',
+)
+
+var denied = raised(@() {
+  visitor.write('/upload.txt', 'no', nil)
+})
+
+# FTP answers a refusal with 550, as it does a missing file, so the
+# client cannot tell the two apart and raises RemoteError for both.
+check(
+  'and cannot write to it',
+  [instance_of(denied, ftp.RemoteError), denied.code],
+  [true, 550],
+)
+visitor.quit()
+
+var wrong = raised(@() {
+  ftp.FtpClient.connect('ftp://ada:wrong@127.0.0.1:${plain_port}', {
+    tls: 'disable',
+    plaintext_password: true,
+  })
+})
+
+ok(
+  'a wrong password raises AuthenticationError',
+  instance_of(wrong, ftp.AuthenticationError),
+)
+
+var stopper = ftp.FtpClient.connect(plain_url, {
+  tls: 'disable',
+  plaintext_password: true,
+})
+
+stopper.site('STOP')
+stopper.quit()
+
+var plain_seen = plain_channel.recv()
+
+plain_task.join(nil)
+
+ok('the server reported transfers', plain_seen.transfers.length() > 10)
+ok(
+  'as xferlog lines',
+  plain_seen.transfers[0].contains(' 127.0.0.1 ') and
+      plain_seen.transfers[0].ends_with(' c'),
+)
+ok(
+  'the server reported changes',
+  plain_seen.changes.contains('rename /log.txt /docs/log.txt'),
+)
+ok('including deletes', plain_seen.changes.contains('delete /docs/log.txt'))
+check('nothing failed inside the server', plain_seen.errors, [])
+
+section('ftps')
+
+var root = os.join_paths(local, 'served')
+
+os.create_dir(root)
+file(os.join_paths(root, 'existing.txt'), 'wb').write('already here\n')
+
+var tls_channel = isolate.channel()
+var tls_task = isolate.spawn(
+  ftp_server_app.tls_server,
+  tls_channel,
+  server_cert,
+  server_key,
+  root,
+)
+var tls_port = tls_channel.recv()
+var tls_url = 'ftp://ada:secret@localhost:${tls_port}'
+
+var secure = ftp.FtpClient.connect(tls_url, { tls_config: trusting_config() })
+
+ok('AUTH TLS secures the control connection', secure.is_secure())
+ok('PROT P secures the data connections', secure.is_data_secure())
+check(
+  'reads a file on disk',
+  secure.read('/existing.txt', nil).to_string(),
+  'already here\n',
+)
+secure.write('/fresh.bin', payload, nil)
+ok(
+  'writes a file to disk',
+  file(os.join_paths(root, 'fresh.bin'), 'rb').read() == payload,
+)
+check('lists the directory', secure.names('/').sort(), [
+  '/existing.txt',
+  '/fresh.bin',
+])
+
+var kept = raised(@() {
+  secure.delete('/existing.txt')
+})
+
+check('permissions refuse a delete', kept.code, 550)
+
+var overwrite = raised(@() {
+  secure.write('/existing.txt', 'replaced', nil)
+})
+
+check('and an upload that would replace a file', overwrite.code, 550)
+
+var escape = raised(@() {
+  secure.read('/../../etc/hosts', nil)
+})
+
+ok('a path cannot climb out of the root', escape != nil)
+secure.quit()
+
+var mixed = ftp.FtpClient.connect(tls_url, {
+  tls_config: trusting_config(),
+  protect_data: false,
+})
+var clear_data = raised(@() {
+  mixed.read('/existing.txt', nil)
+})
+
+ok(
+  'the server refuses unencrypted data connections',
+  clear_data.message.contains('522 Data connections must be encrypted'),
+)
+mixed.quit()
+
+var unencrypted = raised(@() {
+  ftp.FtpClient.connect(tls_url, { tls: 'disable', plaintext_password: true })
+})
+
+ok('and logins without TLS', instance_of(unencrypted, ftp.AuthenticationError))
+
+var tls_stopper = ftp.FtpClient.connect(tls_url, {
+  tls_config: trusting_config(),
+})
+
+tls_stopper.site('STOP')
+tls_stopper.quit()
+
+var tls_seen = tls_channel.recv()
+
+tls_task.join(nil)
+check(
+  'nothing failed inside the TLS server',
+  tls_seen.errors.filter(@(message) => !message.contains('protect')),
+  [],
+)
+
+section('rate limit')
+
+var slow_channel = isolate.channel()
+var slow_task = isolate.spawn(ftp_server_app.slow_server, slow_channel, 200000)
+var slow_port = slow_channel.recv()
+var slow = ftp.FtpClient.connect('ftp://ada:secret@127.0.0.1:${slow_port}', {
+  tls: 'disable',
+  plaintext_password: true,
+})
+
+slow.write('/slow.bin', payload[0, 100000], nil)
+
+var started = time()
+
+slow.read('/slow.bin', nil)
+ok('a download is held to the rate', time() - started >= 0.4)
+slow.site('STOP')
+slow.quit()
+slow_channel.recv()
+slow_task.join(nil)
+
+os.remove_dir(local, true)
+
+echo ''
+echo '${_passed} passed, ${_failed} failed'

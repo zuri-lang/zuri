@@ -1,0 +1,65 @@
+/**
+ * `net.PipeStream`, as far as it behaves the same everywhere: whether
+ * pipes are supported, and what connecting to a pipe that is not there
+ * does. `net_pipe_windows.zu` sends bytes through a real pipe.
+ */
+
+import net
+import os
+import ssh.agent
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def raised(body) {
+  catch {
+    body()
+
+    return nil
+  } as error {
+    return error.message
+  }
+}
+
+check(
+  'pipes are supported on Windows only',
+  net.pipe.is_supported(),
+  os.platform == 'windows',
+)
+
+var pipe = net.PipeStream()
+
+check('a new pipe is not connected', pipe.is_connected(), false)
+check(
+  'and cannot be read',
+  raised(@() => pipe.read(1)),
+  'the pipe is not connected',
+)
+check(
+  'a pipe that is not there cannot be connected to',
+  raised(@() => pipe.connect('\\\\.\\pipe\\zuri-no-such-pipe', 0)) != nil,
+  true,
+)
+check('and leaves the stream unconnected', pipe.is_connected(), false)
+
+check('a pipe name', agent.is_pipe('\\\\.\\pipe\\openssh-ssh-agent'), true)
+check('with forward slashes', agent.is_pipe('//./pipe/openssh-ssh-agent'), true)
+check('on another machine', agent.is_pipe('\\\\build\\pipe\\agent'), true)
+check('a socket path', agent.is_pipe('/tmp/ssh-XXXXXX/agent.123'), false)
+check('a Windows file path', agent.is_pipe('C:\\Users\\ada\\agent'), false)
+
+echo '${_passed} passed, ${_failed} failed'

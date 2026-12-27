@@ -1,0 +1,33 @@
+http.serve() over plain connections
+  [PASS] the client's address from version 1
+  [PASS] for every request on the connection
+  [PASS] from version 2 in pieces
+  [PASS] a header without addresses keeps the real one
+  [PASS] a request without a header is closed
+  [PASS] so is a bad header
+  [PASS] and both are reported
+  [PASS] the server stops
+  [PASS] and returns
+http.serve() over TLS
+  [PASS] the header comes before the handshake
+  [PASS] and counts for the whole connection
+  [PASS] in pieces as well
+  [PASS] a handshake without a header fails
+  [PASS] the server stops
+  [PASS] and returns
+addresses that aren't listed
+  [PASS] are served as usual
+  [PASS] and a header from them is a bad request
+  [PASS] the server stops
+  [PASS] and returns
+listen()
+  [PASS] reads the header from the field
+  [PASS] the server stops
+  [PASS] and returns
+serve_connection()
+  [PASS] reads the header first
+  [PASS] and then the TLS handshake
+  [PASS] a connection without a header is closed
+  [PASS] and reported
+  [PASS] a bad list raises an error before anything starts
+27 passed

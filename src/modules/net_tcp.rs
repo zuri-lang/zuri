@@ -7,7 +7,9 @@ use crate::builtins::enforce::{
   enforce_method_arg_type_any_of,
 };
 use crate::enforce_arg_count;
-use crate::modules::{BuiltinModuleDef, native, optional_number, read_partial, socket_error};
+use crate::modules::{
+  BuiltinModuleDef, native, optional_number, read_partial, retry_interrupted, socket_error,
+};
 use crate::vm::object::ZuriContext;
 use crate::vm::value::Value;
 use crate::vm::vm::VM;
@@ -62,6 +64,18 @@ fn build(vm: &mut VM) -> Vec<(&'static str, Value)> {
       native(vm, "get_nodelay", 1, false, tcp_get_nodelay),
     ),
     ("tcp_set_ttl", native(vm, "set_ttl", 2, false, tcp_set_ttl)),
+    (
+      "tcp_set_keepalive",
+      native(vm, "set_keepalive", 2, false, tcp_set_keepalive),
+    ),
+    (
+      "tcp_send_urgent",
+      native(vm, "send_urgent", 2, false, tcp_send_urgent),
+    ),
+    (
+      "tcp_set_urgent_inline",
+      native(vm, "set_urgent_inline", 2, false, tcp_set_urgent_inline),
+    ),
     ("tcp_get_ttl", native(vm, "get_ttl", 1, false, tcp_get_ttl)),
     (
       "tcp_get_error",
@@ -202,6 +216,14 @@ impl ZuriTcp {
   /// TLS. Used for STARTTLS-style upgrades, where the connection starts out
   /// plaintext and only becomes encrypted partway through, on the same
   /// underlying socket, rather than by reconnecting.
+  /// A handle around a stream that was connected somewhere else, such
+  /// as the notifier socket of a spawned process.
+  pub(crate) fn from_stream(stream: TcpStream) -> ZuriTcp {
+    let mut tcp = ZuriTcp::new();
+    tcp.set_stream(stream);
+    tcp
+  }
+
   pub(crate) fn take_stream(&mut self) -> Result<TcpStream, String> {
     crate::modules::net_poll::note_handle_change();
 
@@ -271,7 +293,7 @@ impl ZuriTcp {
 
   fn peek(&self, buf: &mut [u8]) -> Result<usize, String> {
     if let Some(stream) = &self.stream {
-      stream.peek(buf).map_err(|e| e.to_string())
+      retry_interrupted(|| stream.peek(buf)).map_err(|e| e.to_string())
     } else {
       Err(INVALID_STREAM_ERR.to_string())
     }
@@ -339,7 +361,7 @@ impl ZuriTcp {
 
   fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
     if let Some(stream) = &mut self.stream {
-      stream.read(buf).map_err(socket_error)
+      retry_interrupted(|| stream.read(buf)).map_err(socket_error)
     } else {
       Err(INVALID_STREAM_ERR.to_string())
     }
@@ -388,7 +410,7 @@ impl ZuriTcp {
 
   fn write(&mut self, buf: &[u8]) -> Result<usize, String> {
     if let Some(stream) = &mut self.stream {
-      stream.write(buf).map_err(socket_error)
+      retry_interrupted(|| stream.write(buf)).map_err(socket_error)
     } else {
       Err(INVALID_STREAM_ERR.to_string())
     }
@@ -421,7 +443,7 @@ impl ZuriTcp {
       return Err("".to_string());
     };
 
-    match listener.accept() {
+    match retry_interrupted(|| listener.accept()) {
       Ok(pair) => Ok(Some(pair)),
       Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
       Err(e) => Err(e.to_string()),
@@ -461,6 +483,26 @@ fn tcp_resolve(ctx: &mut ZuriContext) -> Result<Value, String> {
   Ok(ctx.heap().alloc_list(values))
 }
 
+/// Tries each address `address` resolves to in turn, each with the full
+/// timeout, the way `TcpStream::connect` does without one. A name often
+/// resolves to an IPv6 address first, and a network with no IPv6 route
+/// would otherwise never reach the IPv4 one.
+fn connect_each(address: &str, timeout: Duration) -> Result<TcpStream, Error> {
+  let mut last = None;
+  for addr in address.to_socket_addrs()? {
+    match TcpStream::connect_timeout(&addr, timeout) {
+      Ok(stream) => return Ok(stream),
+      Err(e) => last = Some(e),
+    }
+  }
+  Err(last.unwrap_or_else(|| {
+    Error::new(
+      ErrorKind::InvalidInput,
+      "the address did not resolve to anything",
+    )
+  }))
+}
+
 fn tcp_connect(ctx: &mut ZuriContext) -> Result<Value, String> {
   enforce_method_arg_range!(ctx, 1, 2);
   enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TCP_STREAM));
@@ -481,8 +523,7 @@ fn tcp_connect(ctx: &mut ZuriContext) -> Result<Value, String> {
   let stream = if timeout == 0.0 {
     TcpStream::connect(address)
   } else {
-    let addr: SocketAddr = address.parse::<SocketAddr>().map_err(|e| e.to_string())?;
-    TcpStream::connect_timeout(&addr, Duration::from_millis(timeout as u64))
+    connect_each(address, Duration::from_millis(timeout as u64))
   }
   .map_err(socket_error)?;
 
@@ -601,6 +642,95 @@ fn tcp_get_write_timeout(ctx: &mut ZuriContext) -> Result<Value, String> {
   } else {
     Ok(Value::number(-1.0))
   }
+}
+
+/// `set_keepalive(stream, interval)`: turns TCP keepalive on, sending the
+/// first probe after `interval` milliseconds of silence and repeating at
+/// the same interval, or turns it off for `nil` or `false`.
+fn tcp_set_keepalive(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 1);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TCP_STREAM));
+
+  let setting = ctx.args[1];
+  let interval = if setting.is_nil() || (setting.is_bool() && !setting.as_bool()) {
+    None
+  } else if setting.is_number() && setting.as_number() >= 1000.0 {
+    Some(Duration::from_millis(setting.as_number() as u64))
+  } else {
+    return Err(
+      "set_keepalive(): the interval must be a number of milliseconds, at least 1000, or nil"
+        .to_string(),
+    );
+  };
+
+  let ptr = ctx.args[0].as_ptr_cell().borrow();
+  let tcp = ptr.downcast_ref::<ZuriTcp>().unwrap();
+  let stream = tcp
+    .stream
+    .as_ref()
+    .ok_or_else(|| INVALID_STREAM_ERR.to_string())?;
+  let socket = socket2::SockRef::from(stream);
+
+  match interval {
+    None => socket.set_keepalive(false).map_err(|e| e.to_string())?,
+    Some(interval) => {
+      let keepalive = socket2::TcpKeepalive::new()
+        .with_time(interval)
+        .with_interval(interval);
+      socket
+        .set_tcp_keepalive(&keepalive)
+        .map_err(|e| e.to_string())?;
+    },
+  }
+
+  Ok(Value::nil())
+}
+
+/// `send_urgent(stream, data)`: sends `data` as TCP urgent data, which
+/// RFC 959 uses to interrupt a transfer. Returns the number of bytes sent.
+fn tcp_send_urgent(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 1);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TCP_STREAM));
+  enforce_method_arg_type_any_of!(ctx, 1, [ArgType::Bytes, ArgType::String]);
+
+  let data = if ctx.args[1].is_string() {
+    ctx.args[1].as_str().as_bytes().to_vec()
+  } else {
+    ctx.args[1].as_bytes()
+  };
+
+  let ptr = ctx.args[0].as_ptr_cell().borrow();
+  let tcp = ptr.downcast_ref::<ZuriTcp>().unwrap();
+  let stream = tcp
+    .stream
+    .as_ref()
+    .ok_or_else(|| INVALID_STREAM_ERR.to_string())?;
+  let sent = socket2::SockRef::from(stream)
+    .send_out_of_band(&data)
+    .map_err(|e| e.to_string())?;
+
+  Ok(Value::number(sent as f64))
+}
+
+/// `set_urgent_inline(stream, inline)`: whether urgent data arrives in
+/// the ordinary stream, where a reader sees it in order, instead of
+/// being kept apart.
+fn tcp_set_urgent_inline(ctx: &mut ZuriContext) -> Result<Value, String> {
+  enforce_method_arg_count!(ctx, 1);
+  enforce_method_arg_type!(ctx, 0, ArgType::PtrOf(TCP_STREAM));
+  enforce_method_arg_type!(ctx, 1, ArgType::Bool);
+
+  let ptr = ctx.args[0].as_ptr_cell().borrow();
+  let tcp = ptr.downcast_ref::<ZuriTcp>().unwrap();
+  let stream = tcp
+    .stream
+    .as_ref()
+    .ok_or_else(|| INVALID_STREAM_ERR.to_string())?;
+  socket2::SockRef::from(stream)
+    .set_out_of_band_inline(ctx.args[1].as_bool())
+    .map_err(|e| e.to_string())?;
+
+  Ok(Value::nil())
 }
 
 fn tcp_set_nodelay(ctx: &mut ZuriContext) -> Result<Value, String> {

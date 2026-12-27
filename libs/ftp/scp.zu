@@ -1,0 +1,1357 @@
+/**
+ * @module scp
+ *
+ * SCP: copying files over SSH the way `scp` did before it moved to
+ * SFTP, as a client and as the server side `SftpServer` offers.
+ *
+ * ```zuri,ignore
+ * import ftp.scp { ScpClient }
+ *
+ * var client = ScpClient.connect('ada@files.example.com', { keys: [file('/home/ada/.ssh/id_ed25519').read()] })
+ *
+ * client.upload('site', '/var/www/site', { recursive: true, preserve: true })
+ * client.download('/var/log/nginx/access.log', 'access.log', nil)
+ * client.close()
+ * ```
+ *
+ * SCP has no way to list, rename or delete, which is why OpenSSH's own
+ * `scp` now speaks SFTP. It remains for servers that offer nothing
+ * else, and for clients run with `scp -O`.
+ *
+ * The protocol trusts its peers more than it should, and both sides
+ * here guard against the two known ways that goes wrong. A client
+ * downloading takes only the files it asked for, and only names
+ * without a `/` or `..` in them, so a hostile server cannot write
+ * anywhere else (CVE-2019-6111). A path sent to a server is quoted for
+ * its shell, so a name such as `` `reboot` `` is a file name and not
+ * a command (CVE-2020-15778); the server here runs no shell at all.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import os
+import ssh
+import url
+
+import .entry { Entry }
+import .errors { * }
+import .filesystem { parts_of }
+import .sftp { url_path }
+
+var _CHUNK = 32768
+
+# The longest control line either side accepts.
+var _MAX_LINE = 4096
+
+/**
+ * Quotes text for a POSIX shell, so it arrives as one word with every
+ * character as written.
+ *
+ * ```zuri
+ * import ftp.scp
+ *
+ * echo scp.quote('reports/q3 final.csv')
+ * echo scp.quote('it\'s `here`')
+ * ```
+ *
+ * ```console
+ * 'reports/q3 final.csv'
+ * 'it'\''s `here`'
+ * ```
+ *
+ * @param string text
+ * @returns string
+ */
+def quote(text: string) {
+  return '\'' + text.replace('\'', '\'\\\'\'') + '\''
+}
+
+# Quotes everything a shell would act on except the wildcards `*` and
+# `?`, for a download that wants the server to expand them.
+def _quote_glob(text: string) {
+  var out = ''
+
+  for character in text.split('') {
+    if character == '*' or
+        character == '?' or
+        character.is_alnum() or
+        '/._-~+,:@%'.contains(character) {
+      out += character
+    } else {
+      out += '\\' + character
+    }
+  }
+
+  return out
+}
+
+/**
+ * Reads the command an SCP client asks a server to run, such as
+ * `scp -r -p -t -- /srv/upload`, without a shell: quotes and
+ * backslashes are honoured, and nothing is expanded except a leading
+ * `~` and the wildcards `*` and `?` outside quotes.
+ *
+ * @param string command
+ * @returns ?dict `nil` when the command is not `scp -t` or `scp -f`;
+ *    otherwise `sink` (receiving files), `recursive`, `preserve`,
+ *    `directory` (the target must be one) and `paths`, each
+ *    `{ text, glob, home }`.
+ * @throws ValueError if it is an SCP command this server cannot read.
+ * @internal
+ */
+def parse_command(command: string) {
+  var words = _shell_words(command)
+
+  if words.is_empty() or
+      (words[0].text != 'scp' and !words[0].text.ends_with('/scp')) {
+    return nil
+  }
+
+  var parsed = {
+    sink: nil,
+    recursive: false,
+    preserve: false,
+    directory: false,
+    paths: [],
+  }
+  var at = 1
+
+  while at < words.length() and
+      words[at].text.starts_with('-') and
+      words[at].text != '-' {
+    var flags = words[at].text
+
+    at++
+
+    if flags == '--' {
+      break
+    }
+
+    for flag in flags[1, flags.length()].split('') {
+      if flag == 't' {
+        parsed.sink = true
+      } else if flag == 'f' {
+        parsed.sink = false
+      } else if flag == 'r' {
+        parsed.recursive = true
+      } else if flag == 'p' {
+        parsed.preserve = true
+      } else if flag == 'd' {
+        parsed.directory = true
+      } else if !['v', 'q', 'E'].contains(flag) {
+        raise ValueError('scp: unknown option -${flag}')
+      }
+    }
+  }
+
+  if parsed.sink == nil {
+    return nil
+  }
+
+  parsed.paths = words[at, words.length()]
+
+  if parsed.paths.is_empty() or (parsed.sink and parsed.paths.length() != 1) {
+    raise ValueError(
+      parsed.sink ? 'scp: -t takes one target' : 'scp: -f needs a path',
+    )
+  }
+
+  return parsed
+}
+
+# Splits a command into words as `sh` would, keeping track of which
+# words had wildcards or a leading `~` outside quotes.
+def _shell_words(command: string) {
+  var words = []
+  var current = nil
+  var at = 0
+
+  while at <= command.length() {
+    var character = at < command.length() ? command[at] : ' '
+
+    if character == ' ' or character == '\t' or character == '\n' {
+      if current != nil {
+        words.append(current)
+        current = nil
+      }
+
+      at++
+      continue
+    }
+
+    if current == nil {
+      current = { text: '', glob: false, home: character == '~' }
+    }
+
+    if character == '\'' {
+      var close = command.index_of('\'', at + 1)
+
+      if close < 0 {
+        raise ValueError('scp: an unclosed quote')
+      }
+
+      current.text += command[at + 1, close]
+      at = close + 1
+    } else if character == '"' {
+      at++
+
+      while at < command.length() and command[at] != '"' {
+        if command[at] == '\\' and
+            at + 1 < command.length() and
+            '"\\$`'.contains(command[at + 1]) {
+          at++
+        }
+
+        current.text += command[at]
+        at++
+      }
+
+      if at >= command.length() {
+        raise ValueError('scp: an unclosed quote')
+      }
+
+      at++
+    } else if character == '\\' and at + 1 < command.length() {
+      current.text += command[at + 1]
+      at += 2
+    } else {
+      if character == '*' or character == '?' {
+        current.glob = true
+      }
+
+      current.text += character
+      at++
+    }
+  }
+
+  return words
+}
+
+# Whether a name from the other side may be used as one file's name.
+def _safe_name(name: string) {
+  return name != '' and
+      name != '..' and
+      !name.contains('/') and
+      !name.contains('\0')
+}
+
+# One SCP conversation over a channel: control lines, single bytes and
+# file data, in the order the protocol sends them.
+class _Wire {
+  @new(channel) {
+    self._channel = channel
+    self._buffer = bytes(0)
+  }
+
+  _fill() {
+    var piece = self._channel.read(nil)
+
+    if piece.is_empty() {
+      return false
+    }
+
+    self._buffer.extend(piece)
+
+    return true
+  }
+
+  at_end() {
+    return self._buffer.is_empty() and !self._fill()
+  }
+
+  byte() {
+    if self._buffer.is_empty() and !self._fill() {
+      raise ConnectionClosed('the other side ended the SCP session')
+    }
+
+    var value = self._buffer[0]
+
+    self._buffer = self._buffer[1, self._buffer.length()]
+
+    return value
+  }
+
+  line() {
+    while true {
+      var newline = self._buffer.index_of(10, 0)
+
+      if newline >= 0 {
+        var text = self._buffer[0, newline].to_string()
+
+        self._buffer = self._buffer[newline + 1, self._buffer.length()]
+
+        return text
+      }
+
+      if self._buffer.length() > _MAX_LINE {
+        raise ProtocolError(
+          'an SCP control line longer than ${_MAX_LINE} bytes',
+        )
+      }
+
+      if !self._fill() {
+        raise ConnectionClosed('the other side ended the SCP session')
+      }
+    }
+  }
+
+  # Up to `limit` bytes of file data.
+  take(limit: number) {
+    if self._buffer.is_empty() and !self._fill() {
+      raise ConnectionClosed('the other side ended the SCP session in a file')
+    }
+
+    var count = limit < self._buffer.length() ? limit : self._buffer.length()
+    var out = self._buffer[0, count]
+
+    self._buffer = self._buffer[count, self._buffer.length()]
+
+    return out
+  }
+
+  send(data) {
+    self._channel.write(data)
+  }
+
+  ok() {
+    self._channel.write(bytes([0]))
+  }
+
+  # A problem with one file, after which the other side goes on.
+  warn(message: string) {
+    self._channel.write(bytes([1]) + 'scp: ${message}\n'.to_bytes())
+  }
+
+  # A problem that ends the session.
+  fail(message: string) {
+    self._channel.write(bytes([2]) + 'scp: ${message}\n'.to_bytes())
+  }
+
+  # The answer to what was just sent: `nil` when it went well, or the
+  # other side's message, with `fatal` set when it gave up.
+  response() {
+    var code = self.byte()
+
+    if code == 0 {
+      return nil
+    }
+
+    var message = self.line()
+
+    if code == 1 or code == 2 {
+      return { message, fatal: code == 2 }
+    }
+
+    # A sink that answers with text is printing an error of its own.
+    return {
+      message: (bytes([code]).to_string() + message),
+      fatal: true,
+    }
+  }
+}
+
+# `T<mtime> 0 <atime> 0`
+def _times(line: string) {
+  var fields = line.split(' ')
+
+  if fields.length() != 4 or !fields[0].is_number() or !fields[2].is_number() {
+    raise ProtocolError('a malformed SCP time record: T${line}')
+  }
+
+  return { modified: fields[0].to_number(), accessed: fields[2].to_number() }
+}
+
+# `C<mode> <size> <name>` and `D<mode> 0 <name>`, without the letter.
+def _item(line: string) {
+  var first = line.index_of(' ')
+  var second = first < 0 ? -1 : line.index_of(' ', first + 1)
+
+  if first != 4 or second < 0 {
+    raise ProtocolError('a malformed SCP record: ${line}')
+  }
+
+  var mode = line[0, 4]
+  var size = line[first + 1, second]
+
+  if !mode.split('').every(@(digit) => '01234567'.contains(digit)) or
+      !size.is_number() {
+    raise ProtocolError('a malformed SCP record: ${line}')
+  }
+
+  return {
+    mode: mode.to_number(8),
+    size: size.to_number(),
+    name: line[second + 1, line.length()],
+  }
+}
+
+def _mode_text(mode: number) {
+  return (mode & 0c7777).oct().lpad(4, '0')
+}
+
+/**
+ * A connection that copies files with SCP.
+ *
+ * @printable
+ */
+class ScpClient {
+
+  /**
+   * @internal
+   */
+  @new(ssh_client, owned: bool) {
+    self._ssh = ssh_client
+    self._owned = owned
+  }
+
+  /**
+   * Connects to a server and logs in.
+   *
+   * `address` is `scp://user@host:port`, or `user@host`. The options
+   * are those of `ssh.connect()`, and `ssh`, a connected `SshClient`
+   * to run over instead of connecting.
+   *
+   * @param string address
+   * @param ?dict options
+   * @returns ScpClient
+   */
+  static connect(address: string, options: ?dict) {
+    var given = options == nil ? {} : options.clone()
+
+    if given.get('ssh', nil) != nil {
+      return ScpClient(given.ssh, false)
+    }
+
+    var target = address
+
+    if address.lower().starts_with('scp://') {
+      var parsed = url.parse(address)
+
+      target = (parsed.username ? url.decode(parsed.username) + '@' : '') +
+          (parsed.host.contains(':') ? '[${parsed.host}]' : parsed.host) +
+          (parsed.port ? ':${parsed.port}' : '')
+
+      if parsed.password != nil and !given.contains('password') {
+        given.password = url.decode(parsed.password)
+      }
+    }
+
+    return ScpClient(ssh.connect(target, given), true)
+  }
+
+  _command(sink: bool, path: string, options: dict) {
+    var command = 'scp'
+
+    if options.get('recursive', false) {
+      command += ' -r'
+    }
+
+    if options.get('preserve', false) {
+      command += ' -p'
+    }
+
+    command += sink ? ' -t -- ' : ' -f -- '
+
+    return command +
+        (options.get('glob', false) ? _quote_glob(path) : quote(path))
+  }
+
+  # Ends a command's channel, turning the server's complaint and exit
+  # status into an error when it went wrong.
+  _finish(channel, failure) {
+    if failure != nil {
+      # A server that sent something wrong is not waited for.
+      catch {
+        channel.close()
+      } as error {
+        # The connection has gone.
+      }
+
+      raise failure
+    }
+
+    channel.send_eof()
+
+    var status = channel.wait()
+    var complaint = channel.take_available(true).to_string().trim()
+
+    channel.close_quietly()
+
+    if status != nil and status != 0 {
+      raise RemoteError(
+        complaint == '' ? 'scp exited with status ${status}' : complaint,
+        nil,
+      )
+    }
+  }
+
+  /**
+   * Uploads a file, or with `recursive` a directory and everything in
+   * it. `remote` is where it goes: a new name, or a directory that is
+   * there already to put it in. A relative `remote` starts from the
+   * login directory.
+   *
+   * | Option | What it does |
+   * | - | - |
+   * | `recursive` | Copy a directory with what it holds |
+   * | `preserve` | Keep the modification times and permission bits |
+   * | `on_progress` | Called as `(done, total)` for each file while it is sent |
+   *
+   * @param string local
+   * @param string remote
+   * @param ?dict options
+   * @returns ScpClient itself.
+   * @throws RemoteError if the server refuses a file.
+   */
+  upload(local: string, remote: string, options: ?dict) {
+    var given = options or {}
+    var info = os.stat(local, true)
+
+    if info.type == 'dir' and !given.get('recursive', false) {
+      raise ValueError(
+        '${local} is a directory; upload it with recursive: true',
+      )
+    }
+
+    var channel = self._ssh.open_exec(self._command(true, remote, given), nil)
+    var wire = _Wire(channel)
+    var failure = nil
+
+    catch {
+      self._answer(wire)
+      self._send(wire, local, os.base_name(local), info, given)
+    } as error {
+      failure = error
+    }
+
+    self._finish(channel, failure)
+
+    return self
+  }
+
+  _answer(wire) {
+    var problem = wire.response()
+
+    if problem != nil {
+      raise RemoteError(problem.message, nil)
+    }
+  }
+
+  _send(wire, path: string, name: string, info: dict, options: dict) {
+    if options.get('preserve', false) {
+      wire.send('T${info.mtime // 1} 0 ${info.atime // 1} 0\n')
+      self._answer(wire)
+    }
+
+    if info.type == 'dir' {
+      wire.send('D${_mode_text(info.mode)} 0 ${name}\n')
+      self._answer(wire)
+
+      for child in os.read_dir(path, false) {
+        if child == '.' or child == '..' {
+          continue
+        }
+
+        var inner = os.join_paths(path, child)
+
+        self._send(wire, inner, child, os.stat(inner, true), options)
+      }
+
+      wire.send('E\n')
+      self._answer(wire)
+
+      return
+    }
+
+    wire.send('C${_mode_text(info.mode)} ${info.size} ${name}\n')
+    self._answer(wire)
+
+    var source = file(path, 'rb')
+    var done = 0
+    var progress = options.get('on_progress', nil)
+
+    source.open()
+
+    catch {
+      while done < info.size {
+        var piece = source.gets(_CHUNK)
+
+        if piece == nil or piece.is_empty() {
+          raise TransferError('${path} got shorter while it was sent', done)
+        }
+
+        wire.send(piece)
+        done += piece.length()
+
+        if progress != nil {
+          progress(done, info.size)
+        }
+      }
+    } as error {
+      source.close()
+      raise error
+    }
+
+    source.close()
+    wire.ok()
+    self._answer(wire)
+  }
+
+  /**
+   * Downloads a file, or with `recursive` a directory and everything in
+   * it. `local` is where it goes: a new name, or a directory that is
+   * there already to put it in.
+   *
+   * Only what was asked for is written: a file whose name differs from
+   * `remote`'s, or holds a `/`, ends the download with an error.
+   *
+   * | Option | What it does |
+   * | - | - |
+   * | `recursive` | Copy a directory with what it holds |
+   * | `preserve` | Keep the modification times and permission bits |
+   * | `glob` | Let the server expand `*` and `?` in `remote`, to fetch every match into the directory `local` |
+   * | `on_progress` | Called as `(done, total)` for each file while it arrives |
+   *
+   * @param string remote
+   * @param string local
+   * @param ?dict options
+   * @returns Entry what was fetched, the first of them when `glob`
+   *    matched several.
+   * @throws RemoteError if the server cannot send it.
+   * @throws ProtocolError if the server sends something not asked for.
+   */
+  download(remote: string, local: string, options: ?dict) {
+    var given = options or {}
+    var channel = self._ssh.open_exec(self._command(false, remote, given), nil)
+    var wire = _Wire(channel)
+    var failure = nil
+    var fetched = nil
+
+    catch {
+      fetched = self._receive(wire, remote, local, given)
+    } as error {
+      failure = error
+    }
+
+    self._finish(channel, failure)
+
+    return fetched
+  }
+
+  _receive(wire, remote: string, local: string, options: dict) {
+    var trimmed = remote.length() > 1 and remote.ends_with('/')
+        ? remote[0, remote.length() - 1]
+        : remote
+    var wanted = trimmed.contains('/')
+        ? trimmed[trimmed.last_index_of('/') + 1, trimmed.length()]
+        : trimmed
+    var glob = options.get('glob', false)
+    var recursive = options.get('recursive', false)
+    var preserve = options.get('preserve', false)
+    var into = os.is_dir(local)
+    var stack = []
+    var times = nil
+    var first = nil
+    var problems = []
+
+    wire.ok()
+
+    while !wire.at_end() {
+      var kind = wire.byte()
+
+      if kind == 1 or kind == 2 {
+        var message = wire.line()
+
+        if kind == 2 {
+          raise RemoteError(message, nil)
+        }
+
+        problems.append(message)
+        continue
+      }
+
+      var line = wire.line()
+
+      if kind == 84 {
+        times = _times(line)
+        wire.ok()
+        continue
+      }
+
+      if kind == 69 {
+        if stack.is_empty() {
+          raise ProtocolError('the server ended a directory it never began')
+        }
+
+        var done = stack.pop()
+
+        if preserve and done.times != nil {
+          os.set_times(
+            done.path,
+            done.times.accessed,
+            done.times.modified,
+            true,
+          )
+        }
+
+        wire.ok()
+        continue
+      }
+
+      if kind != 67 and kind != 68 {
+        raise ProtocolError('the server sent an SCP record of type ${kind}')
+      }
+
+      var item = _item(line)
+
+      if !_safe_name(item.name) {
+        raise ProtocolError('the server sent an unsafe file name: ${item.name}')
+      }
+
+      if stack.is_empty() {
+        var matches = glob
+            ? os.match_glob(wanted, item.name)
+            : item.name == wanted
+
+        if !matches {
+          raise ProtocolError(
+            'the server sent ${item.name}, which was not asked for',
+          )
+        }
+
+        if first != nil and !into {
+          raise ProtocolError(
+            'the server sent more than one file for ${local}, which is not a directory',
+          )
+        }
+      }
+
+      var path = !stack.is_empty()
+          ? os.join_paths(stack.last().path, item.name)
+          : into
+          ? os.join_paths(local, item.name)
+          : local
+
+      if kind == 68 {
+        if !recursive {
+          raise ProtocolError('the server sent a directory without recursive')
+        }
+
+        if !os.is_dir(path) {
+          os.create_dir(path, item.mode & 0c777, false)
+        }
+
+        stack.append({ path, times })
+      } else {
+        wire.ok()
+        self._write_file(wire, path, item, options)
+
+        if preserve {
+          os.chmod(path, item.mode & 0c7777)
+
+          if times != nil {
+            os.set_times(path, times.accessed, times.modified, true)
+          }
+        }
+      }
+
+      if first == nil {
+        first = Entry(item.name, kind == 68 ? 'dir' : 'file')
+        first.path = remote
+        first.size = kind == 67 ? item.size : nil
+        first.permissions = item.mode & 0c7777
+        first.modified = times == nil ? nil : times.modified
+        first.accessed = times == nil ? nil : times.accessed
+      }
+
+      times = nil
+
+      if kind == 68 {
+        wire.ok()
+      }
+    }
+
+    if !problems.is_empty() {
+      raise RemoteError('\n'.join(problems), nil)
+    }
+
+    if first == nil {
+      raise NotFound('${remote}: nothing was sent', { path: remote })
+    }
+
+    return first
+  }
+
+  _write_file(wire, path: string, item: dict, options: dict) {
+    var sink = file(path, 'wb')
+    var left = item.size
+    var progress = options.get('on_progress', nil)
+
+    sink.open()
+
+    catch {
+      while left > 0 {
+        var piece = wire.take(left > _CHUNK ? _CHUNK : left)
+
+        sink.puts(piece)
+        left -= piece.length()
+
+        if progress != nil {
+          progress(item.size - left, item.size)
+        }
+      }
+    } as error {
+      sink.close()
+      raise error
+    }
+
+    sink.close()
+
+    var problem = wire.response()
+
+    if problem != nil {
+      raise RemoteError(problem.message, { path })
+    }
+
+    wire.ok()
+  }
+
+  /**
+   * Closes the connection, when this client opened it.
+   */
+  close() {
+    if self._owned {
+      self._ssh.close()
+    }
+  }
+
+  to_string() {
+    return '<ScpClient ${self._ssh}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * Serves one SCP command over a session's filesystem: receiving files
+ * for `scp -t`, sending them for `scp -f`. `SftpServer` calls this.
+ *
+ * @param SftpServer server: for its limits and handlers.
+ * @param SftpSession session
+ * @param Channel channel
+ * @param dict command: from `parse_command()`.
+ * @returns number the exit status.
+ * @internal
+ */
+def serve(server, session, channel, command: dict) {
+  var service = _Service(server, session, _Wire(channel), command)
+
+  return command.sink ? service.receive() : service.send()
+}
+
+# The server's side of one command.
+class _Service {
+  @new(server, session, wire, command: dict) {
+    self._server = server
+    self._session = session
+    self._files = session.filesystem
+    self._wire = wire
+    self._command = command
+    self._errors = 0
+    self._gave_up = false
+  }
+
+  _allow(action: string) {
+    if !self._session.permissions.allows(action) {
+      raise PermissionDenied('Permission denied', nil)
+    }
+  }
+
+  _stat_or_nil(path: string) {
+    catch {
+      return self._files.stat(path, true)
+    } as error {
+      if instance_of(error, NotFound) {
+        return nil
+      }
+
+      raise error
+    }
+  }
+
+  # The path a word of the command names, with a leading `~` as the
+  # account's home.
+  _path(word: dict) {
+    var text = word.text
+
+    if word.home and (text == '~' or text.starts_with('~/')) {
+      text = text == '~' ? '.' : text[2, text.length()]
+    }
+
+    return self._session.resolve(text)
+  }
+
+  _complain(path: string, error) {
+    self._errors++
+
+    if !instance_of(error, FtpError) {
+      self._server.report(error, self._session)
+    }
+
+    self._wire.warn(
+      '${path}: ${instance_of(error, FtpError) ? error.message : 'Failure'}',
+    )
+  }
+
+  # -- receiving, for scp -t ---------------------------------------------------------
+
+  receive() {
+    var target = self._path(self._command.paths[0])
+    var existing = self._stat_or_nil(target)
+    var into = existing != nil and existing.is_dir()
+    var stack = []
+    var times = nil
+    var count = 0
+
+    if self._command.directory and !into {
+      self._wire.fail('${target}: Not a directory')
+
+      return 1
+    }
+
+    self._wire.ok()
+
+    while !self._wire.at_end() {
+      var kind = self._wire.byte()
+
+      if kind == 1 or kind == 2 {
+        # The client could not read a file of its own.
+        self._wire.line()
+        self._errors++
+
+        if kind == 2 {
+          return 1
+        }
+
+        continue
+      }
+
+      var line = self._wire.line()
+
+      if kind == 84 {
+        times = _times(line)
+        self._wire.ok()
+        continue
+      }
+
+      if kind == 69 {
+        if stack.is_empty() {
+          self._wire.fail('unexpected end of directory')
+
+          return 1
+        }
+
+        var done = stack.pop()
+
+        self._apply_times(done.path, done.times)
+        self._wire.ok()
+        continue
+      }
+
+      if kind != 67 and kind != 68 {
+        self._wire.fail('unexpected record ${kind}')
+
+        return 1
+      }
+
+      var item = _item(line)
+
+      if !_safe_name(item.name) {
+        self._wire.fail('unexpected file name ${item.name}')
+
+        return 1
+      }
+
+      if stack.is_empty() and !into and count > 0 {
+        self._wire.fail('${target}: Not a directory')
+
+        return 1
+      }
+
+      count++
+
+      var path = !stack.is_empty()
+          ? stack.last().path + '/' + item.name
+          : into
+          ? (target == '/' ? '/' + item.name : target + '/' + item.name)
+          : target
+
+      if kind == 68 {
+        if !self._command.recursive {
+          self._wire.fail('received a directory without -r')
+
+          return 1
+        }
+
+        catch {
+          self._directory(path, item)
+          stack.append({ path, times })
+          self._wire.ok()
+        } as error {
+          # Nothing inside it can be written either.
+          self._complain(path, error)
+
+          return 1
+        }
+      } else {
+        self._file(path, item, times)
+      }
+
+      times = nil
+    }
+
+    return self._errors > 0 ? 1 : 0
+  }
+
+  _directory(path: string, item: dict) {
+    var existing = self._stat_or_nil(path)
+
+    if existing != nil {
+      if !existing.is_dir() {
+        raise AlreadyExists('${path} is not a directory', { path })
+      }
+
+      return
+    }
+
+    self._allow('mkdir')
+    self._files.mkdir(path, item.mode & 0c777)
+    self._server.changed(self._session, 'mkdir', path, nil)
+  }
+
+  _apply_times(path: string, times) {
+    if times == nil or !self._command.preserve {
+      return
+    }
+
+    catch {
+      self._allow('set_times')
+      self._files.set_times(path, times.accessed, times.modified, true)
+      self._server.changed(self._session, 'set_times', path, nil)
+    } as error {
+      self._complain(path, error)
+    }
+  }
+
+  _file(path: string, item: dict, times) {
+    var sink = nil
+    var created = false
+
+    catch {
+      var existing = self._stat_or_nil(path)
+
+      if existing != nil and existing.is_dir() {
+        raise PermissionDenied('${path} is a directory', { path })
+      }
+
+      self._allow('write')
+
+      if existing != nil {
+        # Without the right to delete, an upload may not replace a file.
+        self._allow('delete')
+      }
+
+      var limit = self._server.max_upload
+
+      if limit != nil and item.size > limit {
+        raise QuotaExceeded('the upload is larger than the server allows', {
+          path,
+        })
+      }
+
+      sink = self._files.open_write(path, { truncate: true })
+      created = existing == nil
+    } as error {
+      # Refusing the record makes the client skip the file's data.
+      self._complain(path, error)
+
+      return
+    }
+
+    self._wire.ok()
+
+    var handle = { path, written_bytes: 0, read_bytes: 0, started: time() }
+    var left = item.size
+    var problem = nil
+
+    while left > 0 {
+      var piece = self._wire.take(left > _CHUNK ? _CHUNK : left)
+
+      left -= piece.length()
+
+      if problem == nil {
+        catch {
+          sink.puts(piece)
+          handle.written_bytes += piece.length()
+        } as error {
+          # The rest of the data still has to be read past.
+          problem = error
+        }
+      }
+    }
+
+    catch {
+      sink.close()
+    } as error {
+      problem = problem or error
+    }
+
+    var ending = self._wire.response()
+
+    if ending != nil {
+      problem = problem or RemoteError(ending.message, { path })
+    }
+
+    self._server.record(self._session, handle, 'upload', problem == nil)
+
+    if problem != nil {
+      self._complain(path, problem)
+
+      return
+    }
+
+    if created or self._command.preserve {
+      catch {
+        self._files.chmod(path, item.mode & 0c777)
+      } as error {
+        # Storage without permission bits keeps its own.
+      }
+    }
+
+    self._apply_times(path, times)
+    self._wire.ok()
+  }
+
+  # -- sending, for scp -f -----------------------------------------------------------
+
+  send() {
+    var answer = self._wire.response()
+
+    if answer != nil {
+      return 1
+    }
+
+    for word in self._command.paths {
+      var paths = nil
+
+      catch {
+        paths = self._expand(word)
+      } as error {
+        self._complain(word.text, error)
+        continue
+      }
+
+      for path in paths {
+        if !self._send_path(path) {
+          return 1
+        }
+      }
+    }
+
+    return self._errors > 0 ? 1 : 0
+  }
+
+  # The paths a word names: itself, or with wildcards in its last part,
+  # what they match in the directory, as a shell lists them.
+  _expand(word: dict) {
+    var path = self._path(word)
+
+    if !word.glob {
+      return [path]
+    }
+
+    var names = parts_of(path)
+    var pattern = names.is_empty() ? '' : names.last()
+    var folder = names.length() <= 1
+        ? '/'
+        : '/' + '/'.join(names[0, names.length() - 1])
+
+    if folder.contains('*') or folder.contains('?') {
+      raise NotSupported(
+        'wildcards are only expanded in the last part of a path',
+        { path },
+      )
+    }
+
+    self._allow('list')
+
+    var found = self._files
+        .list(folder)
+        .filter(
+          @(entry) => os.match_glob(pattern, entry.name) and
+              (pattern.starts_with('.') or !entry.name.starts_with('.')),
+        )
+        .map(@(entry) => entry.path)
+        .sort()
+
+    if found.is_empty() {
+      raise NotFound('No such file or directory', { path })
+    }
+
+    return found
+  }
+
+  # Sends one path. Returns false once the client has given up.
+  _send_path(path: string) {
+    var entry = nil
+
+    catch {
+      self._allow('read')
+      entry = self._files.stat(path, true)
+    } as error {
+      self._complain(path, error)
+
+      return true
+    }
+
+    var name = path == '/' ? '/' : parts_of(path).last()
+
+    if entry.is_dir() and !self._command.recursive {
+      self._errors++
+      self._wire.warn('${name}: not a regular file')
+
+      return true
+    }
+
+    if self._command.preserve and entry.modified != nil {
+      self._wire.send(
+        'T${entry.modified // 1} 0 ${(entry.accessed or entry.modified) // 1} 0\n',
+      )
+
+      if !self._accepted() {
+        return self._still_going()
+      }
+    }
+
+    var mode = entry.permissions == nil
+        ? (entry.is_dir() ? 0c755 : 0c644)
+        : entry.permissions
+
+    if entry.is_dir() {
+      var children = nil
+
+      catch {
+        self._allow('list')
+        children = self._files.list(path)
+      } as error {
+        self._complain(path, error)
+
+        return true
+      }
+
+      self._wire.send('D${_mode_text(mode)} 0 ${name}\n')
+
+      if !self._accepted() {
+        return self._still_going()
+      }
+
+      for child in children.sort(@(a, b) => a.name.compare(b.name)) {
+        if !self._send_path(child.path) {
+          return false
+        }
+      }
+
+      self._wire.send('E\n')
+
+      return self._accepted() or self._still_going()
+    }
+
+    var source = nil
+
+    catch {
+      source = self._files.open_read(path, 0)
+    } as error {
+      self._complain(path, error)
+
+      return true
+    }
+
+    var handle = { path, written_bytes: 0, read_bytes: 0, started: time() }
+
+    self._wire.send('C${_mode_text(mode)} ${entry.size} ${name}\n')
+
+    if !self._accepted() {
+      source.close()
+
+      return self._still_going()
+    }
+
+    # The record promised this many bytes, so they are sent even if the
+    # file changes size underneath.
+    var left = entry.size
+    var problem = nil
+
+    while left > 0 {
+      var piece = nil
+
+      if problem == nil {
+        catch {
+          piece = source.gets(left > _CHUNK ? _CHUNK : left)
+        } as error {
+          problem = error
+        }
+      }
+
+      if piece == nil or piece.is_empty() {
+        problem = problem or
+            RemoteError('${path} got shorter while it was sent', { path })
+        piece = bytes(left > _CHUNK ? _CHUNK : left)
+      }
+
+      self._wire.send(piece)
+      left -= piece.length()
+      handle.read_bytes += piece.length()
+    }
+
+    source.close()
+
+    if problem != nil {
+      self._complain(path, problem)
+    } else {
+      self._wire.ok()
+    }
+
+    var accepted = self._accepted()
+
+    self._server.record(
+      self._session,
+      handle,
+      'download',
+      accepted and problem == nil,
+    )
+
+    return accepted or self._still_going()
+  }
+
+  # Reads the client's answer. A refusal counts as an error.
+  _accepted() {
+    var answer = self._wire.response()
+
+    if answer == nil {
+      return true
+    }
+
+    self._errors++
+    self._gave_up = answer.fatal
+
+    return false
+  }
+
+  _still_going() {
+    return !self._gave_up
+  }
+}

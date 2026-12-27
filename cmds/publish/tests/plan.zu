@@ -114,6 +114,19 @@ describe('uncommitted changes', @{
   })
 })
 
+describe('project.toml', @{
+  it('refuses a name with white space around it', @{
+    put(
+      os.join_paths(PROJECT, 'project.toml'),
+      '[project]\nname = "kit "\nversion = "1.0.0"\ndescription = "Tools"\nlicense = "MIT"\n',
+    )
+
+    expect(refusal({ allow_dirty: true })).to_contain(
+      "project.toml gives the name 'kit ' with white space around it",
+    )
+  })
+})
+
 describe('coverage', @{
   it('counts the public names that have a doc block, as the registry does', @{
     var root = os.join_paths(ROOT, 'covered')

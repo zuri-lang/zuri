@@ -1,0 +1,130 @@
+/**
+ * Helper module for `tests/libs/http_csrf.zu` - the server side of the
+ * end-to-end test, in its own file because a spawned isolate resolves
+ * a function by module binding and a closure holding an imported
+ * module cannot cross the boundary.
+ *
+ * The server binds to port `0`, reports the port it was given back
+ * through a channel, and serves until a request for `/quit` arrives.
+ */
+
+import http
+import http.session
+import http.session { MemoryStore }
+
+# Serves the accept loop by hand rather than through `listen()`, so
+# the port can be reported before the first connection and so the loop
+# can be stopped from inside a handler.
+def _run(server, port_channel) {
+  server.keep_alive_timeout = 1000
+
+  server.bind()
+  port_channel.send(server.address().to_string())
+
+  while server.is_listening() {
+    var client
+
+    catch {
+      client = server.accept()
+    } as error
+
+    if error {
+      break
+    }
+
+    server.serve_connection(client)
+  }
+}
+
+/**
+ * A server whose form needs a token: `/form` hands one out, and a post
+ * to `/form` is accepted only with it.
+ *
+ * @param Channel port_channel
+ */
+def csrf_server(port_channel) {
+  var server = http.HttpServer(0, '127.0.0.1')
+
+  server.use(
+    http.session({
+      store: http.session.MemoryStore({ gc_probability: 0 }),
+      secret: 'a secret the test and the server agree on',
+    }),
+  )
+  server.use(http.csrf({ tokens: true }))
+
+  server.get('/form', @(request, response) {
+    response.text(request.csrf_token())
+  })
+
+  server.post('/form', @(request, response) {
+    var title = request.form_field('title', '')
+
+    response.text('saved ${title}')
+  })
+
+  server.get('/quit', @(request, response) {
+    response.text('stopping')
+    server.close()
+  })
+
+  _run(server, port_channel)
+}
+
+# A session store that counts its writes.
+class _CountingStore < MemoryStore {
+  var writes = 0
+
+  write(key: string, payload: string, expires_at: number) {
+    self.writes++
+    parent.write(key, payload, expires_at)
+  }
+}
+
+/**
+ * A server whose visitors get tokens without a session. `/form`
+ * returns a token, `/sign-in` starts a session, a post to `/form`
+ * passes only with the right token, and `/writes` returns how many
+ * times the session store was written to.
+ *
+ * @param Channel port_channel
+ */
+def visitor_server(port_channel) {
+  var server = http.HttpServer(0, '127.0.0.1')
+  var store = _CountingStore({ gc_probability: 0 })
+
+  server.use(
+    http.session({
+      store,
+      secret: 'a secret the test and the server agree on',
+    }),
+  )
+  server.use(
+    http.csrf({ tokens: true, secret: 'a secret for the tokens of visitors' }),
+  )
+
+  server.get('/form', @(request, response) {
+    response.text(request.csrf_token())
+  })
+
+  server.post('/form', @(request, response) {
+    response.text('saved ${request.form_field('title', '')}')
+  })
+
+  server.post('/sign-in', @(request, response) {
+    request.session().regenerate()
+    request.session().set('account', request.form_field('login', ''))
+    response.text('signed in')
+  })
+
+  server.get('/writes', @(request, response) {
+    response.text(store.writes.to_string())
+  })
+
+  server.get('/quit', @(request, response) {
+    response.text('stopping')
+    server.close()
+  })
+
+  _run(server, port_channel)
+}

@@ -1,0 +1,132 @@
+# The result of `//` feeds operators that work on integers: `%`, the bitwise
+# operators, equality and indexing. A function has to give the same results
+# before and after it's compiled, and one with a `catch` is compiled by Kebbi in
+# every mode.
+
+def rest(a) {
+  return (a // 7) % 251
+}
+
+def rest_in_catch(a) {
+  var out = nil
+
+  catch {
+    out = (a // 7) % 251
+  } as e
+
+  return out
+}
+
+def mixed(a) {
+  var out = nil
+
+  catch {
+    out = (a * 31 + a // 977) % 251
+  } as e
+
+  return out
+}
+
+def masked(a) {
+  var out = nil
+
+  catch {
+    out = (a // 3) & 255
+  } as e
+
+  return out
+}
+
+def same(a) {
+  var out = nil
+
+  catch {
+    out = a // 5 == a // 5
+  } as e
+
+  return out
+}
+
+var letters = ['a', 'b', 'c', 'd']
+
+def letter(a) {
+  var out = nil
+
+  catch {
+    out = letters[a // 4]
+  } as e
+
+  return out
+}
+
+def by_zero(a) {
+  var out = nil
+
+  catch {
+    out = a // 0 == 0
+  } as e
+
+  return out
+}
+
+# The same without `//`, `%` and `&`, one step at a time.
+def floor(a, b) {
+  var whole = a / b
+
+  return whole.floor()
+}
+
+def slow_rest(a, b) {
+  var q = floor(a < 0 ? -a : a, b)
+  var r = (a < 0 ? -a : a) - q * b
+
+  return a < 0 ? -r : r
+}
+
+var rounds = 60000
+var wrong = {
+  rest: 0,
+  rest_in_catch: 0,
+  mixed: 0,
+  masked: 0,
+  same: 0,
+  letter: 0,
+  by_zero: 0,
+}
+
+for i in 0..rounds {
+  var a = i - 1000
+  var want = slow_rest(floor(a, 7), 251)
+
+  if rest(a) != want {
+    wrong.rest++
+  }
+
+  if rest_in_catch(a) != want {
+    wrong.rest_in_catch++
+  }
+
+  if mixed(a) != slow_rest(a * 31 + floor(a, 977), 251) {
+    wrong.mixed++
+  }
+
+  if i >= 1000 and masked(a) != slow_rest(floor(a, 3), 256) {
+    wrong.masked++
+  }
+
+  if !same(a) {
+    wrong.same++
+  }
+
+  var at = slow_rest(i, 16)
+
+  if letter(at) != letters[floor(at, 4)] {
+    wrong.letter++
+  }
+
+  if by_zero(a) {
+    wrong.by_zero++
+  }
+}
+
+echo wrong

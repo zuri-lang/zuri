@@ -108,6 +108,30 @@ An `app` bundle needs an `identifier`, written in reverse domain name form.
 `name` is the name Finder shows, and `icon` is an `.icns` file in the
 project.
 
+Anything else the application's `Info.plist` needs goes in `[bundle.info]`.
+macOS asks for some of these before it lets an application do certain
+things. An application that talks to other devices on the local network,
+for example, has to say why, or macOS blocks it without asking the user:
+
+```toml
+[bundle.info]
+NSLocalNetworkUsageDescription = "Weather reads the weather station on your network."
+LSMinimumSystemVersion = "12.0"
+```
+
+Strings, booleans, integers, floats, arrays and tables become the plist
+types of the same names. `CFBundleDevelopmentRegion` and
+`NSHighResolutionCapable` replace the defaults, `en` and `true`. The keys
+`zuri bundle` writes from other settings can't be set here: the
+identifier, name, icon, version, executable and package type.
+
+macOS also tells programs apart by the UUID in their executable, which
+every program built from one runtime would otherwise share with that
+runtime and with each other. So each macOS bundle's executable gets a
+UUID of its own, worked out from the program's identifier or name, its
+version and its platform, and it's signed again to match. Building the
+same program again gives the same UUID.
+
 ## Upgrading Zuri
 
 ```console

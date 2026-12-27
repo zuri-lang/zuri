@@ -1,0 +1,257 @@
+#!-- part of the http module
+
+/**
+ * @module http.oauth2.resource
+ *
+ * Checking the access tokens an API receives: `JwtVerifier` for tokens
+ * that are JWTs, and `Introspector` for tokens that only their issuer
+ * can read. Both are passed to `middleware.jwt_auth()`, which handles the
+ * `Authorization` header, the scopes and the RFC 6750 challenges.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import .errors { OAuthError }
+import .metadata { KeySet, check_endpoint, fetch_metadata, new_http_client }
+
+import hash
+
+# The algorithms an issuer signs with its published keys. An HMAC
+# algorithm needs a secret shared with the issuer, and a published key
+# set holds public keys only.
+var _PUBLIC_KEY_ALGORITHMS = [
+  'RS256',
+  'RS384',
+  'RS512',
+  'PS256',
+  'PS384',
+  'PS512',
+  'ES256',
+  'ES384',
+  'EdDSA',
+]
+
+# The most introspection results an `Introspector` keeps before it
+# sweeps out the expired ones.
+var _CACHE_LIMIT = 1024
+
+/**
+ * Checks access tokens that are JWTs signed by an issuer, as RFC 9068
+ * describes: the signature with the issuer's published keys, the
+ * issuer, the audience and the times.
+ *
+ * Build one with `oauth2.jwt_verifier()`. The issuer's metadata and keys
+ * are fetched on the first token, so a provider that's down when the
+ * server starts doesn't stop it starting. Tokens fail verification
+ * until it's back.
+ *
+ * @printable
+ */
+class JwtVerifier {
+
+  var _issuer
+  var _audience
+  var _algorithms = []
+  var _tolerance = 60
+  var _http
+  var _jwks_url
+  var _keys
+
+  /**
+   * @param string issuer
+   * @param dict options: `audience` (required: the value your API's
+   *    tokens carry in `aud`), `algorithms`, `clock_tolerance` (default
+   *    `60` seconds), `jwks_url` (skips discovery) and `http_client`
+   * @throws OAuthError if an option is missing or can't be meant
+   */
+  @new(issuer: string, options: dict) {
+    var audience = options.get('audience', nil)
+
+    if !is_string(audience) and !is_list(audience) {
+      raise OAuthError(
+        "a jwt verifier needs the audience your API's tokens carry, so " +
+            'that a token issued for another API is refused',
+      )
+    }
+
+    var algorithms = options.get('algorithms', _PUBLIC_KEY_ALGORITHMS)
+
+    for name in algorithms {
+      if !_PUBLIC_KEY_ALGORITHMS.contains(name) {
+        raise OAuthError(
+          "'${name}' isn't an algorithm an issuer signs with its " +
+              'published keys',
+        )
+      }
+    }
+
+    check_endpoint('issuer', issuer)
+    check_endpoint('jwks_url', options.get('jwks_url', nil))
+
+    self._issuer = issuer
+    self._audience = audience
+    self._algorithms = algorithms
+    self._tolerance = options.get('clock_tolerance', 60)
+    self._jwks_url = options.get('jwks_url', nil)
+    self._http = options.get('http_client', nil) or new_http_client()
+  }
+
+  /**
+   * Verifies `token` and returns its claims. `middleware.jwt_auth()`
+   * calls this.
+   *
+   * @param string token
+   * @returns dict
+   * @throws JwtError if the token fails a check
+   * @throws OAuthError if the issuer's keys can't be fetched, or none
+   *    of them signed the token
+   */
+  verify(token: string) {
+    return self._key_set().verify(token, {
+      algorithms: self._algorithms,
+      issuer: self._issuer,
+      audience: self._audience,
+      clock_tolerance: self._tolerance,
+    })
+  }
+
+  _key_set() {
+    if self._keys != nil {
+      return self._keys
+    }
+
+    var address = self._jwks_url
+
+    if address == nil {
+      var document = fetch_metadata(self._issuer, self._http)
+
+      address = document.get('jwks_uri', nil)
+
+      if !is_string(address) {
+        raise OAuthError("the issuer's metadata names no jwks_uri")
+      }
+
+      # Tokens carry the issuer as the metadata spells it.
+      self._issuer = document.issuer
+    }
+
+    self._keys = KeySet(address, self._http)
+
+    return self._keys
+  }
+
+  to_string() {
+    return '<JwtVerifier ${self._issuer}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * Checks access tokens by asking their issuer about them (RFC 7662),
+ * for tokens that aren't JWTs.
+ *
+ * Build one with `Client.introspector()`. The client is the API's own
+ * registration with the issuer, since the issuer only answers clients
+ * it knows.
+ *
+ * An answer for an active token is kept for `cache_for` seconds, or
+ * until the token expires if that's sooner, so a client making many
+ * requests doesn't cost a round trip each. Each worker keeps its own.
+ * A token revoked in that time is still accepted until the answer
+ * expires, so keep `cache_for` short, or `0` to ask every time.
+ *
+ * @printable
+ */
+class Introspector {
+
+  var _client
+  var _ttl = 60
+  var _cache = {}
+
+  /**
+   * @param Client client
+   * @param ?dict options: `cache_for`, in seconds (default `60`)
+   */
+  @new(client, options: ?dict) {
+    var settings = options == nil ? {} : options
+
+    self._client = client
+    self._ttl = settings.get('cache_for', 60)
+    self._cache = {}
+  }
+
+  /**
+   * Returns the claims of an active token. `middleware.jwt_auth()`
+   * calls this.
+   *
+   * @param string token
+   * @returns dict
+   * @throws OAuthError if the token isn't active
+   * @throws TokenError if the issuer refuses to answer
+   */
+  verify(token: string) {
+    var key = hash.sha256(token)
+    var now = time()
+    var kept = self._cache.get(key, nil)
+
+    if kept != nil and kept[1] > now {
+      return kept[0].clone()
+    }
+
+    var claims = self._client.introspect(token)
+
+    if claims.get('active', false) != true {
+      self._cache.remove(key)
+      raise OAuthError('the token is not active')
+    }
+
+    if self._ttl > 0 {
+      var until = now + self._ttl
+      var expiry = claims.get('exp', nil)
+
+      if is_number(expiry) and expiry < until {
+        until = expiry
+      }
+
+      self._sweep(now)
+      self._cache[key] = [claims, until]
+    }
+
+    return claims.clone()
+  }
+
+  _sweep(now) {
+    if self._cache.length() < _CACHE_LIMIT {
+      return
+    }
+
+    var stale = []
+
+    for key, entry in self._cache {
+      if entry[1] <= now {
+        stale.append(key)
+      }
+    }
+
+    for key in stale {
+      self._cache.remove(key)
+    }
+
+    # Every answer is still live. Starting again keeps the cache
+    # bounded.
+    if self._cache.length() >= _CACHE_LIMIT {
+      self._cache.clear()
+    }
+  }
+
+  to_string() {
+    return '<Introspector>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

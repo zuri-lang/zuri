@@ -1,0 +1,147 @@
+/**
+ * Directory listings as FTP servers send them: MLSD facts, and the LIST
+ * formats of Unix, Windows, EPLF, VMS, OS/400 and z/OS, read and
+ * written back.
+ */
+
+import date
+import ftp.listing
+
+# 2024-09-01 00:00:00 UTC, so a Unix line with a time and no year falls
+# in 2024 or, if that would put it in the future, 2023.
+var now = date.Date(2024, 9, 1, 0, 0, 0).to_time()
+
+def utc(year, month, day, hour, minute, second) {
+  return date.Date(year, month, day, hour, minute, second).to_time()
+}
+
+def show(entry) {
+  if entry == nil {
+    return 'nil'
+  }
+
+  var stamp = entry.modified == nil
+      ? '-'
+      : date.from_time(entry.modified).format('Y-m-d H:i:s')
+
+  return '${entry.type} ${entry.name} ${entry.size} ${stamp}'
+}
+
+echo '-- MLSD'
+
+var facts = listing.parse_facts(
+  'type=file;size=1234;modify=20240304123456.250;perm=adfrw;UNIX.mode=0644; report q3.csv',
+)
+
+echo show(facts)
+echo facts.permissions.oct()
+echo facts.facts.perm
+echo facts.modified - utc(2024, 3, 4, 12, 34, 56)
+echo listing.parse_facts('type=cdir;modify=20240101000000; .')
+echo show(listing.parse_facts('type=OS.unix=slink:/etc/hosts;size=10; hosts'))
+echo show(listing.parse_facts('Type=dir;Modify=19991231235960; leap'))
+echo show(listing.parse_facts('type=file;modify=2024030412345; short time'))
+
+echo '-- Unix'
+
+for line in [
+  '-rw-r--r--   1 ada  staff     4096 Mar  4 12:34 this-year.txt',
+  '-rw-r--r--   1 ada  staff     4096 Dec 24 08:00 last-year.txt',
+  'drwxr-xr-x   2 ada  staff       64 Feb 29  2020 leap',
+  'lrwxrwxrwx   1 ada  staff       11 Jan  1  2024 link -> target file',
+  '-rw-r--r--   1 ada           12345 Jun  1  2023 no group',
+  '-rw-r--r--   1 1001 1001         7 Jan 15 09:30   leading spaces',
+  'total 12',
+] {
+  echo show(listing.parse_line(line, { now }))
+}
+
+var linked = listing.parse_line(
+  'lrwxrwxrwx   1 ada  staff       11 Jan  1  2024 link -> target file',
+  { now },
+)
+
+echo '${linked.target} ${linked.owner} ${linked.group} ${linked.permissions.oct()}'
+
+echo '-- Windows'
+
+for line in [
+  '03-04-24  12:34PM                 1234 figures.csv',
+  '12-31-99  11:59PM       <DIR>          old stuff',
+  '2024-03-04  00:05             2,048 commas.txt',
+] {
+  echo show(listing.parse_line(line, { now }))
+}
+
+echo '-- EPLF'
+
+echo show(
+  listing.parse_line('+i8388621.48594,m825718503,r,s280,\tdjb.html', { now }),
+)
+echo show(listing.parse_line('+i8388621.50690,m824255907,/,\t514', { now }))
+
+echo '-- VMS'
+
+echo show(
+  listing.parse_line(
+    'README.TXT;4         2/4      4-MAR-2024 12:34:56  [GROUP,OWNER]  (RWED,RWED,RE,)',
+    { now, system: 'VMS' },
+  ),
+)
+echo show(
+  listing.parse_line(
+    'SUBDIR.DIR;1         1/3     15-JAN-2023 08:00:00  [GROUP,OWNER]  (RWE,RWE,RE,E)',
+    { now, system: 'VMS' },
+  ),
+)
+
+echo '-- OS/400'
+
+echo show(
+  listing.parse_line(
+    'QSYS           77824 03/04/24 12:34:56 *FILE      DATA.FILE',
+    { now, system: 'OS/400' },
+  ),
+)
+
+echo '-- MVS'
+
+echo show(
+  listing.parse_line(
+    'WYOSPT 3420   2024/03/04  1    1  FB      80  6160  PS  PROD.REPORT',
+    { now, system: 'MVS' },
+  ),
+)
+
+echo '-- a whole listing'
+
+var text = 'total 8\r\n' +
+    'drwxr-xr-x   2 ada  staff  64 Mar  4  2024 docs\r\n' +
+    '-rw-r--r--   1 ada  staff  12 Mar  4  2024 a.txt\r\n' +
+    'something no parser knows\r\n'
+
+for entry in listing.parse_list(text, { now }) {
+  echo '${show(entry)} raw=${entry.raw != nil}'
+}
+
+echo '-- written back'
+
+var written = listing.parse_line(
+  '-rw-r--r--   1 ada  staff     4096 Mar  4 12:34 this-year.txt',
+  { now },
+)
+
+echo listing.format_line(written, now)
+echo show(listing.parse_line(listing.format_line(written, now), { now }))
+echo listing.format_line(
+  listing.parse_line('drwxr-xr-x   2 ada  staff       64 Feb 29  2020 leap', {
+    now,
+  }),
+  now,
+)
+echo listing.format_facts(facts, ['type', 'size', 'modify', 'perm'], nil)
+echo show(
+  listing.parse_facts(
+    listing.format_facts(facts, ['type', 'size', 'modify'], nil),
+  ),
+)

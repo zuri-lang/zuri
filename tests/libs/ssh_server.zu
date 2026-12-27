@@ -1,0 +1,317 @@
+/**
+ * An `SshClient` and an `SshServer` over loopback: the host key a
+ * client is shown and how it decides whether to go on, with host
+ * certificates, plain keys, revoked keys and changed keys.
+ *
+ * The server runs in a spawned isolate (see `ssh_server_app.zu`). The
+ * host certificate in `ssh_fixture` was signed by `ssh-keygen -s` with
+ * the key whose public half is `host_ca.pub`, for `127.0.0.1`.
+ */
+
+import isolate
+import os
+import ssh
+import ssh.known_hosts { KnownHosts }
+
+import .ssh_server_app
+
+isolate.configure(2)
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def raised(body) {
+  catch {
+    body()
+
+    return nil
+  } as error {
+    return typeof(error)
+  }
+}
+
+def section(title) {
+  echo ''
+  echo '== ${title} =='
+}
+
+var fixtures = os.join_paths(os.dir_name(__file__), 'ssh_fixture')
+
+def read(name) {
+  return file(os.join_paths(fixtures, name)).read().trim()
+}
+
+var authority = read('host_ca.pub')
+var plain = ssh.parse_public(read('host_ed25519.pub'))
+var stranger = ssh.parse_public(read('ed25519.pub'))
+
+var channel = isolate.channel()
+var task = isolate.spawn(ssh_server_app.serve, channel, 10)
+var port = channel.recv()
+var where = '[127.0.0.1]:${port}'
+
+# Connects, runs one command, and says which key the server was known
+# by, or what was raised.
+def visit(options) {
+  var given = { password: 'secret', agent: false }
+
+  for name, value in options {
+    given[name] = value
+  }
+
+  catch {
+    var client = ssh.connect('ada@127.0.0.1:${port}', given)
+    var key = client.host_key()
+    var output = client.exec('hello', nil).stdout.to_string().trim()
+
+    client.close()
+
+    return '${key.type} ${output}'
+  } as error {
+    return typeof(error)
+  }
+}
+
+def known(text) {
+  return KnownHosts(nil).read(text)
+}
+
+section('host certificates')
+
+check(
+  'an authority for the host is enough',
+  visit({ known_hosts: known('@cert-authority ${where} ${authority}') }),
+  'ssh-ed25519-cert-v01@openssh.com ran hello',
+)
+check(
+  'an authority for other hosts is not',
+  visit({ known_hosts: known('@cert-authority example.com ${authority}') }),
+  'UnknownHostKey',
+)
+check(
+  'the plain key the certificate is for is enough too',
+  visit({ known_hosts: known('${where} ${plain.to_openssh()}') }),
+  'ssh-ed25519-cert-v01@openssh.com ran hello',
+)
+check(
+  'a revoked authority is refused',
+  visit({
+    known_hosts: known(
+      '@cert-authority * ${authority}\n@revoked * ${authority}',
+    ),
+  }),
+  'RevokedHostKey',
+)
+check(
+  'asking for plain keys only gets the plain key',
+  visit({
+    known_hosts: known('${where} ${plain.to_openssh()}'),
+    host_key_algorithms: ['ssh-ed25519'],
+  }),
+  'ssh-ed25519 ran hello',
+)
+
+section('what the options decide')
+
+check(
+  'a changed key is refused even with checking off',
+  visit({
+    known_hosts: known('${where} ${stranger.to_openssh()}'),
+    host_key_check: 'off',
+  }),
+  'HostKeyMismatch',
+)
+check(
+  'off lets an unknown host through',
+  visit({ known_hosts: known(''), host_key_check: 'off' }),
+  'ssh-ed25519-cert-v01@openssh.com ran hello',
+)
+
+var recorded = known('')
+
+visit({ known_hosts: recorded, host_key_check: 'accept-new' })
+check(
+  'accept-new records the plain key under the certificate',
+  [recorded.entries.length(), recorded.entries[0].key.equals(plain, true)],
+  [1, true],
+)
+
+var asked = []
+
+check(
+  'on_host_key decides about an unknown host',
+  visit({
+    known_hosts: known(''),
+    on_host_key: @(key, status) {
+      asked.append(status)
+
+      return true
+    },
+  }),
+  'ssh-ed25519-cert-v01@openssh.com ran hello',
+)
+check('and is told it is unknown', asked, ['unknown'])
+check(
+  'a pinned key is asked for by its own algorithm',
+  visit({ known_hosts: known(''), host_key: plain }),
+  'ssh-ed25519 ran hello',
+)
+
+check('the server served every connection', channel.recv(), 'done')
+task.join(nil)
+
+section('user certificates')
+
+var limited = isolate.channel()
+var limits_task = isolate.spawn(ssh_server_app.limits, limited, 9)
+var limits_port = limited.recv()
+var limits_hosts = known('[127.0.0.1]:${limits_port} ${plain.to_openssh()}')
+var ada_key = file(os.join_paths(fixtures, 'ada')).read()
+
+# Logs in as `user` with the key `ada` and a certificate for it, runs
+# `hello`, and says what came back or what was raised.
+def with_certificate(user, name, options) {
+  var given = {
+    agent: false,
+    key_files: [],
+    keys: [ada_key],
+    certificates: [read(name)],
+    known_hosts: limits_hosts,
+  }
+
+  for key, value in options {
+    given[key] = value
+  }
+
+  var client = nil
+
+  catch {
+    client = ssh.connect('${user}@127.0.0.1:${limits_port}', given)
+
+    var output = client
+        .exec('hello', given.get('exec', nil))
+        .stdout
+        .to_string()
+        .trim()
+
+    client.close()
+
+    return output
+  } as error {
+    if client != nil {
+      client.close()
+    }
+
+    return typeof(error)
+  }
+}
+
+check(
+  'a trusted authority logs in an account its certificate names',
+  with_certificate('ada', 'ada-cert.pub', {}),
+  'ran hello, asked -',
+)
+check(
+  'and no other',
+  with_certificate('carol', 'ada-cert.pub', {}),
+  'AuthenticationError',
+)
+check(
+  'force-command runs in place of what was asked',
+  with_certificate('ada', 'ada-forced-cert.pub', {}),
+  'ran echo forced, asked hello',
+)
+check(
+  'source-address keeps it to those addresses',
+  with_certificate('ada', 'ada-source-cert.pub', {}),
+  'AuthenticationError',
+)
+check(
+  'an unknown critical option refuses it',
+  with_certificate('ada', 'ada-critical-cert.pub', {}),
+  'AuthenticationError',
+)
+check(
+  'without permit-pty there is no terminal',
+  with_certificate('ada', 'ada-nopty-cert.pub', {
+    exec: { pty: true },
+  }),
+  'ChannelError',
+)
+check(
+  'with it there is',
+  with_certificate('ada', 'ada-cert.pub', {
+    exec: { pty: true },
+  }),
+  'ran hello, asked -',
+)
+
+section('limits')
+
+var started = time()
+
+check(
+  'a wrong password is refused',
+  raised(
+    @() => ssh.connect('ada@127.0.0.1:${limits_port}', {
+      agent: false,
+      key_files: [],
+      password: 'wrong',
+      known_hosts: limits_hosts,
+    }),
+  ),
+  'AuthenticationError',
+)
+check('after the delay', time() - started >= 0.2, true)
+
+var busy = ssh.connect('ada@127.0.0.1:${limits_port}', {
+  agent: false,
+  key_files: [],
+  password: 'secret',
+  known_hosts: limits_hosts,
+})
+var first = busy.open_session()
+var second = busy.open_session()
+
+check(
+  'a third session at once is refused',
+  raised(@() => busy.open_session()),
+  'ChannelError',
+)
+second.close()
+check(
+  'one can open once another closes',
+  typeof(busy.open_session()),
+  'Channel',
+)
+busy.close()
+
+check('every connection was served', limited.recv(), 'done')
+limits_task.join(nil)
+
+section('certificates the server takes')
+
+var server = ssh.SshServer({ port: 0 })
+
+check(
+  'a user certificate is not a host certificate',
+  raised(@() => server.add_host_certificate(read('ada-cert.pub'))),
+  'ValueError',
+)
+
+echo ''
+echo '${_passed} passed, ${_failed} failed'

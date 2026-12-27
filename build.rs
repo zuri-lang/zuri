@@ -74,6 +74,7 @@ fn main() {
 
   check_patched_crates(root);
   link_unwinder_statically();
+  reserve_main_stack();
   generate_zu_conformance_tests(&manifest_dir);
 }
 
@@ -140,6 +141,27 @@ fn link_unwinder_statically() {
   println!("cargo:rustc-link-search=native={}", dir.display());
   println!("cargo:rustc-link-arg=-static-libgcc");
   println!("cargo:rustc-link-arg=-lgcc");
+}
+
+/// Gives the main thread 8 MB of stack on Windows, as macOS and Linux do
+/// and as `isolate_util::pool` gives each worker.
+///
+/// Calls between compiled functions nest on the native stack, up to the
+/// VM's `MAX_JIT_CALL_DEPTH`. The 1 MB a Windows program gets by default
+/// runs out before that. This only reserves address space: Windows
+/// commits the pages as the stack grows into them.
+fn reserve_main_stack() {
+  const STACK_SIZE: usize = 8 * 1024 * 1024;
+
+  if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    return;
+  }
+
+  if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+    println!("cargo:rustc-link-arg-bins=/STACK:{STACK_SIZE}");
+  } else {
+    println!("cargo:rustc-link-arg-bins=-Wl,--stack,{STACK_SIZE}");
+  }
 }
 
 /// The profile directory that holds the built binaries, which is what

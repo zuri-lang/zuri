@@ -471,16 +471,24 @@ def test_create() {
   echo 'test_create passed'
 }
 
+# Starts a process that migrates `dsn` from `directory`.
+def migrating(dsn, directory) {
+  var helper = os.join_paths(os.dir_name(__file__), 'sql_migrate_helper.zu')
+
+  return os.spawn(
+    os.exe_path,
+    ['run', helper, dsn, directory],
+    { stdin: 'null' },
+  )
+}
+
 # Starts `count` processes migrating one database at once, and returns
 # what each applied.
 def race(dsn, directory, count) {
-  var helper = os.join_paths(os.dir_name(__file__), 'sql_migrate_helper.zu')
   var children = []
 
   iter var i = 0; i < count; i++ {
-    children.append(
-      os.spawn(os.exe_path, ['run', helper, dsn, directory], { stdin: 'null' }),
-    )
+    children.append(migrating(dsn, directory))
   }
 
   var outputs = []
@@ -497,6 +505,31 @@ def race(dsn, directory, count) {
   }
 
   return outputs
+}
+
+# Migrates `target` in another process while `holder`, connected to
+# another database on the same server, holds the lock its own runs
+# take. The run in `target` doesn't wait for it.
+def beside_another(label, holder, target, directory) {
+  var ddl = holder.driver().ddl()
+
+  ddl.migration_lock(holder, 'zuri_migrate_' + DEFAULT_TABLE, @() {
+    var child = migrating(target, directory)
+    var status = child.wait(60000)
+
+    if status == nil {
+      child.kill(9)
+      child.wait(nil)
+    }
+
+    assert status == 0,
+        '${label}: a run waited for the lock of another database, or ' +
+            'failed: ${child.read_stderr().to_string()}'
+
+    var applied = child.read_stdout().to_string().trim().split('\n')
+
+    assert applied.length() == 4, '${label}: applied ${applied}'
+  })
 }
 
 def slow(directory) {
@@ -618,6 +651,10 @@ def test_servers() {
           '001_create_authors',
         ]
     assert !db.schema.has_table('authors')
+
+    if label != 'postgres' {
+      beside_another(label, admin, target, directory)
+    }
 
     db.close()
 

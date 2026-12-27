@@ -115,8 +115,9 @@
  * ## Temporary files
  *
  * `create_temp_file()` and `create_temp_dir()` reserve a uniquely named
- * path under `temp_dir()` atomically, so two processes creating
- * temporary files at the same time can never get the same name:
+ * path under `temp_dir()`, or a folder you name, atomically, so two
+ * processes creating temporary files at the same time can never get the
+ * same name. On Unix only the owner can read them, as with `mkstemp()`:
  *
  * ```zuri
  * var path = os.create_temp_file('upload-', '.tmp')

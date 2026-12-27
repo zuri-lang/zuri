@@ -3,9 +3,9 @@
  *
  * Test suite for the `os` module's filesystem functions: create_dir(),
  * read_dir(), remove_dir(), dir_exists(), is_dir(), rename(),
- * is_symlink(), readlink(), which(), and glob(). chmod()/chown()/
- * umask() are exercised only as far as a non-root CI-style
- * environment reasonably allows.
+ * is_symlink(), readlink(), which(), glob() and match_glob().
+ * chmod()/chown()/umask() are exercised only as far as a non-root
+ * CI-style environment reasonably allows.
  */
 
 import os
@@ -44,6 +44,28 @@ assert os.is_dir(sub) == true, 'is_dir() must be true for a directory'
 assert os.create_dir(sub) == false,
     'create_dir() on an already-existing directory must return false'
 ok('create_dir()/dir_exists()/is_dir() agree with each other')
+
+# The shell makes a directory with the same umask to compare with.
+if os.platform != 'windows' {
+  var modes = os.create_temp_dir('zuri-os-modes-')
+  var made = os.join_paths(modes, 'made_by_shell')
+  var mode = @(path) => file(path).stats().mode & 0c777
+
+  os.exec('mkdir "${made}"')
+  assert mode(sub) == mode(made),
+      'create_dir() without a permission must follow the umask'
+
+  for permission in [0c700, 0c777] {
+    var own = os.join_paths(modes, 'own_${permission}')
+
+    os.create_dir(own, permission)
+    assert mode(own) == permission,
+        'create_dir() must apply a given permission as it is'
+  }
+
+  os.remove_dir(modes, true)
+}
+ok('create_dir() follows the umask unless a permission is given')
 
 var a_file = os.join_paths(sub, 'a.txt')
 file(a_file, 'w').write('hello')
@@ -193,6 +215,16 @@ var q_matches = os.glob('link.???', sub)
 assert q_matches.contains('link.txt'),
     'glob() "?" must match exactly one character'
 ok('glob() "?" matches a single character')
+
+assert os.match_glob('*.txt', 'link.txt') and
+    !os.match_glob('*.txt', 'nested/b.txt') and
+    os.match_glob('**.txt', 'nested/b.txt') and
+    os.match_glob('link.???', 'link.txt') and
+    !os.match_glob('*.txt', 'link.txt.bak'),
+    'match_glob() must follow the rules glob() uses'
+assert os.match_glob('a+b(1)[2].txt', 'a+b(1)[2].txt'),
+    'match_glob() must take regular expression characters literally'
+ok('match_glob() matches names without reading the disk')
 
 # ---------------------------------------------------------------------------
 # umask(): query-only mode must round-trip without side effects

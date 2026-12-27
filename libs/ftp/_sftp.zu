@@ -1,0 +1,478 @@
+/**
+ * What the SFTP client and server share: message numbers, status codes,
+ * file attributes in each protocol version, and the mapping from a
+ * status to the errors of `ftp.errors`.
+ *
+ * Versions 3 to 6 are the drafts of draft-ietf-secsh-filexfer that
+ * servers implement. OpenSSH stopped at 3 and added extensions instead,
+ * which is why version 3 with those extensions is what almost every
+ * server speaks.
+ */
+
+#! part of the ftp module
+
+import ssh.wire { Reader, Writer }
+
+import .entry { Entry }
+import .errors { * }
+
+var INIT = 1
+var VERSION = 2
+var OPEN = 3
+var CLOSE = 4
+var READ = 5
+var WRITE = 6
+var LSTAT = 7
+var FSTAT = 8
+var SETSTAT = 9
+var FSETSTAT = 10
+var OPENDIR = 11
+var READDIR = 12
+var REMOVE = 13
+var MKDIR = 14
+var RMDIR = 15
+var REALPATH = 16
+var STAT = 17
+var RENAME = 18
+var READLINK = 19
+var SYMLINK = 20
+var LINK = 21
+var STATUS = 101
+var HANDLE = 102
+var DATA = 103
+var NAME = 104
+var ATTRS = 105
+var EXTENDED = 200
+var EXTENDED_REPLY = 201
+
+var OK = 0
+var EOF = 1
+var NO_SUCH_FILE = 2
+var PERMISSION_DENIED = 3
+var FAILURE = 4
+var BAD_MESSAGE = 5
+var OP_UNSUPPORTED = 8
+var INVALID_HANDLE = 9
+var NO_SUCH_PATH = 10
+var FILE_ALREADY_EXISTS = 11
+var WRITE_PROTECT = 12
+var NO_SPACE = 14
+var QUOTA_EXCEEDED = 15
+var DIR_NOT_EMPTY = 18
+var NOT_A_DIRECTORY = 19
+var INVALID_FILENAME = 20
+var CANNOT_DELETE = 22
+var FILE_IS_A_DIRECTORY = 24
+
+# Version 3 open flags.
+var OPEN_READ = 0x01
+var OPEN_WRITE = 0x02
+var OPEN_APPEND = 0x04
+var OPEN_CREATE = 0x08
+var OPEN_TRUNCATE = 0x10
+var OPEN_EXCLUSIVE = 0x20
+
+# Attribute flags. Version 3 uses the first four and the last.
+var ATTR_SIZE = 0x00000001
+var ATTR_UIDGID = 0x00000002
+var ATTR_PERMISSIONS = 0x00000004
+var ATTR_ACMODTIME = 0x00000008
+var ATTR_ACCESSTIME = 0x00000008
+var ATTR_CREATETIME = 0x00000010
+var ATTR_MODIFYTIME = 0x00000020
+var ATTR_ACL = 0x00000040
+var ATTR_OWNERGROUP = 0x00000080
+var ATTR_SUBSECOND = 0x00000100
+var ATTR_BITS = 0x00000200
+var ATTR_ALLOCATION_SIZE = 0x00000400
+var ATTR_TEXT_HINT = 0x00000800
+var ATTR_MIME_TYPE = 0x00001000
+var ATTR_LINK_COUNT = 0x00002000
+var ATTR_UNTRANSLATED = 0x00004000
+var ATTR_CTIME = 0x00008000
+var ATTR_EXTENDED = 0x80000000
+
+/**
+ * The attribute flags a client asks for in version 4 and later.
+ *
+ * @param number version
+ * @returns number
+ */
+def wanted_attrs(version: number) {
+  var flags = ATTR_SIZE |
+      ATTR_PERMISSIONS |
+      ATTR_ACCESSTIME |
+      ATTR_CREATETIME |
+      ATTR_MODIFYTIME |
+      ATTR_OWNERGROUP |
+      ATTR_SUBSECOND
+
+  return version >= 6 ? flags | ATTR_LINK_COUNT : flags
+}
+
+# The file types of versions 4 and later.
+var _TYPES = {
+  1: 'file',
+  2: 'dir',
+  3: 'link',
+  4: 'other',
+  5: 'other',
+  6: 'other',
+  7: 'other',
+  8: 'other',
+  9: 'other',
+}
+
+# The type bits of a Unix mode, which version 3 has instead.
+def type_of_mode(mode: number) {
+  var kind = mode & 0c170000
+
+  if kind == 0c040000 {
+    return 'dir'
+  }
+
+  if kind == 0c120000 {
+    return 'link'
+  }
+
+  if kind == 0c100000 or kind == 0 {
+    return 'file'
+  }
+
+  return 'other'
+}
+
+def mode_bits(type: string) {
+  if type == 'dir' {
+    return 0c040000
+  }
+
+  if type == 'link' {
+    return 0c120000
+  }
+
+  return 0c100000
+}
+
+/**
+ * Reads attributes into an `Entry` named `name`.
+ *
+ * @param Reader reader
+ * @param number version
+ * @param string name
+ * @returns Entry
+ */
+def read_attrs(reader, version: number, name: string) {
+  var flags = reader.uint32()
+  var entry = Entry(name, 'file')
+  var type_byte = version >= 4 ? reader.byte() : nil
+
+  if flags & ATTR_SIZE != 0 {
+    entry.size = reader.uint64()
+  }
+
+  if version <= 3 {
+    if flags & ATTR_UIDGID != 0 {
+      entry.owner = '${reader.uint32()}'
+      entry.group = '${reader.uint32()}'
+    }
+
+    if flags & ATTR_PERMISSIONS != 0 {
+      var mode = reader.uint32()
+
+      entry.permissions = mode & 0c7777
+      entry.type = type_of_mode(mode)
+      entry.facts['unix.mode'] = mode
+    }
+
+    if flags & ATTR_ACMODTIME != 0 {
+      entry.accessed = reader.uint32()
+      entry.modified = reader.uint32()
+    }
+  } else {
+    entry.type = _TYPES.get(type_byte, 'other')
+
+    if flags & ATTR_ALLOCATION_SIZE != 0 {
+      entry.facts.allocation = reader.uint64()
+    }
+
+    if flags & ATTR_OWNERGROUP != 0 {
+      entry.owner = reader.text()
+      entry.group = reader.text()
+    }
+
+    if flags & ATTR_PERMISSIONS != 0 {
+      entry.permissions = reader.uint32() & 0c7777
+    }
+
+    var subsecond = flags & ATTR_SUBSECOND != 0
+
+    if flags & ATTR_ACCESSTIME != 0 {
+      entry.accessed = reader.uint64() +
+          (subsecond ? reader.uint32() / 1000000000 : 0)
+    }
+
+    if flags & ATTR_CREATETIME != 0 {
+      entry.created = reader.uint64() +
+          (subsecond ? reader.uint32() / 1000000000 : 0)
+    }
+
+    if flags & ATTR_MODIFYTIME != 0 {
+      entry.modified = reader.uint64() +
+          (subsecond ? reader.uint32() / 1000000000 : 0)
+    }
+
+    # The flags from here on are unused before version 6 (bits before
+    # 5), so a server that sets them in an earlier version is sending
+    # the later fields anyway.
+    if flags & ATTR_CTIME != 0 {
+      reader.uint64()
+
+      if subsecond {
+        reader.uint32()
+      }
+    }
+
+    if flags & ATTR_ACL != 0 {
+      reader.string()
+    }
+
+    if flags & ATTR_BITS != 0 {
+      reader.uint32()
+
+      if version >= 6 {
+        reader.uint32()
+      }
+    }
+
+    if flags & ATTR_TEXT_HINT != 0 {
+      reader.byte()
+    }
+
+    if flags & ATTR_MIME_TYPE != 0 {
+      entry.facts['media-type'] = reader.text()
+    }
+
+    if flags & ATTR_LINK_COUNT != 0 {
+      entry.facts.nlink = reader.uint32()
+    }
+
+    if flags & ATTR_UNTRANSLATED != 0 {
+      reader.string()
+    }
+  }
+
+  if flags & ATTR_EXTENDED != 0 {
+    var count = reader.uint32()
+
+    iter var index = 0; index < count; index++ {
+      var key = reader.text()
+
+      entry.facts[key] = reader.string()
+    }
+  }
+
+  return entry
+}
+
+/**
+ * Writes the attributes to set, from a dict of `size`, `permissions`,
+ * `owner` and `group` (numeric ids in version 3, names after),
+ * `accessed` and `modified`, and for version 4 and later `type`.
+ *
+ * @param dict attrs
+ * @param number version
+ * @returns bytes
+ */
+def write_attrs(attrs: dict, version: number) {
+  var flags = 0
+  var body = Writer()
+
+  if attrs.contains('size') {
+    flags |= ATTR_SIZE
+  }
+
+  if version <= 3 {
+    if attrs.contains('uid') {
+      flags |= ATTR_UIDGID
+    }
+
+    if attrs.contains('permissions') {
+      flags |= ATTR_PERMISSIONS
+    }
+
+    if attrs.contains('modified') {
+      flags |= ATTR_ACMODTIME
+    }
+
+    if attrs.contains('size') {
+      body.uint64(attrs.size)
+    }
+
+    if attrs.contains('uid') {
+      body.uint32(attrs.uid).uint32(attrs.get('gid', attrs.uid))
+    }
+
+    if attrs.contains('permissions') {
+      var mode = attrs.permissions
+
+      if attrs.contains('type') {
+        mode |= mode_bits(attrs.type)
+      }
+
+      body.uint32(mode)
+    }
+
+    if attrs.contains('modified') {
+      body
+          .uint32(attrs.get('accessed', attrs.modified) // 1)
+          .uint32(attrs.modified // 1)
+    }
+
+    return Writer().uint32(flags).raw(body.to_bytes()).to_bytes()
+  }
+
+  if attrs.contains('owner') {
+    flags |= ATTR_OWNERGROUP
+  }
+
+  if attrs.contains('permissions') {
+    flags |= ATTR_PERMISSIONS
+  }
+
+  if attrs.contains('modified') {
+    flags |= ATTR_ACCESSTIME | ATTR_MODIFYTIME
+  }
+
+  var type = { file: 1, dir: 2, link: 3 }.get(attrs.get('type', 'file'), 5)
+
+  if attrs.contains('size') {
+    body.uint64(attrs.size)
+  }
+
+  if attrs.contains('owner') {
+    body.string(attrs.owner).string(attrs.get('group', attrs.owner))
+  }
+
+  if attrs.contains('permissions') {
+    body.uint32(attrs.permissions)
+  }
+
+  if attrs.contains('modified') {
+    body
+        .uint64(attrs.get('accessed', attrs.modified) // 1)
+        .uint64(attrs.modified // 1)
+  }
+
+  return Writer().uint32(flags).byte(type).raw(body.to_bytes()).to_bytes()
+}
+
+/**
+ * Writes an `Entry` as the attributes a server sends, in version 3.
+ *
+ * @param Entry entry
+ * @returns bytes
+ */
+def entry_attrs(entry) {
+  var bits = entry.permissions == nil
+      ? (entry.type == 'dir' ? 0c755 : 0c644)
+      : entry.permissions
+  var out = Writer()
+  var flags = ATTR_PERMISSIONS
+  var ids = entry.facts.contains('uid') and entry.facts.contains('gid')
+
+  if entry.size != nil {
+    flags |= ATTR_SIZE
+  }
+
+  if ids {
+    flags |= ATTR_UIDGID
+  }
+
+  if entry.modified != nil {
+    flags |= ATTR_ACMODTIME
+  }
+
+  out.uint32(flags)
+
+  if entry.size != nil {
+    out.uint64(entry.size)
+  }
+
+  if ids {
+    out.uint32(entry.facts.uid).uint32(entry.facts.gid)
+  }
+
+  out.uint32(bits | mode_bits(entry.type))
+
+  if entry.modified != nil {
+    out
+        .uint32((entry.accessed or entry.modified) // 1)
+        .uint32(entry.modified // 1)
+  }
+
+  return out.to_bytes()
+}
+
+/**
+ * The error for a status code a server sent.
+ *
+ * @param number code
+ * @param string message
+ * @param ?string path
+ * @returns FtpError
+ */
+def error_for(code: number, message: string, path: ?string) {
+  var details = { status: code, path }
+  var text = message == '' ? 'status ${code}' : message
+
+  if code == NO_SUCH_FILE or code == NO_SUCH_PATH {
+    return NotFound(text, details)
+  }
+
+  if code == PERMISSION_DENIED or
+      code == WRITE_PROTECT or
+      code == CANNOT_DELETE {
+    return PermissionDenied(text, details)
+  }
+
+  if code == FILE_ALREADY_EXISTS {
+    return AlreadyExists(text, details)
+  }
+
+  if code == DIR_NOT_EMPTY {
+    return DirectoryNotEmpty(text, details)
+  }
+
+  if code == NO_SPACE or code == QUOTA_EXCEEDED {
+    return QuotaExceeded(text, details)
+  }
+
+  if code == OP_UNSUPPORTED {
+    return NotSupported(text, details)
+  }
+
+  return RemoteError(text, details)
+}
+
+/**
+ * The status code for an error from a `FileSystem`.
+ *
+ * @param Error error
+ * @returns number
+ */
+def status_for(error) {
+  if instance_of(error, NotFound) {
+    return NO_SUCH_FILE
+  }
+
+  if instance_of(error, PermissionDenied) {
+    return PERMISSION_DENIED
+  }
+
+  if instance_of(error, NotSupported) {
+    return OP_UNSUPPORTED
+  }
+
+  return FAILURE
+}

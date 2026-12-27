@@ -1,11 +1,11 @@
 <#
 Installs Zuri on Windows from its published releases.
 
-  irm https://zuri-lang.github.io/zuri/install.ps1 | iex
+  irm https://zurilang.org/install.ps1 | iex
 
 Options need the script as a script block:
 
-  & ([scriptblock]::Create((irm https://zuri-lang.github.io/zuri/install.ps1))) -Version 0.2.0
+  & ([scriptblock]::Create((irm https://zurilang.org/install.ps1))) -Version 0.2.0
 
   -Version <version>  the release to install; the newest one by default
   -Prerelease         consider pre-releases when picking the newest
@@ -238,7 +238,7 @@ function Install-Zuri {
 
   try {
     if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
-      throw 'on Linux and macOS, install with: curl -fsSL https://zuri-lang.github.io/zuri/install.sh | sh'
+      throw 'on Linux and macOS, install with: curl -fsSL https://zurilang.org/install.sh | sh'
     }
 
     if (-not [Environment]::Is64BitOperatingSystem) {

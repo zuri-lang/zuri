@@ -1,0 +1,514 @@
+/**
+ * The SFTP client against the SFTP server over real sockets: files over
+ * memory, transfers resumed and replaced, links, checksums, a read-only
+ * account and logins refused. The attribute encodings of versions 4 to
+ * 6, which the server does not speak, are checked on their own first.
+ *
+ * The server runs in a spawned isolate (see `ftp_sftp_app.zu`) so that
+ * both ends live in one test process.
+ */
+
+import convert
+import ftp
+import ftp._sftp
+import hash
+import isolate
+import os
+import ssh
+import ssh.wire { Reader }
+
+import .ftp_sftp_app
+
+isolate.configure(4)
+
+var _passed = 0
+var _failed = 0
+
+def check(label, got, expected) {
+  if got == expected {
+    _passed++
+
+    return
+  }
+
+  _failed++
+
+  echo '  [FAIL] ${label}'
+  echo '         got      ${got}'
+  echo '         expected ${expected}'
+}
+
+def ok(label, condition) {
+  check(label, condition, true)
+}
+
+def raised(body) {
+  catch {
+    body()
+
+    return nil
+  } as error {
+    return error
+  }
+}
+
+def section(title) {
+  echo ''
+  echo '== ${title} =='
+}
+
+# Bytes that do not repeat, so a transfer is real work.
+def sample(size) {
+  var out = bytes(0)
+  var state = 7
+
+  while out.length() < size {
+    state = (state * 1103515245 + 12345) % 2147483648
+    out.append(state % 256)
+  }
+
+  return out
+}
+
+section('attributes')
+
+var plain = _sftp.read_attrs(
+  Reader(
+    _sftp.write_attrs({ size: 5, permissions: 0c640, modified: 1709555696 }, 3),
+    0,
+  ),
+  3,
+  'a.txt',
+)
+
+check(
+  'version 3 attributes read back',
+  [plain.size, plain.permissions, plain.modified, plain.type],
+  [5, 0c640, 1709555696, 'file'],
+)
+
+var named = _sftp.read_attrs(
+  Reader(
+    _sftp.write_attrs({
+      size: 22,
+      owner: 'ada',
+      group: 'staff',
+      permissions: 0c600,
+      modified: 1709555696,
+    }, 4),
+    0,
+  ),
+  4,
+  'b.txt',
+)
+
+check(
+  'version 4 attributes carry names',
+  [named.size, named.owner, named.group, named.permissions, named.modified],
+  [22, 'ada', 'staff', 0c600, 1709555696],
+)
+
+# What proftpd sends in version 4 when asked for every attribute: a
+# link count, which only version 6 defines, flagged and present.
+var flagged = Reader(
+  convert.hex_to_bytes(
+    'ffff20af0100000000000000160000000361646100000003616461000001a4' +
+        '000000006b112b8d000000006b112b8d0000000100000000',
+  ),
+  0,
+)
+var linked = _sftp.read_attrs(flagged, 4, 'c.txt')
+
+check(
+  'fields a server flags early are read',
+  [linked.size, linked.owner, linked.permissions, linked.facts.nlink],
+  [22, 'ada', 0c644, 1],
+)
+ok('nothing is left over', flagged.is_done())
+
+var listed = ftp.Entry('d.txt', 'file')
+
+listed.size = 3
+listed.permissions = 0
+listed.facts = { uid: 1000, gid: 50 }
+
+var served = _sftp.read_attrs(Reader(_sftp.entry_attrs(listed), 0), 3, 'd.txt')
+
+check(
+  'a server sends ids and a mode of nothing',
+  [served.owner, served.group, served.permissions, served.type],
+  ['1000', '50', 0, 'file'],
+)
+
+check(
+  'password_hash takes bcrypt or argon2',
+  typeof(raised(@() => ftp.SftpServer({ password_hash: 'md5' }))),
+  'ValueError',
+)
+
+section('sftp over memory')
+
+var key = ssh.generate('ed25519', nil, nil)
+var channel = isolate.channel()
+var task = isolate.spawn(
+  ftp_sftp_app.memory_server,
+  channel,
+  key.public().to_openssh(),
+)
+var port = channel.recv()
+var address = 'sftp://ada@127.0.0.1:${port}'
+var options = { password: 'secret', host_key_check: 'off', agent: false }
+var local = os.create_temp_dir('zuri-ftp-sftp')
+var payload = sample(300000)
+
+def local_path(name) {
+  return os.join_paths(local, name)
+}
+
+file(local_path('payload.bin'), 'wb').write(payload)
+
+var failure = raised(@() {
+  var client = ftp.SftpClient.connect(address, options)
+
+  check('the server speaks version 3', client.version, 3)
+  check('the session starts at home', client.pwd(), '/home/ada')
+  ok(
+    'the server offers the OpenSSH extensions',
+    [
+      'posix-rename@openssh.com',
+      'hardlink@openssh.com',
+      'fsync@openssh.com',
+      'limits@openssh.com',
+      'statvfs@openssh.com',
+      'check-file',
+    ].every(@(name) => client.extensions.contains(name)),
+  )
+  check('names', client.names('.'), ['readme.txt'])
+  check('read', client.read('readme.txt').to_string(), 'Read me.\n')
+
+  section('transfers')
+
+  client.write('data.bin', payload)
+  check('an upload arrives whole', client.size('data.bin'), payload.length())
+  ok('a download reads it back', client.read('data.bin') == payload)
+  check(
+    'check-file computes SHA-256',
+    client.checksum('data.bin', 'sha256'),
+    hash.sha256(payload),
+  )
+  check('and MD5', client.checksum('data.bin', 'md5'), hash.md5(payload))
+
+  client.download('data.bin', local_path('copy.bin'), nil)
+  ok(
+    'download writes the local file',
+    file(local_path('copy.bin'), 'rb').read() == payload,
+  )
+
+  file(local_path('partial.bin'), 'wb').write(payload[0, 100000])
+  client.download('data.bin', local_path('partial.bin'), { resume: true })
+  ok(
+    'a download resumes a partial local copy',
+    file(local_path('partial.bin'), 'rb').read() == payload,
+  )
+
+  client.write('part.bin', payload[0, 120000])
+  client.upload(local_path('payload.bin'), 'part.bin', { resume: true })
+  ok(
+    'an upload resumes a partial remote copy',
+    client.read('part.bin') == payload,
+  )
+
+  client.upload(local_path('payload.bin'), 'atomic.bin', { atomic: true })
+  check('an atomic upload leaves only the file', client.names('.').sort(), [
+    'atomic.bin',
+    'data.bin',
+    'part.bin',
+    'readme.txt',
+  ])
+
+  var over = raised(@() => client.write('big.bin', sample(1000001)))
+
+  check('an upload past max_upload fails', typeof(over), 'RemoteError')
+  check(
+    'and says why',
+    over.message,
+    'the upload is larger than the server allows',
+  )
+  ok('what arrived before the limit stays', client.size('big.bin') <= 1000000)
+
+  section('random access')
+
+  var opened = client.open('rand.bin', 'w')
+
+  opened.write('aaaa')
+  opened.seek(8).write('bb')
+  opened.seek(1).write('X')
+  opened.close()
+  check(
+    'writes land where they are sent',
+    client.read('rand.bin'),
+    'aXaa'.to_bytes() + bytes(4) + 'bb'.to_bytes(),
+  )
+
+  var reading = client.open('data.bin', 'r')
+
+  reading.seek(299990)
+
+  var tail = reading.read(100)
+
+  reading.seek(0)
+
+  var head = reading.read(10)
+
+  reading.close()
+  ok(
+    'reads come from where they ask',
+    tail == payload[299990, 300000] and head == payload[0, 10],
+  )
+
+  section('files and directories')
+
+  client.mkdir('a/b/c', true)
+  client.rename('data.bin', 'a/b/c/data.bin')
+  check(
+    'walk finds everything below',
+    client.walk('a', nil).map(@(entry) => entry.path),
+    ['/home/ada/a/b', '/home/ada/a/b/c', '/home/ada/a/b/c/data.bin'],
+  )
+
+  client.write('one.txt', '1')
+  client.write('two.txt', '2')
+  client.rename('one.txt', 'two.txt')
+  check('rename replaces a file', client.read('two.txt').to_string(), '1')
+
+  var entry = client.stat('two.txt')
+
+  check(
+    'stat',
+    [entry.name, entry.size, entry.is_file(), entry.permissions],
+    ['two.txt', 1, true, 0c644],
+  )
+
+  client.chmod('two.txt', 0c600)
+  check('chmod', client.stat('two.txt').permissions, 0c600)
+  client.set_modified('two.txt', 1709555696)
+  check('set_modified', client.modified('two.txt'), 1709555696)
+
+  client.symlink('two.txt', 'link.txt')
+  check('readlink', client.readlink('link.txt'), 'two.txt')
+  check('lstat sees the link', client.lstat('link.txt').type, 'link')
+  check('stat follows it', client.stat('link.txt').size, 1)
+
+  client.hardlink('two.txt', 'hard.txt')
+  check('a hard link reads the same', client.read('hard.txt').to_string(), '1')
+
+  ok('free space is reported', client.space_available('.') > 0)
+  check(
+    'a missing file is NotFound',
+    typeof(raised(@() => client.delete('missing.txt'))),
+    'NotFound',
+  )
+  check(
+    'a directory that is not empty stays',
+    typeof(raised(@() => client.rmdir('a', false))),
+    'RemoteError',
+  )
+  check(
+    'x refuses a file that is there',
+    typeof(raised(@() => client.open('two.txt', 'x'))),
+    'RemoteError',
+  )
+
+  for name in [
+    'link.txt',
+    'hard.txt',
+    'two.txt',
+    'rand.bin',
+    'part.bin',
+    'atomic.bin',
+    'big.bin',
+  ] {
+    client.delete(name)
+  }
+
+  client.rmdir('a', true)
+  ok('rmdir removes everything below', !client.exists('a'))
+  client.close()
+
+  section('a key')
+
+  var keyed = ftp.SftpClient.connect(address, {
+    keys: [key],
+    host_key_check: 'off',
+    agent: false,
+  })
+
+  check('a key logs in', keyed.names('.'), ['readme.txt'])
+  keyed.close()
+
+  section('a read-only account')
+
+  var guest = ftp.SftpClient.connect('sftp://guest@127.0.0.1:${port}', {
+    password: 'guest',
+    host_key_check: 'off',
+    agent: false,
+  })
+
+  check('it reads', guest.read('readme.txt').to_string(), 'Read me.\n')
+
+  for attempt in [
+    @() => guest.write('new.txt', 'no'),
+    @() => guest.delete('readme.txt'),
+    @() => guest.mkdir('dir', false),
+    @() => guest.rename('readme.txt', 'other.txt'),
+    @() => guest.chmod('readme.txt', 0c600),
+  ] {
+    check(
+      'it may not change anything',
+      typeof(raised(attempt)),
+      'PermissionDenied',
+    )
+  }
+
+  guest.close()
+
+  section('urls')
+
+  var url_options = { host_key_check: 'off', agent: false }
+  var base = 'sftp://ada:secret@127.0.0.1:${port}'
+
+  ftp.download('${base}/~/readme.txt', local_path('home.txt'), url_options)
+  check(
+    'a /~/ path starts at home',
+    file(local_path('home.txt')).read(),
+    'Read me.\n',
+  )
+
+  ftp.download(
+    '${base}/home/ada/readme.txt',
+    local_path('root.txt'),
+    url_options,
+  )
+  check(
+    'any other path starts at the root',
+    file(local_path('root.txt')).read(),
+    'Read me.\n',
+  )
+
+  ftp.upload(local_path('root.txt'), '${base}/~/sent%20back.txt', url_options)
+
+  var back = ftp.connect(base, url_options)
+
+  check(
+    'upload puts the file where the URL says',
+    back.read('sent back.txt').to_string(),
+    'Read me.\n',
+  )
+  back.delete('sent back.txt')
+  back.close()
+  check(
+    'a URL without a file is refused',
+    typeof(
+      raised(
+        @() => ftp.download('${base}/~/', local_path('none.txt'), url_options),
+      ),
+    ),
+    'ValueError',
+  )
+
+  section('refused logins')
+
+  check(
+    'a wrong password',
+    typeof(
+      raised(@() {
+        ftp.SftpClient.connect(address, {
+          password: 'wrong',
+          host_key_check: 'off',
+          agent: false,
+        })
+      }),
+    ),
+    'AuthenticationError',
+  )
+  check(
+    'an unknown account',
+    typeof(
+      raised(@() {
+        ftp.SftpClient.connect('sftp://nobody@127.0.0.1:${port}', options)
+      }),
+    ),
+    'AuthenticationError',
+  )
+})
+
+if failure != nil {
+  _failed++
+  echo '  [FAIL] the session raised ${typeof(failure)}: ${failure.message}'
+}
+
+# Starting a session as `stop` shuts the server down.
+raised(@() {
+  ftp.SftpClient.connect('sftp://stop@127.0.0.1:${port}', {
+    password: 'stop',
+    host_key_check: 'off',
+    agent: false,
+  })
+})
+
+var seen = channel.recv()
+
+task.join(nil)
+
+section('what the server saw')
+
+check('no errors', seen.errors, [])
+check('sessions', seen.sessions, [
+  'ada /home/ada',
+  'ada /home/ada',
+  'guest /home/ada',
+  'ada /home/ada',
+  'ada /home/ada',
+  'ada /home/ada',
+  'ada /home/ada',
+])
+ok(
+  'uploads are recorded',
+  seen.transfers.contains('upload /home/ada/data.bin 300000 sftp'),
+)
+ok(
+  'downloads are recorded',
+  seen.transfers.contains('download /home/ada/readme.txt 9 sftp'),
+)
+check(
+  'changes are recorded',
+  seen.changes.filter(@(change) => !change.contains('.part')),
+  [
+    'mkdir /home/ada/a',
+    'mkdir /home/ada/a/b',
+    'mkdir /home/ada/a/b/c',
+    'rename /home/ada/data.bin /home/ada/a/b/c/data.bin',
+    'rename /home/ada/one.txt /home/ada/two.txt',
+    'chmod /home/ada/two.txt',
+    'set_times /home/ada/two.txt',
+    'link /home/ada/link.txt',
+    'link /home/ada/hard.txt',
+    'delete /home/ada/link.txt',
+    'delete /home/ada/hard.txt',
+    'delete /home/ada/two.txt',
+    'delete /home/ada/rand.bin',
+    'delete /home/ada/part.bin',
+    'delete /home/ada/atomic.bin',
+    'delete /home/ada/big.bin',
+    'delete /home/ada/a/b/c/data.bin',
+    'rmdir /home/ada/a/b/c',
+    'rmdir /home/ada/a/b',
+    'rmdir /home/ada/a',
+    'delete /home/ada/sent back.txt',
+  ],
+)
+
+os.remove_dir(local, true)
+
+echo ''
+echo '${_passed} passed, ${_failed} failed'

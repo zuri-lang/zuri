@@ -91,6 +91,13 @@ impl JitEngine {
     flag_builder
       .set("regalloc_algorithm", "backtracking")
       .unwrap();
+    // Windows commits a thread's stack a page at a time, as the guard page
+    // below it is touched, and reaching past that page is an access
+    // violation. A frame larger than a page has to touch each one in order.
+    if cfg!(windows) {
+      flag_builder.set("enable_probestack", "true").unwrap();
+      flag_builder.set("probestack_strategy", "inline").unwrap();
+    }
     // On a core with the jump erratum, a loop runs from the decoded-uop
     // cache only while its jumps stay clear of 32-byte boundaries, and
     // where they fall is otherwise down to whatever code precedes them.

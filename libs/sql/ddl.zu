@@ -734,6 +734,25 @@ class DdlAdapter {
   }
 
   /**
+   * Moves the counter of each column of `table` that numbers its rows by
+   * itself past the largest value in that column, so the next row it
+   * numbers gets a value that no row has. A counter never moves back.
+   *
+   * The default only checks that the table exists, for an engine that
+   * moves the counter when a row is inserted with a value of its own, as
+   * SQLite, MySQL and MariaDB do.
+   *
+   * @param Connection connection
+   * @param string table
+   */
+  reset_identity(connection, table: string) {
+    connection.fetch_all(
+      'select 1 from ${self.table_name(table)} where 1 = 0',
+      [],
+    )
+  }
+
+  /**
    * Runs `body` as one schema change.
    *
    * On an engine that can roll back a schema change, and when

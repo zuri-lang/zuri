@@ -1,0 +1,128 @@
+diff --git a/src/bytes.rs b/src/bytes.rs
+index e50da15..e6b7646 100644
+--- a/src/bytes.rs
++++ b/src/bytes.rs
+@@ -6,7 +6,7 @@ use std::{
+ 
+ use pcre2_sys::{
+     PCRE2_CASELESS, PCRE2_DOTALL, PCRE2_EXTENDED, PCRE2_MATCH_INVALID_UTF,
+-    PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP, PCRE2_UNSET, PCRE2_UTF,
++    PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_NO_UTF_CHECK, PCRE2_UCP, PCRE2_UNSET, PCRE2_UTF,
+ };
+ 
+ use crate::{
+@@ -72,6 +72,8 @@ struct Config {
+     ucp: bool,
+     /// PCRE2_UTF
+     utf: bool,
++    /// PCRE2_NO_UTF_CHECK when matching
++    utf_check: bool,
+     /// use pcre2_jit_compile
+     jit: JITChoice,
+     /// Match-time specific configuration knobs.
+@@ -98,12 +100,24 @@ impl Default for Config {
+             crlf: false,
+             ucp: false,
+             utf: false,
++            utf_check: true,
+             jit: JITChoice::Never,
+             match_config: MatchConfig::default(),
+         }
+     }
+ }
+ 
++impl Config {
++    /// The options for each match.
++    fn match_options(&self) -> u32 {
++        if self.utf_check {
++            0
++        } else {
++            PCRE2_NO_UTF_CHECK
++        }
++    }
++}
++
+ /// A builder for configuring the compilation of a PCRE2 regex.
+ #[derive(Clone, Debug)]
+ pub struct RegexBuilder {
+@@ -138,7 +152,10 @@ impl RegexBuilder {
+         if self.config.ucp {
+             options |= PCRE2_UCP;
+             options |= PCRE2_UTF;
+-            options |= PCRE2_MATCH_INVALID_UTF;
++            // This looks for invalid UTF-8 even with PCRE2_NO_UTF_CHECK.
++            if self.config.utf_check {
++                options |= PCRE2_MATCH_INVALID_UTF;
++            }
+         }
+         if self.config.utf {
+             options |= PCRE2_UTF;
+@@ -272,22 +289,17 @@ impl RegexBuilder {
+         self
+     }
+ 
+-    /// This is now deprecated and is a no-op.
++    /// Match without checking that the subject is valid UTF-8.
++    ///
++    /// PCRE2 checks the whole subject before each match, which makes finding
++    /// every match in a long subject quadratic.
+     ///
+-    /// Previously, this option permitted disabling PCRE2's UTF-8 validity
+-    /// check, which could result in undefined behavior if the haystack was
+-    /// not valid UTF-8. But PCRE2 introduced a new option, `PCRE2_MATCH_INVALID_UTF`,
+-    /// in 10.34 which this crate always sets. When this option is enabled,
+-    /// PCRE2 claims to not have undefined behavior when the haystack is
+-    /// invalid UTF-8.
++    /// # Safety
+     ///
+-    /// Therefore, disabling the UTF-8 check is not something that is exposed
+-    /// by this crate.
+-    #[deprecated(
+-        since = "0.2.4",
+-        note = "now a no-op due to new PCRE2 features"
+-    )]
+-    pub fn disable_utf_check(&mut self) -> &mut RegexBuilder {
++    /// Every subject has to be valid UTF-8, and every search has to start at
++    /// the beginning of a character. Anything else is undefined behavior.
++    pub unsafe fn disable_utf_check(&mut self) -> &mut RegexBuilder {
++        self.config.utf_check = false;
+         self
+     }
+ 
+@@ -610,9 +622,10 @@ impl Regex {
+             subject.len()
+         );
+ 
+-        let options = 0;
++        let options = self.config.match_options();
+         let mut match_data = self.match_data();
+-        // SAFETY: We don't use any dangerous PCRE2 options.
++        // SAFETY: The only dangerous option is PCRE2_NO_UTF_CHECK, whose
++        // requirements are on the caller of `disable_utf_check`.
+         let res =
+             unsafe { match_data.find(&self.code, subject, start, options) };
+         PoolGuard::put(match_data);
+@@ -655,8 +668,9 @@ impl Regex {
+             subject.len()
+         );
+ 
+-        let options = 0;
+-        // SAFETY: We don't use any dangerous PCRE2 options.
++        let options = self.config.match_options();
++        // SAFETY: The only dangerous option is PCRE2_NO_UTF_CHECK, whose
++        // requirements are on the caller of `disable_utf_check`.
+         if unsafe { !match_data.find(&self.code, subject, start, options)? } {
+             return Ok(None);
+         }
+@@ -702,8 +716,9 @@ impl Regex {
+             subject.len()
+         );
+ 
+-        let options = 0;
+-        // SAFETY: We don't use any dangerous PCRE2 options.
++        let options = self.config.match_options();
++        // SAFETY: The only dangerous option is PCRE2_NO_UTF_CHECK, whose
++        // requirements are on the caller of `disable_utf_check`.
+         if unsafe { !locs.data.find(&self.code, subject, start, options)? } {
+             return Ok(None);
+         }

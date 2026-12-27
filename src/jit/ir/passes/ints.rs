@@ -17,27 +17,35 @@ pub const EXACT: i64 = 1 << 53;
 /// The bounds an `I64` value is known to lie within, from what defines
 /// it. Block parameters are unknown.
 pub fn range(f: &Func, v: ValueId) -> Option<(i64, i64)> {
-  range_at(f, v, 4)
+  range_at(f, v, 4, true)
 }
 
-fn range_at(f: &Func, v: ValueId, depth: u8) -> Option<(i64, i64)> {
+/// The bounds of `v` without counting on the checks of integer
+/// arithmetic. Whatever replaces the uses of a checked result by an
+/// answer has to take these: the check is then left without a use, and
+/// `floats` does the arithmetic on doubles, which checks nothing.
+pub fn unchecked_range(f: &Func, v: ValueId) -> Option<(i64, i64)> {
+  range_at(f, v, 4, false)
+}
+
+fn range_at(f: &Func, v: ValueId, depth: u8, checked: bool) -> Option<(i64, i64)> {
   let inst = f.def_inst(v)?;
   match inst.op {
     Op::ConstI64(c) => Some((c, c)),
     Op::BytesLoad | Op::StrByte => Some((0, 255)),
     Op::ListLen | Op::BytesLen | Op::StrByteLen | Op::StrLength | Op::ObjLength => Some((0, EXACT)),
-    Op::Guard(GuardKind::Arith(_)) => Some((-EXACT, EXACT - 1)),
+    Op::Guard(GuardKind::Arith(_)) if checked => Some((-EXACT, EXACT - 1)),
     Op::IBit(BitOp::Ushr) => Some((0, u32::MAX as i64)),
     // A shift keeping the sign moves towards zero, or towards -1 from
     // below it.
     Op::IBit(BitOp::Shr) if depth > 0 => {
-      let (lo, hi) = range_at(f, inst.args[0], depth - 1)?;
+      let (lo, hi) = range_at(f, inst.args[0], depth - 1, checked)?;
       Some((lo.min(0), hi.max(0)))
     },
     // Anding with something never negative keeps no more than its bits.
     Op::IBit(BitOp::And) if depth > 0 => {
-      let a = range_at(f, inst.args[0], depth - 1).filter(|r| r.0 >= 0);
-      let b = range_at(f, inst.args[1], depth - 1).filter(|r| r.0 >= 0);
+      let a = range_at(f, inst.args[0], depth - 1, checked).filter(|r| r.0 >= 0);
+      let b = range_at(f, inst.args[1], depth - 1, checked).filter(|r| r.0 >= 0);
       match (a, b) {
         (Some(a), Some(b)) => Some((0, a.1.min(b.1))),
         (Some(r), None) | (None, Some(r)) => Some((0, r.1)),

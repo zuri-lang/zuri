@@ -1,0 +1,80 @@
+/**
+ * The server `ftp_sftp.zu` runs, in an isolate of its own.
+ *
+ * It serves until the account `stop` starts a session, then sends what
+ * its handlers saw back down the channel.
+ */
+
+import ftp
+import ssh
+
+/**
+ * SFTP over memory, with a home directory, an account that may log in
+ * with a password or a key, and a read-only one. Passwords are kept as
+ * Argon2id hashes.
+ */
+def memory_server(channel, public_key) {
+  var files = ftp.MemoryFileSystem(nil)
+
+  files.mkdir('/home', nil)
+  files.mkdir('/home/ada', nil)
+
+  var writer = files.open_write('/home/ada/readme.txt', {})
+
+  writer.puts('Read me.\n')
+  writer.close()
+
+  var server = ftp.SftpServer({
+    port: 0,
+    host_keys: [ssh.generate('ed25519', nil, nil)],
+    max_upload: 1000000,
+    password_hash: 'argon2',
+  })
+  var seen = { transfers: [], changes: [], errors: [], sessions: [] }
+
+  server.add_user('ada', 'secret', {
+    filesystem: files,
+    home: '/home/ada',
+    keys: public_key,
+  })
+  server.add_user('guest', 'guest', {
+    filesystem: files,
+    home: '/home/ada',
+    permissions: ftp.Permissions.read_only(),
+  })
+  server.add_user('stop', 'stop', { filesystem: files })
+
+  server.on_session(@(session) {
+    if session.username == 'stop' {
+      server.close()
+
+      return false
+    }
+
+    seen.sessions.append('${session.username} ${session.home}')
+  })
+
+  server.on_transfer(@(session, record) {
+    seen.transfers.append(
+      '${record.direction} ${record.path} ${record.bytes} ${record.protocol}',
+    )
+  })
+
+  server.on_change(@(session, change) {
+    var to = change.get('to', nil)
+
+    seen.changes.append(
+      to
+          ? '${change.action} ${change.path} ${to}'
+          : '${change.action} ${change.path}',
+    )
+  })
+
+  server.on_error(@(error, session) {
+    seen.errors.append(error.message)
+  })
+
+  channel.send(server.address().port())
+  server.listen()
+  channel.send(seen)
+}

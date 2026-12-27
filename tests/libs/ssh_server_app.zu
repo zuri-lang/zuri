@@ -1,0 +1,130 @@
+/**
+ * The server `ssh_server.zu` runs, in an isolate of its own.
+ */
+
+import net
+import os
+import ssh
+
+var _fixtures = os.join_paths(os.dir_name(__file__), 'ssh_fixture')
+
+def _read(name) {
+  return file(os.join_paths(_fixtures, name)).read()
+}
+
+/**
+ * Serves `rounds` connections with the fixture host key, its host
+ * certificate and an ECDSA key of its own, then says it is done.
+ */
+def serve(channel, rounds) {
+  var server = ssh.SshServer({
+    port: 0,
+    host_keys: [
+      ssh.load_private(_read('host_ed25519'), nil),
+      ssh.generate('ecdsa', nil, nil),
+    ],
+    host_certificates: [_read('host_ed25519-cert.pub')],
+  })
+
+  server.on_password(@(session, password) => password == 'secret')
+  server.on_exec(@(session, channel, command) {
+    channel.write('ran ${command}\n')
+    channel.exit(0)
+  })
+
+  server.bind()
+  channel.send(server.address().port())
+
+  iter var i = 0; i < rounds; i++ {
+    server.accept()
+  }
+
+  channel.send('done')
+}
+
+/**
+ * An agent holding the fixture key `ada`, on a Unix socket at `path`,
+ * for one client connection.
+ */
+def agent(channel, path) {
+  var keys = ssh.KeyAgent()
+  var listener = net.UnixStream()
+
+  keys.add(ssh.load_private(_read('ada'), nil))
+  listener.bind(path)
+  channel.send('ready')
+
+  var client = listener.accept()
+
+  keys.handle(client)
+  client.close()
+  listener.close()
+}
+
+/**
+ * A server that lets clients forward their agent, and runs commands as
+ * processes. Its `agent-keys` subsystem lists the keys of the agent the
+ * client forwarded, through `session.agent()`.
+ */
+def forwarding(channel, rounds) {
+  var server = ssh.SshServer({
+    port: 0,
+    host_keys: [ssh.load_private(_read('host_ed25519'), nil)],
+    allow_agent_forwarding: true,
+    run_commands: true,
+  })
+
+  server.on_publickey(@(session, key) => true)
+  server.add_subsystem('agent-keys', @(session, channel) {
+    var agent = session.agent()
+
+    for key in agent.identities() {
+      channel.write('${key.fingerprint(nil)} ${key.comment}\n')
+    }
+
+    agent.close()
+    channel.exit(0)
+  })
+  server.on_error(@(error, session) => channel.send(error.message))
+
+  server.bind()
+  channel.send(server.address().port())
+
+  iter var i = 0; i < rounds; i++ {
+    server.accept()
+  }
+
+  channel.send('done')
+}
+
+/**
+ * A server that trusts the user certificate authority `ca.pub`, waits
+ * after a wrong password, and allows two sessions at a time. Its
+ * `exec` handler says what it ran and what the client asked for.
+ */
+def limits(channel, rounds) {
+  var server = ssh.SshServer({
+    port: 0,
+    host_keys: [ssh.load_private(_read('host_ed25519'), nil)],
+    trusted_user_ca_keys: [_read('ca.pub')],
+    login_delay: 200,
+    max_sessions: 2,
+  })
+
+  server.on_password(@(session, password) => password == 'secret')
+  server.on_exec(@(session, channel, command) {
+    var asked = channel.state.session.env.get('SSH_ORIGINAL_COMMAND', '-')
+
+    channel.write('ran ${command}, asked ${asked}\n')
+    channel.exit(0)
+  })
+
+  server.bind()
+  channel.send(server.address().port())
+
+  iter var i = 0; i < rounds; i++ {
+    server.accept()
+  }
+
+  channel.send('done')
+}

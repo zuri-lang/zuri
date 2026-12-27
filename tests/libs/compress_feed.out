@@ -1,0 +1,3 @@
+zlib stream: true 1990
+raw deflate: raw deflate, as MODE Z ships it
+limit enforced: true

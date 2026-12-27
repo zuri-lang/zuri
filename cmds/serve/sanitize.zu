@@ -23,6 +23,10 @@
  *   or at a relative address. Links to other sites are marked
  *   `nofollow ugc noopener` so a README cannot borrow the site's
  *   standing, or reach back into the page that opened it.
+ * - A `picture` keeps its `source` elements, which choose an image for
+ *   the reader's colour scheme or screen as they do on GitHub. Every
+ *   address in a `srcset` is held to the same rule as an image's, and
+ *   a `srcset` with one that fails it is dropped.
  * - Comments are dropped.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
@@ -54,6 +58,7 @@ var ALLOWED = {
   hr: [],
   i: [],
   img: ['src', 'alt', 'title', 'width', 'height', 'align'],
+  picture: [],
   ins: [],
   kbd: [],
   li: [],
@@ -64,6 +69,7 @@ var ALLOWED = {
   s: [],
   samp: [],
   small: [],
+  source: ['srcset', 'media', 'type', 'width', 'height'],
   span: ['class'],
   strong: [],
   sub: [],
@@ -108,14 +114,13 @@ var REMOVED = [
   'head',
   'audio',
   'video',
-  'source',
   'track',
   'canvas',
   'portal',
   'dialog',
 ]
 
-var _VOID = ['br', 'hr', 'img']
+var _VOID = ['br', 'hr', 'img', 'source']
 
 var _URL_ATTRIBUTES = ['href', 'src']
 
@@ -159,6 +164,32 @@ def safe_url(value: string) {
   return ['http', 'https', 'mailto'].contains(scheme)
 }
 
+# A `srcset` with each address passed through _images_, or `nil` when
+# one of them is not a safe place for an image to point. Its candidates
+# are separated by commas, each an address and what it suits, such as
+# `2x` or `480w`.
+def _srcset(value: string, images: ?function) {
+  var candidates = []
+
+  for candidate in value.split(',') {
+    var parts = candidate.trim().split('/\\s+/')
+    var address = parts.first() or ''
+
+    if address.is_empty() {
+      continue
+    }
+
+    if !safe_url(address) {
+      return nil
+    }
+
+    parts[0] = images == nil ? address : images(address)
+    candidates.append(' '.join(parts))
+  }
+
+  return ', '.join(candidates)
+}
+
 # Whether `href` leaves the site.
 def _external(href: string) {
   var lower = href.trim().lower()
@@ -168,7 +199,7 @@ def _external(href: string) {
       lower.starts_with('//')
 }
 
-def _write(node, out: list) {
+def _write(node, out: list, images: ?function) {
   if node.is_text() {
     out.append(html.escape_text(node.text_content()))
 
@@ -201,7 +232,7 @@ def _write(node, out: list) {
 
   if !ALLOWED.contains(tag) {
     for child in node.children {
-      _write(child, out)
+      _write(child, out, images)
     }
 
     return
@@ -230,6 +261,16 @@ def _write(node, out: list) {
       continue
     }
 
+    if lower == 'srcset' {
+      value = _srcset(value, images)
+
+      if value == nil {
+        continue
+      }
+    } else if tag == 'img' and lower == 'src' and images != nil {
+      value = images(value)
+    }
+
     if lower == 'href' and value.starts_with('#') and value.length() > 1 {
       value = '#' + _own(value[1,])
     }
@@ -255,7 +296,7 @@ def _write(node, out: list) {
   }
 
   for child in node.children {
-    _write(child, out)
+    _write(child, out, images)
   }
 
   out.append('</${tag}>')
@@ -265,14 +306,17 @@ def _write(node, out: list) {
  * `markup`, with everything that is not allowed taken out.
  *
  * @param string markup
+ * @param ?function images: given the address of each image that is
+ *    kept, the one to write in its place, for markup whose images are
+ *    served from somewhere else.
  * @returns string
  */
-def clean(markup: string) {
+def clean(markup: string, images: ?function) {
   var fragment = html.parse_fragment(markup, 'div')
   var out = []
 
   for child in fragment.children {
-    _write(child, out)
+    _write(child, out, images)
   }
 
   return ''.join(out)

@@ -1,0 +1,81 @@
+/**
+ * Server side of `tests/libs/net_tls_sessions.zu`, in its own module so
+ * an isolate can find these functions by name.
+ */
+
+import net
+import net.tls
+
+# Accepts three connections. The first two use one fork of the
+# configuration, as an FTPS control connection and its data connection
+# would; the third uses a separate fork. Reports whether each handshake
+# resumed a session.
+def resumption_server(channel, cert, key) {
+  var base = tls.TlsConfig()
+
+  base.set_cert_chain(cert, key)
+
+  var mine = base.fork()
+  var other = base.fork()
+  var listener = net.TcpStream()
+
+  listener.bind('127.0.0.1:0')
+  channel.send(listener.local_address())
+
+  var results = []
+
+  for config in [mine, mine, other] {
+    var stream = tls.TlsStream.accept(listener.accept(), config)
+
+    results.append(stream.is_resumed())
+    stream.write_all('ok')
+    stream.read_all()
+    stream.close()
+  }
+
+  listener.close()
+  channel.send(results)
+}
+
+# Serves one certificate only to clients that ask for `localhost`.
+def sni_server(channel, cert, key) {
+  var config = tls.TlsConfig()
+
+  config.add_cert_for('localhost', cert, key)
+
+  var listener = net.TcpStream()
+
+  listener.bind('127.0.0.1:0')
+  channel.send(listener.local_address())
+
+  for attempt in [1, 2] {
+    var client = listener.accept()
+
+    catch {
+      var stream = tls.TlsStream.accept(client, config)
+
+      stream.write_all('served')
+      stream.read_all()
+      stream.close()
+    } as error {
+      # A failed handshake has already closed the socket it was given.
+    }
+  }
+
+  listener.close()
+}
+
+# Reads everything a client sends with urgent data delivered inline.
+def urgent_server(channel) {
+  var listener = net.TcpStream()
+
+  listener.bind('127.0.0.1:0')
+  channel.send(listener.local_address())
+
+  var client = listener.accept()
+
+  client.set_urgent_inline(true)
+  channel.send(client.read_as_string())
+  client.close()
+  listener.close()
+}

@@ -1,0 +1,282 @@
+#!-- part of the http module
+
+/**
+ * @module http.oauth2.login
+ *
+ * `AuthorizationRequest`, a sign-in that has been started and not yet
+ * finished, and how sign-ins are kept in a session between the
+ * redirect to the provider and the visitor's return.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import base64
+import crypto
+import hash
+
+/**
+ * How long a visitor has to come back from the provider, in seconds.
+ *
+ * A sign-in that takes longer is refused, and the visitor has to start
+ * again. Ten minutes allows for a password manager, a second factor
+ * and a slow provider.
+ */
+var PENDING_LIFETIME = 600
+
+/**
+ * How many sign-ins a session can have in progress at once. Each tab
+ * that starts a sign-in needs its own, and the oldest is dropped to make
+ * room.
+ */
+var PENDING_LIMIT = 8
+
+# Where pending sign-ins are kept in the session, by state.
+var _SESSION_KEY = '_oauth2'
+
+/**
+ * A sign-in that's been started: the URL to send the visitor to, and
+ * what checking their return needs.
+ *
+ * `Client.redirect()` keeps one in the session for you. Build one with
+ * `Client.authorization_request()` when you keep it somewhere else,
+ * using `to_dict()` and `AuthorizationRequest.from_dict()`.
+ *
+ * @printable
+ */
+class AuthorizationRequest {
+
+  /**
+   * Where to send the visitor.
+   * @type string
+   */
+  var url
+
+  /**
+   * The `state` sent, which the callback has to carry back.
+   * @type string
+   */
+  var state
+
+  /**
+   * The OpenID Connect `nonce` sent, which the ID token has to carry,
+   * or `nil` when `openid` wasn't asked for.
+   * @type ?string
+   */
+  var nonce
+
+  /**
+   * The PKCE code verifier, which only the token request reveals, or
+   * `nil` when PKCE is off.
+   * @type ?string
+   */
+  var code_verifier
+
+  /**
+   * The redirect URI sent, which the token request has to repeat.
+   * @type string
+   */
+  var redirect_uri
+
+  /**
+   * The scopes asked for.
+   * @type list
+   */
+  var scopes = []
+
+  /**
+   * Which client started the sign-in, so that another can't finish it.
+   * @type string
+   */
+  var client
+
+  /**
+   * When the sign-in started, in seconds since the epoch.
+   * @type number
+   */
+  var created_at
+
+  /**
+   * @param dict fields: the fields above, by name
+   */
+  @new(fields: dict) {
+    self.url = fields.get('url', nil)
+    self.state = fields.get('state', nil)
+    self.nonce = fields.get('nonce', nil)
+    self.code_verifier = fields.get('code_verifier', nil)
+    self.redirect_uri = fields.get('redirect_uri', nil)
+    self.scopes = fields.get('scopes', []) or []
+    self.client = fields.get('client', nil)
+    self.created_at = fields.get('created_at', nil)
+  }
+
+  /**
+   * Builds one from what `to_dict()` returned.
+   *
+   * @param dict data
+   * @returns AuthorizationRequest
+   */
+  static from_dict(data: dict) {
+    return AuthorizationRequest(data)
+  }
+
+  /**
+   * The sign-in as a dictionary of plain values. It holds the PKCE
+   * verifier, so keep it where only this server can read it.
+   *
+   * @returns dict
+   */
+  to_dict() {
+    return {
+      url: self.url,
+      state: self.state,
+      nonce: self.nonce,
+      code_verifier: self.code_verifier,
+      redirect_uri: self.redirect_uri,
+      scopes: self.scopes.clone(),
+      client: self.client,
+      created_at: self.created_at,
+    }
+  }
+
+  /**
+   * Whether the visitor took longer than `PENDING_LIFETIME` to come
+   * back.
+   *
+   * @returns bool
+   */
+  is_expired() {
+    return !is_number(self.created_at) or
+        time() - self.created_at > PENDING_LIFETIME
+  }
+
+  to_string() {
+    return '<AuthorizationRequest for ${self.client}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+/**
+ * Keeps `pending` in `session` until the visitor comes back.
+ *
+ * Expired sign-ins are dropped, and so is the oldest when the session
+ * already holds `PENDING_LIMIT`.
+ *
+ * @param Session session
+ * @param AuthorizationRequest pending
+ * @internal Used by the other parts of http.oauth2.
+ */
+def keep(session, pending) {
+  var kept = _live(session)
+
+  while kept.length() >= PENDING_LIMIT {
+    var oldest = nil
+
+    for state, entry in kept {
+      if oldest == nil or entry.created_at < kept[oldest].created_at {
+        oldest = state
+      }
+    }
+
+    kept.remove(oldest)
+  }
+
+  kept[pending.state] = pending.to_dict()
+  session.set(_SESSION_KEY, kept)
+}
+
+/**
+ * Takes the sign-in started with `state` out of `session`, so that it
+ * can't be finished twice.
+ *
+ * @param Session session
+ * @param string state
+ * @returns ?AuthorizationRequest: `nil` when the session holds no live
+ *    sign-in with that state
+ * @internal Used by the other parts of http.oauth2.
+ */
+def take(session, state: string) {
+  var kept = session.get(_SESSION_KEY, nil)
+
+  if !is_dict(kept) or !kept.contains(state) {
+    return nil
+  }
+
+  var entry = kept[state]
+
+  kept.remove(state)
+  session.set(_SESSION_KEY, kept)
+
+  if !is_dict(entry) {
+    return nil
+  }
+
+  return AuthorizationRequest(entry)
+}
+
+# The sign-ins in the session that haven't expired.
+def _live(session) {
+  var kept = session.get(_SESSION_KEY, nil)
+  var live = {}
+
+  if !is_dict(kept) {
+    return live
+  }
+
+  var now = time()
+
+  for state, entry in kept {
+    if is_dict(entry) and
+        is_number(entry.get('created_at', nil)) and
+        now - entry.created_at <= PENDING_LIFETIME {
+      live[state] = entry
+    }
+  }
+
+  return live
+}
+
+/**
+ * A value an attacker can't guess: 32 bytes from the platform's
+ * cryptographic generator, in base64url.
+ *
+ * @returns string
+ * @internal Used by the other parts of http.oauth2.
+ */
+def random_value() {
+  var source = crypto.random_bytes(32)
+  var value = b64url(source)
+
+  source.dispose()
+
+  return value
+}
+
+/**
+ * The PKCE S256 challenge for `verifier` (RFC 7636 §4.2).
+ *
+ * @param string verifier
+ * @returns string
+ * @internal Used by the other parts of http.oauth2.
+ */
+def challenge(verifier: string) {
+  return b64url(hash.sha256(verifier, true))
+}
+
+/**
+ * `source` in base64url without padding.
+ *
+ * @param bytes source
+ * @returns string
+ * @internal Used by the other parts of http.oauth2.
+ */
+def b64url(source) {
+  var text = base64.encode(source)
+
+  return text
+      .replace('+', '-', false)
+      .replace('/', '_', false)
+      .replace('=', '', false)
+}

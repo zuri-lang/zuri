@@ -2294,6 +2294,11 @@ mod command_suites {
   }
 
   #[test]
+  fn install() {
+    suite("install");
+  }
+
+  #[test]
   fn publish() {
     suite("publish");
   }

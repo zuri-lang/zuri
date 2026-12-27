@@ -11,7 +11,7 @@ language = "en"
 output = "../../target/book"
 
 [site]
-url = "https://zuri-lang.github.io/zuri/book/"
+url = "https://zurilang.org/book/"
 repository = "https://github.com/zuri-lang/zuri"
 edit = "https://github.com/zuri-lang/zuri/edit/main/docs/book/src/{path}"
 logo = "../site/zuri-butterfly.svg"

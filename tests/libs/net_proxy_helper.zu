@@ -1,0 +1,233 @@
+/**
+ * Servers for `tests/libs/net_proxy.zu` and `tests/libs/net_cluster.zu`,
+ * in a module of their own so isolates can find them by name: a target
+ * that speaks first, as FTP and SSH servers do, minimal SOCKS5, SOCKS4A
+ * and HTTP CONNECT proxies, and a server for the cluster test.
+ */
+
+import net
+import os
+
+# Greets each connection, then echoes until the client stops sending.
+def target_server(channel, count) {
+  var listener = net.TcpStream()
+
+  listener.bind('127.0.0.1:0')
+  channel.send(listener.local_address().port())
+
+  iter var served = 0; served < count; served++ {
+    var client = listener.accept()
+
+    client.write_all('hello from the target\n')
+
+    while true {
+      var data = client.read(4096)
+
+      if data == nil or data.is_empty() {
+        break
+      }
+
+      client.write_all(data)
+    }
+
+    client.close()
+  }
+
+  listener.close()
+}
+
+def _relay(client, upstream) {
+  var poller = net.Poller()
+  var open = 2
+
+  poller.add(client, 1, net.READABLE)
+  poller.add(upstream, 2, net.READABLE)
+
+  while open > 0 {
+    for event in poller.wait(10000) {
+      var from = event[0] == 1 ? client : upstream
+      var to = event[0] == 1 ? upstream : client
+      var data = from.read(65536)
+
+      if data == nil or data.is_empty() {
+        poller.remove(event[0])
+        open--
+
+        catch {
+          to.shutdown(net.Shutdown.WRITE)
+        } as error {
+          # The other side has gone already.
+        }
+      } else {
+        to.write_all(data)
+      }
+    }
+  }
+
+  client.close()
+  upstream.close()
+}
+
+def _connect(host, port) {
+  var upstream = net.TcpStream()
+
+  upstream.connect('${host == 'localhost' ? '127.0.0.1' : host}:${port}')
+
+  return upstream
+}
+
+# A SOCKS5 proxy that serves `count` clients, asking for `user` and
+# `secret` when they are given. It reports what each client asked for.
+def socks5_proxy(channel, count, user, secret) {
+  var listener = net.TcpStream()
+
+  listener.bind('127.0.0.1:0')
+  channel.send(listener.local_address().port())
+
+  iter var served = 0; served < count; served++ {
+    var client = listener.accept()
+    var greeting = client.read_exact(2)
+    var methods = client.read_exact(greeting[1]).to_list()
+
+    if user != nil {
+      if !methods.contains(2) {
+        client.write_all(bytes([5, 0xff]))
+        client.close()
+        channel.send('refused: no credentials offered')
+        continue
+      }
+
+      client.write_all(bytes([5, 2]))
+
+      var version = client.read_exact(2)
+      var name = client.read_exact(version[1]).to_string()
+      var length = client.read_exact(1)[0]
+      var password = client.read_exact(length).to_string()
+
+      if name != user or password != secret {
+        client.write_all(bytes([1, 1]))
+        client.close()
+        channel.send('refused: wrong credentials')
+        continue
+      }
+
+      client.write_all(bytes([1, 0]))
+    } else {
+      client.write_all(bytes([5, 0]))
+    }
+
+    var request = client.read_exact(4)
+    var host = nil
+
+    if request[3] == 3 {
+      host = client.read_exact(client.read_exact(1)[0]).to_string()
+    } else if request[3] == 1 {
+      host = '.'.join(client.read_exact(4).to_list().map(@(b) => '${b}'))
+    }
+
+    var port_bytes = client.read_exact(2)
+    var port = port_bytes[0] * 256 + port_bytes[1]
+
+    channel.send('asked for ${request[3] == 3 ? 'name' : 'address'} ${host}')
+    client.write_all(bytes([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
+    _relay(client, _connect(host, port))
+  }
+
+  listener.close()
+}
+
+def _read_until_zero(socket) {
+  var collected = bytes(0)
+
+  while true {
+    var byte = socket.read_exact(1)
+
+    if byte[0] == 0 {
+      return collected.to_string()
+    }
+
+    collected = collected + byte
+  }
+}
+
+# A SOCKS4A proxy for one client.
+def socks4_proxy(channel) {
+  var listener = net.TcpStream()
+
+  listener.bind('127.0.0.1:0')
+  channel.send(listener.local_address().port())
+
+  var client = listener.accept()
+  var head = client.read_exact(8)
+  var port = head[2] * 256 + head[3]
+  var user = _read_until_zero(client)
+  var host = head[4] == 0 and head[5] == 0 and head[6] == 0
+      ? _read_until_zero(client)
+      : ''
+
+  channel.send('socks4 user ${user} host ${host}')
+  client.write_all(bytes([0, 0x5a, 0, 0, 0, 0, 0, 0]))
+  _relay(client, _connect(host, port))
+  listener.close()
+}
+
+# An HTTP CONNECT proxy for one client, which wants `Basic` credentials.
+def http_proxy(channel, token) {
+  var listener = net.TcpStream()
+
+  listener.bind('127.0.0.1:0')
+  channel.send(listener.local_address().port())
+
+  var client = listener.accept()
+  var head = ''
+
+  while !head.contains('\r\n\r\n') {
+    head += client.read_exact(1).to_string()
+  }
+
+  var line = head.split('\r\n')[0]
+  var target = line.split(' ')[1]
+
+  if !head.contains('Proxy-Authorization: Basic ${token}') {
+    client.write_all(
+      'HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n',
+    )
+    client.close()
+    channel.send('refused')
+    listener.close()
+
+    return
+  }
+
+  var colon = target.last_index_of(':')
+
+  # The port is left out, since it changes from run to run.
+  channel.send('CONNECT ${target[0, colon]} ${line.split(' ')[2]}')
+
+  client.write_all('HTTP/1.1 200 Connection established\r\n\r\n')
+  _relay(
+    client,
+    _connect(target[0, colon], target[colon + 1, target.length()].to_number()),
+  )
+  listener.close()
+}
+
+# The server each cluster worker builds: it says which worker it is and
+# holds the connection until the client closes it.
+class WorkerServer {
+  serve_connection(socket) {
+    socket.write_all('served by ${os.pid()}\n')
+    socket.read_all()
+    socket.close()
+  }
+}
+
+def build_worker() {
+  return WorkerServer()
+}
+
+# Sends the cluster's refusal, as a server would send its "too many
+# connections" reply.
+def refuse(socket, reason) {
+  socket.write_all('refused: ${reason}\n')
+}

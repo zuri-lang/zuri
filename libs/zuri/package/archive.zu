@@ -1,0 +1,796 @@
+/**
+ * @module archive
+ *
+ * Package archives: gzip-compressed tar files that are packed the same
+ * way every time, and unpacked only after every entry has been checked.
+ *
+ * Packing sorts the files, writes each directory before what it holds,
+ * and leaves out everything that would make two packings of the same
+ * tree differ. Owners and times are 0, and permissions are `644`, or
+ * `755` for an executable file. The same files therefore always give
+ * the same bytes and the same checksum.
+ *
+ * Reading and unpacking accept regular files and directories only. An
+ * archive raises an `ArchiveError`, and nothing from it is written,
+ * when any entry
+ *
+ * - is absolute, goes up with `..`, or has an empty or `.` part;
+ * - is a link, a device or anything else that is not a file or a
+ *   directory;
+ * - uses `\`, a control character, or `<>:"|?*`, has a part that ends
+ *   in a dot or a space, or uses a name that Windows reserves (`CON`,
+ *   `NUL`, `COM1` and the others), any of which would unpack
+ *   differently or not at all on some systems;
+ * - repeats another entry, or differs from one only in letter case;
+ * - has a path longer than `MAX_PATH` characters;
+ *
+ * or when the archive holds more than `MAX_ENTRIES` entries or unpacks
+ * to more than `MAX_UNPACKED_SIZE` bytes.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+import compress.gzip
+import hash
+import os
+
+import ._files { ensure_dir, read_bytes, write_atomically }
+import .errors { ArchiveError }
+
+/** The most entries one archive may hold. */
+var MAX_ENTRIES = 20000
+
+/** The most bytes one archive may unpack to: 256 MiB. */
+var MAX_UNPACKED_SIZE = 268435456
+
+/** The longest path an entry may have. */
+var MAX_PATH = 240
+
+var _BLOCK = 512
+
+var _RESERVED = [
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'com1',
+  'com2',
+  'com3',
+  'com4',
+  'com5',
+  'com6',
+  'com7',
+  'com8',
+  'com9',
+  'lpt1',
+  'lpt2',
+  'lpt3',
+  'lpt4',
+  'lpt5',
+  'lpt6',
+  'lpt7',
+  'lpt8',
+  'lpt9',
+]
+
+/**
+ * The checksum of `data`, or of the file at `data` when it is a path,
+ * written as `sha256:` and 64 hexadecimal digits. This is the form
+ * registries and lock files use.
+ *
+ * ```zuri
+ * import zuri.package
+ *
+ * echo package.checksum('hello'.to_bytes())
+ * # sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+ * ```
+ *
+ * @param string|bytes data
+ * @param ?bool is_path: Whether `data` is the path of a file. `false`
+ *    by default.
+ * @returns string
+ */
+def checksum(data, is_path: ?bool) {
+  if is_path == true {
+    data = read_bytes(data)
+  }
+
+  return 'sha256:' + hash.sha256(data)
+}
+
+/**
+ * Why `path` cannot be the path of an entry in a package archive, or
+ * `nil` when it can.
+ *
+ * ```zuri
+ * import zuri.package
+ *
+ * echo package.unsafe_reason('app/index.zu')   # nil
+ * echo package.unsafe_reason('../etc/passwd')
+ * # '../etc/passwd' has an empty, '.' or '..' part
+ * ```
+ *
+ * @param string path: A relative path with `/` between its parts.
+ * @returns ?string
+ */
+def unsafe_reason(path: string) {
+  if path.is_empty() {
+    return 'an entry has no name'
+  }
+
+  if path.length() > MAX_PATH {
+    return "'${path}' is longer than ${MAX_PATH} characters"
+  }
+
+  if path.starts_with('/') or path.index_of('\\') >= 0 {
+    return "'${path}' is not a relative path with / between its parts"
+  }
+
+  if is_dict(path.match('/[\\x00-\\x1f<>:"|?*]/')) {
+    return "'${path}' holds a character that is not allowed in a file name everywhere"
+  }
+
+  for part in path.split('/') {
+    if part.is_empty() or part == '.' or part == '..' {
+      return "'${path}' has an empty, '.' or '..' part"
+    }
+
+    if part.ends_with('.') or part.ends_with(' ') {
+      return "'${path}' has a part ending in a dot or a space"
+    }
+
+    var stem = part.lower()
+    var dot = stem.index_of('.')
+
+    if dot >= 0 {
+      stem = stem[0, dot]
+    }
+
+    if _RESERVED.contains(stem) {
+      return "'${path}' uses '${part}', a name Windows reserves"
+    }
+  }
+
+  return nil
+}
+
+# `value` in octal, `width - 1` digits and a NUL, as a tar field.
+def _octal(value: number, width: number) {
+  var digits = ''
+  var rest = value
+
+  if rest == 0 {
+    digits = '0'
+  }
+
+  while rest > 0 {
+    digits = (rest % 8).to_string() + digits
+    rest = rest // 8
+  }
+
+  if digits.length() > width - 1 {
+    raise ArchiveError('${value} does not fit in a ${width}-byte tar field')
+  }
+
+  return digits.lpad(width - 1, '0').to_bytes() + bytes(1)
+}
+
+# `text` as a NUL-padded field `width` bytes wide.
+def _field(text: string, width: number) {
+  var data = text.to_bytes()
+
+  if data.length() > width {
+    raise ArchiveError("'${text}' does not fit in a tar header")
+  }
+
+  return data + bytes(width - data.length())
+}
+
+# The name and prefix fields for `path`: a path over 100 bytes is split
+# at a `/` so the prefix takes the front.
+def _split_name(path: string) {
+  var data = path.to_bytes()
+
+  if data.length() <= 100 {
+    return [path, '']
+  }
+
+  var parts = path.split('/')
+
+  iter var cut = parts.length() - 1; cut > 0; cut-- {
+    var prefix = '/'.join(parts[0, cut])
+    var name = '/'.join(parts[cut,])
+
+    if prefix.to_bytes().length() <= 155 and name.to_bytes().length() <= 100 {
+      return [name, prefix]
+    }
+  }
+
+  raise ArchiveError(
+    "'${path}' cannot be stored: a single part is over 100 bytes",
+  )
+}
+
+# One 512-byte ustar header.
+def _header(path: string, mode: number, size: number, is_dir: bool) {
+  var split = _split_name(path)
+
+  var head = _field(split[0], 100) +
+      _octal(mode, 8) +
+      _octal(0, 8) +
+      _octal(0, 8) +
+      _octal(size, 12) +
+      _octal(0, 12)
+
+  var tail = (is_dir ? '5' : '0').to_bytes() +
+      bytes(100) +
+      'ustar'.to_bytes() +
+      bytes(1) +
+      '00'.to_bytes() +
+      bytes(32) +
+      bytes(32) +
+      _octal(0, 8) +
+      _octal(0, 8) +
+      _field(split[1], 155) +
+      bytes(12)
+
+  # The checksum is taken with its own field read as eight spaces.
+  var blank = head + '        '.to_bytes() + tail
+  var sum = 0
+
+  for byte in blank {
+    sum += byte
+  }
+
+  var checksum = _octal(sum, 7) + ' '.to_bytes()
+
+  return head + checksum + tail
+}
+
+# Zero bytes to fill out a block of `size`.
+def _padding(size: number) {
+  var over = size % _BLOCK
+
+  return over == 0 ? bytes(0) : bytes(_BLOCK - over)
+}
+
+# Refuses a set of files that is too many or too large before any of
+# it is read, naming what takes the room so it can be left out.
+def _check_totals(
+  root: string,
+  files: list,
+  directories: number,
+  limit: number,
+) {
+  var count = files.length() + directories
+
+  if count > MAX_ENTRIES {
+    raise ArchiveError(
+      'the package would hold ${count} files and directories, and holds at most ${MAX_ENTRIES}; ' +
+          'leave some out with exclude in [project]',
+    )
+  }
+
+  var sized = []
+  var total = 0
+
+  for path in files {
+    var full = os.join_paths(root, path)
+
+    if os.is_symlink(full) {
+      raise ArchiveError(
+        "'${path}' is a symbolic link, which a package cannot hold",
+        { entry: path },
+      )
+    }
+
+    var bytes_in = file(full).stats().size
+
+    total += bytes_in
+    sized.append({ path, size: bytes_in })
+  }
+
+  if total <= limit {
+    return
+  }
+
+  sized.sort(@(a, b) => b.size - a.size)
+
+  var largest = sized[0, sized.length().min(3)]
+  var named = largest.map(@(item) => '${item.path} (${item.size} bytes)')
+
+  raise ArchiveError(
+    'the files come to ${total} bytes, more than the ${limit} allowed. The largest ' +
+        'are ${", ".join(named)}. Leave them out with exclude in [project]',
+    { size: total, limit, largest },
+  )
+}
+
+/**
+ * Packs `files` from under `root` into a gzip-compressed tar file at
+ * `destination`.
+ *
+ * The archive is written to a temporary file beside `destination`
+ * first and then renamed, so `destination` never holds a partly
+ * written archive.
+ *
+ * ```zuri
+ * import os
+ * import zuri.package
+ *
+ * var root = os.create_temp_dir('web-tools-')
+ *
+ * file(os.join_paths(root, 'project.toml'), 'w').write('[project]\nname = "web-tools"\n')
+ * file(os.join_paths(root, 'index.zu'), 'w').write('echo "ready"\n')
+ *
+ * var packed = package.pack(
+ *   root,
+ *   ['project.toml', 'index.zu'],
+ *   os.join_paths(root, 'web-tools.tar.gz'),
+ * )
+ *
+ * echo packed.entries   # 2
+ *
+ * os.remove_dir(root, true)
+ * ```
+ *
+ * @param string root
+ * @param list files: Paths relative to `root`, with `/` between their
+ *    parts. List files only. The directories they are in are added as
+ *    needed.
+ * @param string destination
+ * @param ?number limit: The most bytes the files can add up to.
+ *    `MAX_UNPACKED_SIZE` by default, which is the limit for a package.
+ *    An archive that is not a package, such as a bundle, can use a
+ *    higher one.
+ * @returns dict: `{ checksum, size, entries, unpacked_size }`, where
+ *    `size` is the size of the archive itself in bytes.
+ * @throws ArchiveError when a path is not safe, a file is a symbolic
+ *    link, or the files add up to more than `limit`. For the last, the
+ *    error's `size` and `limit` are set, and `largest` lists the three
+ *    largest files as `{ path, size }`.
+ */
+def pack(root: string, files: list, destination: string, limit: ?number) {
+  if limit == nil {
+    limit = MAX_UNPACKED_SIZE
+  }
+
+  var ordered = files.clone()
+
+  ordered.sort()
+
+  var directories = {}
+  var entries = []
+
+  for path in ordered {
+    var reason = unsafe_reason(path)
+
+    if reason != nil {
+      raise ArchiveError(reason, { entry: path })
+    }
+
+    var parts = path.split('/')
+
+    iter var i = 1; i < parts.length(); i++ {
+      var directory = '/'.join(parts[0, i])
+
+      if !directories.contains(directory) {
+        directories.set(directory, true)
+        entries.append({ path: directory, is_dir: true })
+      }
+    }
+
+    entries.append({ path, is_dir: false })
+  }
+
+  _check_totals(root, ordered, directories.length(), limit)
+
+  # Directories first, each ahead of whatever it holds, then files,
+  # each list in name order: the same set of files always lands in the
+  # same order.
+  var sorted_dirs = directories.keys()
+
+  sorted_dirs.sort()
+
+  var encoder = gzip.GzipEncoder()
+  var unpacked = 0
+  var count = 0
+
+  for directory in sorted_dirs {
+    encoder.write(_header(directory + '/', 0c755, 0, true))
+    count++
+  }
+
+  for entry in entries {
+    if entry.is_dir {
+      continue
+    }
+
+    var full = os.join_paths(root, entry.path)
+
+    if os.is_symlink(full) {
+      raise ArchiveError(
+        "'${entry.path}' is a symbolic link, which a package cannot hold",
+        { entry: entry.path },
+      )
+    }
+
+    var data = read_bytes(full)
+    var executable = (file(full).stats().mode & 0c111) != 0
+
+    unpacked += data.length()
+    count++
+
+    # Checked up front already; a file that grew while it was being
+    # read is still caught.
+    if unpacked > limit {
+      raise ArchiveError(
+        '${entry.path} grew while it was packed, past the ${limit} bytes ' +
+            'the files may come to',
+        { entry: entry.path, size: unpacked, limit },
+      )
+    }
+
+    encoder.write(
+      _header(entry.path, executable ? 0c755 : 0c644, data.length(), false),
+    )
+    encoder.write(data)
+    encoder.write(_padding(data.length()))
+  }
+
+  # Two empty blocks end a tar archive.
+  encoder.write(bytes(_BLOCK * 2))
+
+  var compressed = encoder.finish()
+
+  write_atomically(destination, compressed)
+
+  return {
+    checksum: checksum(compressed),
+    size: compressed.length(),
+    entries: count,
+    unpacked_size: unpacked,
+  }
+}
+
+# Pulls whole 512-byte blocks out of a gzip stream, counting every
+# byte against the unpacking limit.
+class _Blocks {
+  @new(data: bytes) {
+    self._decoder = gzip.GzipDecoder(data)
+    self._buffer = bytes(0)
+    self.read = 0
+  }
+
+  _fill(wanted: number) {
+    while self._buffer.length() < wanted {
+      var chunk = self._decoder.read(65536)
+
+      if chunk.length() == 0 {
+        return false
+      }
+
+      self.read += chunk.length()
+
+      if self.read > MAX_UNPACKED_SIZE + _BLOCK * (MAX_ENTRIES + 2) {
+        raise ArchiveError(
+          'the archive unpacks to more than ${MAX_UNPACKED_SIZE} bytes',
+        )
+      }
+
+      self._buffer.extend(chunk)
+    }
+
+    return true
+  }
+
+  take(size: number) {
+    if !self._fill(size) {
+      return nil
+    }
+
+    var part = self._buffer[0, size]
+
+    self._buffer = self._buffer[size,]
+
+    return part
+  }
+}
+
+# The next _size_ bytes of _blocks_, or `nil` when the archive ends
+# first. A stream that can't be inflated raises an `ArchiveError` that
+# names _label_.
+def _take(blocks, size: number, label: string) {
+  catch {
+    return blocks.take(size)
+  } as error {
+    if instance_of(error, ArchiveError) {
+      raise error
+    }
+
+    raise ArchiveError('${label} is damaged: ${error.message}')
+  }
+}
+
+# The text of a NUL-padded field.
+def _text(data: bytes) {
+  var end = data.index_of(0)
+  var used = end < 0 ? data : data[0, end]
+
+  return used.to_string()
+}
+
+# The number an octal field holds.
+def _number(data: bytes) {
+  var text = _text(data).replace('/[\\s]/', '', true)
+
+  if text.is_empty() {
+    return 0
+  }
+
+  if !is_dict(text.match('/^[0-7]+$/')) {
+    raise ArchiveError('the archive has a damaged header')
+  }
+
+  return text.to_number(8)
+}
+
+# Whether a block is all zeros, which is how an archive ends.
+def _is_blank(block: bytes) {
+  for byte in block {
+    if byte != 0 {
+      return false
+    }
+  }
+
+  return true
+}
+
+/**
+ * Reads an archive and checks every entry, without writing anything.
+ *
+ * ```zuri
+ * import os
+ * import zuri.package
+ *
+ * var root = os.create_temp_dir('web-tools-')
+ * var archive = os.join_paths(root, 'web-tools.tar.gz')
+ *
+ * file(os.join_paths(root, 'index.zu'), 'w').write('echo "ready"\n')
+ * package.pack(root, ['index.zu'], archive)
+ *
+ * package.read(archive, @(entry, data) {
+ *   echo '${entry.path}: ${entry.size} bytes'   # index.zu: 13 bytes
+ * })
+ *
+ * os.remove_dir(root, true)
+ * ```
+ *
+ * @param string|bytes source: The path of the archive, or the archive
+ *    itself.
+ * @param ?function each: Called as `each(entry, data)` for each entry,
+ *    where `data` is the file's bytes, or `nil` for a directory. An
+ *    entry is passed on only after it has been checked, but a later
+ *    entry can still make the archive fail.
+ * @returns list[dict]: `{ path, kind, size, mode }` for each entry,
+ *    where `kind` is `'file'` or `'dir'`.
+ * @throws ArchiveError at the first entry that is not safe, or when the
+ *    archive is damaged or over a limit.
+ */
+def read(source, each: ?function) {
+  var opened = _open(source, 'read')
+
+  return _read(opened.data, opened.label, each)
+}
+
+# The bytes of _source_, a path or the bytes themselves, and how errors
+# name it: by the file's name, or as 'the archive'.
+def _open(source, caller: string) {
+  if is_string(source) {
+    return { data: read_bytes(source), label: "'${os.base_name(source)}'" }
+  }
+
+  if !is_bytes(source) {
+    raise TypeError('${caller}() takes the path of an archive or its bytes')
+  }
+
+  return { data: source, label: 'the archive' }
+}
+
+def _read(raw: bytes, label: string, each: ?function) {
+  var blocks
+
+  catch {
+    blocks = _Blocks(raw)
+  } as error {
+    raise ArchiveError('${label} is not a gzip-compressed archive')
+  }
+
+  var entries = []
+  var seen = {}
+  var total = 0
+  var long_name = nil
+
+  while true {
+    var header = _take(blocks, _BLOCK, label)
+
+    if header == nil or _is_blank(header) {
+      break
+    }
+
+    var name = _text(header[0, 100])
+    var mode = _number(header[100, 108])
+    var size = _number(header[124, 136])
+    var type = _text(header[156, 157])
+    var prefix = _text(header[345, 500])
+
+    if size > MAX_UNPACKED_SIZE {
+      raise ArchiveError(
+        'the archive holds an entry larger than ${MAX_UNPACKED_SIZE} bytes',
+      )
+    }
+
+    var body_size = size + _padding(size).length()
+
+    if type == 'L' {
+      var body = _take(blocks, body_size, label)
+
+      if body == nil {
+        raise ArchiveError('the archive ends in the middle of an entry')
+      }
+
+      long_name = _text(body[0, size])
+
+      continue
+    }
+
+    var full = prefix.is_empty() ? name : prefix + '/' + name
+
+    if long_name != nil {
+      full = long_name
+      long_name = nil
+    }
+
+    while full.starts_with('./') {
+      full = full[2,]
+    }
+
+    var is_dir = type == '5'
+
+    if is_dir and full.ends_with('/') {
+      full = full[0, full.length() - 1]
+    }
+
+    if type != '0' and type != '' and !is_dir {
+      raise ArchiveError(
+        "'${full}' is not a plain file or directory, which a package cannot hold",
+        { entry: full },
+      )
+    }
+
+    var reason = unsafe_reason(full)
+
+    if reason != nil {
+      raise ArchiveError(reason, { entry: full })
+    }
+
+    var folded = full.lower()
+
+    if seen.contains(folded) {
+      raise ArchiveError("'${full}' appears in the archive more than once", {
+        entry: full,
+      })
+    }
+
+    seen.set(folded, true)
+
+    if entries.length() >= MAX_ENTRIES {
+      raise ArchiveError('the archive holds more than ${MAX_ENTRIES} entries')
+    }
+
+    total += size
+
+    if total > MAX_UNPACKED_SIZE {
+      raise ArchiveError(
+        'the archive unpacks to more than ${MAX_UNPACKED_SIZE} bytes',
+      )
+    }
+
+    var data = nil
+
+    if body_size > 0 {
+      var body = _take(blocks, body_size, label)
+
+      if body == nil {
+        raise ArchiveError('the archive ends in the middle of an entry')
+      }
+
+      data = body[0, size]
+    }
+
+    if is_dir {
+      data = nil
+    } else if data == nil {
+      data = bytes(0)
+    }
+
+    var entry = { path: full, kind: is_dir ? 'dir' : 'file', size, mode }
+
+    entries.append(entry)
+
+    if each != nil {
+      each(entry, data)
+    }
+  }
+
+  return entries
+}
+
+/**
+ * Unpacks an archive into `destination`, which must not exist yet.
+ *
+ * The whole archive is checked before anything is written. If
+ * unpacking fails after that, `destination` is removed again, so a
+ * failed call leaves nothing behind.
+ *
+ * ```zuri
+ * import os
+ * import zuri.package
+ *
+ * var root = os.create_temp_dir('web-tools-')
+ * var archive = os.join_paths(root, 'web-tools.tar.gz')
+ *
+ * file(os.join_paths(root, 'index.zu'), 'w').write('echo "ready"\n')
+ * package.pack(root, ['index.zu'], archive)
+ * package.extract(archive, os.join_paths(root, 'unpacked'))
+ *
+ * echo file(os.join_paths(root, 'unpacked', 'index.zu')).read()   # echo "ready"
+ *
+ * os.remove_dir(root, true)
+ * ```
+ *
+ * @param string|bytes source: The path of the archive, or the archive
+ *    itself.
+ * @param string destination
+ * @returns list[dict]: The entries, as `read()` returns them.
+ * @throws ArchiveError when `destination` exists, or the archive is not
+ *    safe to unpack.
+ */
+def extract(source, destination: string) {
+  if os.dir_exists(destination) or file(destination).exists() {
+    raise ArchiveError("'${destination}' already exists")
+  }
+
+  var opened = _open(source, 'extract')
+
+  _read(opened.data, opened.label, nil)
+
+  ensure_dir(destination)
+
+  catch {
+    return _read(opened.data, opened.label, @(entry, contents) {
+      var target = os.join_paths(destination, entry.path)
+
+      if entry.kind == 'dir' {
+        ensure_dir(target)
+      } else {
+        ensure_dir(os.dir_name(target))
+
+        var handle = file(target, 'wb')
+
+        handle.write(contents)
+        handle.close()
+
+        if (entry.mode & 0c111) != 0 {
+          file(target).chmod(0c755)
+        }
+      }
+    })
+  } as error {
+    if os.dir_exists(destination) {
+      os.remove_dir(destination, true)
+    }
+
+    raise error
+  }
+}

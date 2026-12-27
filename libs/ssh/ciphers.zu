@@ -1,0 +1,484 @@
+/**
+ * @module ciphers
+ *
+ * Encrypts and authenticates SSH packets with the ciphers and MACs
+ * OpenSSH supports.
+ *
+ * | Cipher | How a packet is protected |
+ * | - | - |
+ * | `chacha20-poly1305@openssh.com` | ChaCha20 with a Poly1305 tag, the length encrypted under a key of its own |
+ * | `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com` | AES-GCM, the length authenticated but not encrypted |
+ * | `aes256-ctr`, `aes192-ctr`, `aes128-ctr` | AES in counter mode, with one of the MACs below |
+ * | `aes256-cbc`, `aes192-cbc`, `aes128-cbc` | AES in CBC mode, with one of the MACs below. Only used when asked for. |
+ *
+ * The MACs `hmac-sha2-256-etm@openssh.com` and
+ * `hmac-sha2-512-etm@openssh.com` authenticate the encrypted packet.
+ * `hmac-sha2-256` and `hmac-sha2-512` authenticate it before encryption,
+ * as RFC 4253 first defined. `hmac-sha1-etm@openssh.com` and `hmac-sha1`
+ * work the same way with SHA-1, and are only used when asked for.
+ *
+ * `CIPHERS` and `MACS` are the defaults, which a connection offers when
+ * it isn't given a list of its own. The CBC ciphers and the SHA-1 MACs
+ * are in `SUPPORTED_CIPHERS` and `SUPPORTED_MACS` only, for servers too
+ * old to offer anything else. OpenSSH stopped offering CBC by default
+ * after an attack that recovers some plaintext from CBC-mode SSH
+ * sessions (CVE-2008-5161).
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ssh module
+
+import crypto
+import struct
+
+import .errors { ProtocolError }
+
+/**
+ * The ciphers, in order of preference.
+ *
+ * @type list
+ */
+var CIPHERS = [
+  'chacha20-poly1305@openssh.com',
+  'aes256-gcm@openssh.com',
+  'aes128-gcm@openssh.com',
+  'aes256-ctr',
+  'aes192-ctr',
+  'aes128-ctr',
+]
+
+/**
+ * Every cipher this module can use: the defaults, then the CBC ciphers
+ * a connection only uses when given them.
+ *
+ * @type list
+ */
+var SUPPORTED_CIPHERS = CIPHERS + ['aes256-cbc', 'aes192-cbc', 'aes128-cbc']
+
+/**
+ * The MACs, in order of preference.
+ *
+ * @type list
+ */
+var MACS = [
+  'hmac-sha2-256-etm@openssh.com',
+  'hmac-sha2-512-etm@openssh.com',
+  'hmac-sha2-256',
+  'hmac-sha2-512',
+]
+
+/**
+ * Every MAC this module can use: the defaults, then the SHA-1 MACs a
+ * connection only uses when given them.
+ *
+ * @type list
+ */
+var SUPPORTED_MACS = MACS + ['hmac-sha1-etm@openssh.com', 'hmac-sha1']
+
+# The longest packet accepted, as OpenSSH allows.
+var MAX_PACKET = 262144
+
+var _KEY_SIZES = {
+  'chacha20-poly1305@openssh.com': 64,
+  'aes256-gcm@openssh.com': 32,
+  'aes128-gcm@openssh.com': 16,
+  'aes256-ctr': 32,
+  'aes192-ctr': 24,
+  'aes128-ctr': 16,
+  'aes256-cbc': 32,
+  'aes192-cbc': 24,
+  'aes128-cbc': 16,
+  'none': 0,
+}
+
+var _MACS = {
+  'hmac-sha2-256-etm@openssh.com': {
+    hash: 'sha256',
+    size: 32,
+    key: 32,
+    etm: true,
+  },
+  'hmac-sha2-512-etm@openssh.com': {
+    hash: 'sha512',
+    size: 64,
+    key: 64,
+    etm: true,
+  },
+  'hmac-sha2-256': { hash: 'sha256', size: 32, key: 32, etm: false },
+  'hmac-sha2-512': { hash: 'sha512', size: 64, key: 64, etm: false },
+  'hmac-sha1-etm@openssh.com': { hash: 'sha1', size: 20, key: 20, etm: true },
+  'hmac-sha1': { hash: 'sha1', size: 20, key: 20, etm: false },
+}
+
+/**
+ * Whether a cipher authenticates on its own, so no MAC is negotiated
+ * for it.
+ *
+ * @param string name
+ * @returns bool
+ */
+def is_aead(name: string) {
+  return name == 'chacha20-poly1305@openssh.com' or
+      name.ends_with('-gcm@openssh.com')
+}
+
+/**
+ * The key, IV and MAC key sizes a cipher and MAC need.
+ *
+ * @param string cipher
+ * @param ?string mac
+ * @returns dict `key`, `iv` and `mac`, in bytes.
+ */
+def sizes(cipher: string, mac: ?string) {
+  var iv = cipher.ends_with('-ctr') or cipher.ends_with('-cbc')
+      ? 16
+      : cipher.ends_with('-gcm@openssh.com')
+      ? 12
+      : 0
+
+  return {
+    key: _KEY_SIZES[cipher],
+    iv,
+    mac: mac == nil or is_aead(cipher) ? 0 : _MACS[mac].key,
+  }
+}
+
+def _uint32(value: number) {
+  return struct.pack('N', value)
+}
+
+def _sequence(sequence: number) {
+  return struct.pack('J', sequence)
+}
+
+/**
+ * One direction of a connection's packet protection.
+ *
+ * `seal()` turns a payload into a packet to send. Reading takes two
+ * steps, because a packet's length is only known once its first bytes
+ * are open: `header_size()` bytes go to `packet_length()`, and then the
+ * whole packet, those bytes included, goes to `open()`.
+ *
+ * @printable
+ */
+class PacketCipher {
+
+  /**
+   * @param string name: a cipher from `SUPPORTED_CIPHERS`, or `none`.
+   * @param ?string mac: a MAC from `SUPPORTED_MACS`, unless the cipher
+   *    has its own.
+   * @param bytes key
+   * @param bytes iv
+   * @param bytes mac_key
+   */
+  @new(name: string, mac: ?string, key: bytes, iv: bytes, mac_key: bytes) {
+    self.name = name
+    self.mac = is_aead(name) ? nil : mac
+    self._key = key
+    self._iv = iv
+    self._mac_key = mac_key
+    self._mac = self.mac == nil ? nil : _MACS[self.mac]
+    self._ctr = name.ends_with('-ctr') ? crypto.aes_ctr.cipher(key, iv) : nil
+    self._cbc = name.ends_with('-cbc')
+    self._first = nil
+
+    if name.ends_with('-gcm@openssh.com') {
+      # The counter is 64 bits, more than a number holds exactly, so it
+      # is kept as the bytes it is sent as.
+      self._nonce = iv.clone()
+    }
+  }
+
+  /**
+   * The cipher's block size, which padding rounds up to.
+   *
+   * @returns number
+   */
+  block_size() {
+    return self.name == 'none' or self.name.starts_with('chacha20') ? 8 : 16
+  }
+
+  # Whether this is AES in CTR or CBC mode, which take a separate MAC.
+  _blocks() {
+    return self._ctr != nil or self._cbc
+  }
+
+  # Encrypts the next part of the stream. CTR carries its counter on, and
+  # CBC chains each packet from the last block of the one before.
+  _encrypt(data: bytes) {
+    if self._ctr != nil {
+      return self._ctr.apply(data)
+    }
+
+    var sealed = crypto.aes_cbc.encrypt(self._key, self._iv, data, false)
+
+    self._iv = sealed[sealed.length() - 16, sealed.length()]
+
+    return sealed
+  }
+
+  _decrypt(data: bytes) {
+    if self._ctr != nil {
+      return self._ctr.apply(data)
+    }
+
+    var plain = crypto.aes_cbc.decrypt(self._key, self._iv, data, false)
+
+    self._iv = data[data.length() - 16, data.length()]
+
+    return plain
+  }
+
+  # Whether the length goes out ahead of the encrypted part, counted
+  # outside the padding.
+  _length_apart() {
+    return self.name != 'none' and (is_aead(self.name) or self._mac.etm)
+  }
+
+  /**
+   * How many bytes have to arrive before the length can be read.
+   *
+   * @returns number
+   */
+  header_size() {
+    return self._blocks() and !self._mac.etm ? 16 : 4
+  }
+
+  /**
+   * The bytes after the packet's own length: the tag or MAC.
+   *
+   * @returns number
+   */
+  tag_size() {
+    if self.name == 'none' {
+      return 0
+    }
+
+    if is_aead(self.name) {
+      return 16
+    }
+
+    return self._mac.size
+  }
+
+  /**
+   * Reads the packet length out of the first bytes of a packet.
+   *
+   * @param number sequence
+   * @param bytes header: `header_size()` bytes.
+   * @returns number the bytes still to read: the rest of the packet and
+   *    its tag.
+   * @throws ProtocolError if the length is impossible.
+   */
+  packet_length(sequence: number, header: bytes) {
+    var plain = header
+
+    if self.name.starts_with('chacha20') {
+      plain = crypto.chacha20.stream(
+        self._key[32, 64],
+        _sequence(sequence),
+        header,
+        0,
+      )
+    } else if self._blocks() and !self._mac.etm {
+      plain = self._decrypt(header)
+      self._first = plain
+    }
+
+    var length = struct.unpack('N:v', plain, 0).v
+    var aligned = self._length_apart() ? length : length + 4
+
+    if length < 5 or length > MAX_PACKET or aligned % self.block_size() != 0 {
+      raise ProtocolError('a packet of impossible length ${length}', 2)
+    }
+
+    return length + 4 - header.length() + self.tag_size()
+  }
+
+  /**
+   * Checks and decrypts a whole packet, and returns its payload.
+   *
+   * @param number sequence
+   * @param bytes packet: the header bytes and everything after them.
+   * @returns bytes
+   * @throws ProtocolError if the tag or MAC does not match.
+   */
+  open(sequence: number, packet: bytes) {
+    var tag_size = self.tag_size()
+    var body = packet[0, packet.length() - tag_size]
+    var tag = packet[packet.length() - tag_size, packet.length()]
+    var plain = nil
+
+    if self.name == 'none' {
+      plain = body[4, body.length()]
+    } else if self.name.starts_with('chacha20') {
+      var nonce = _sequence(sequence)
+      var poly_key = crypto.chacha20.stream(
+        self._key[0, 32],
+        nonce,
+        bytes(32),
+        0,
+      )
+
+      if !crypto.secure_equals(crypto.poly1305(poly_key, body), tag) {
+        raise ProtocolError('a packet failed its authentication check', 5)
+      }
+
+      plain = crypto.chacha20.stream(
+        self._key[0, 32],
+        nonce,
+        body[4, body.length()],
+        1,
+      )
+    } else if is_aead(self.name) {
+      catch {
+        plain = crypto.aes_gcm.decrypt(
+          self._key,
+          self._next_iv(),
+          body[4, body.length()] + tag,
+          body[0, 4],
+        )
+      } as error {
+        raise ProtocolError('a packet failed its authentication check', 5)
+      }
+    } else if self._mac.etm {
+      var expected = crypto.hmac(
+        self._mac.hash,
+        self._mac_key,
+        _sequence(sequence)[4, 8] + body,
+      )
+
+      if !crypto.secure_equals(expected, tag) {
+        raise ProtocolError('a packet failed its authentication check', 5)
+      }
+
+      plain = self._decrypt(body[4, body.length()])
+    } else {
+      var rest = body.length() > 16
+          ? self._decrypt(body[16, body.length()])
+          : bytes(0)
+      var whole = self._first + rest
+      var expected = crypto.hmac(
+        self._mac.hash,
+        self._mac_key,
+        _sequence(sequence)[4, 8] + whole,
+      )
+
+      if !crypto.secure_equals(expected, tag) {
+        raise ProtocolError('a packet failed its authentication check', 5)
+      }
+
+      plain = whole[4, whole.length()]
+    }
+
+    var padding = plain[0]
+
+    if padding < 4 or padding + 1 > plain.length() {
+      raise ProtocolError('a packet with impossible padding', 2)
+    }
+
+    return plain[1, plain.length() - padding]
+  }
+
+  /**
+   * Turns a payload into a packet, ready to send.
+   *
+   * @param number sequence
+   * @param bytes payload
+   * @returns bytes
+   */
+  seal(sequence: number, payload: bytes) {
+    var block = self.block_size()
+    var counted = self._length_apart()
+        ? 1 + payload.length()
+        : 5 + payload.length()
+    var padding = block - counted % block
+
+    if padding < 4 {
+      padding += block
+    }
+
+    var plain = bytes([padding])
+
+    plain.extend(payload)
+    plain.extend(crypto.random_bytes(padding))
+
+    var length = _uint32(plain.length())
+
+    if self.name == 'none' {
+      return length + plain
+    }
+
+    if self.name.starts_with('chacha20') {
+      var nonce = _sequence(sequence)
+      var header = crypto.chacha20.stream(self._key[32, 64], nonce, length, 0)
+      var body = header +
+          crypto.chacha20.stream(self._key[0, 32], nonce, plain, 1)
+      var poly_key = crypto.chacha20.stream(
+        self._key[0, 32],
+        nonce,
+        bytes(32),
+        0,
+      )
+
+      body.extend(crypto.poly1305(poly_key, body))
+
+      return body
+    }
+
+    if is_aead(self.name) {
+      return length +
+          crypto.aes_gcm.encrypt(self._key, self._next_iv(), plain, length)
+    }
+
+    var counter = _sequence(sequence)[4, 8]
+
+    if self._mac.etm {
+      var sealed = length + self._encrypt(plain)
+
+      sealed.extend(
+        crypto.hmac(self._mac.hash, self._mac_key, counter + sealed),
+      )
+
+      return sealed
+    }
+
+    var whole = length + plain
+    var mac = crypto.hmac(self._mac.hash, self._mac_key, counter + whole)
+    var out = self._encrypt(whole)
+
+    out.extend(mac)
+
+    return out
+  }
+
+  # AES-GCM's nonce is a fixed field and a counter that goes up by one
+  # for each packet, as RFC 5647 sets out.
+  _next_iv() {
+    var iv = self._nonce.clone()
+    var at = 11
+
+    while at >= 4 {
+      var digit = self._nonce[at] + 1
+
+      if digit < 256 {
+        self._nonce[at] = digit
+        break
+      }
+
+      self._nonce[at] = 0
+      at--
+    }
+
+    return iv
+  }
+
+  to_string() {
+    return '<PacketCipher ${self.name}${self.mac ? ' ' + self.mac : ''}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

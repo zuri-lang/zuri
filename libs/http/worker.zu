@@ -10,6 +10,10 @@
  * through a relay isolate. `HttpServer` uses this when it's
  * configured with more than one worker.
  *
+ * Requests for a route registered with `HttpServer.transfer()` are
+ * served by isolates of their own, one at a time each. See
+ * `http.transfer`.
+ *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
@@ -19,9 +23,12 @@ import ._relay { relay_main }
 import .errors { HttpError }
 import .loop { ConnectionLoop }
 import .server { HttpServer }
+import .transfer
 
 import isolate
+import _isolate
 import net
+import net.proxy_protocol { Networks }
 import os
 
 # How long a worker waits for one of its own connections to become
@@ -41,27 +48,20 @@ var _MAX_PER_WORKER = 256
 # is not the only thing that can ever run in its own process.
 var _POOL_HEADROOM = 2
 
-/**
- * The loop that each worker isolate runs. It builds its own server
- * using `setup`, and then serves whatever connections the acceptor
- * passes to it.
- *
- * This is in a module because it uses imported modules of its own
- * (`HttpServer` and `net`). A module can't be passed to an isolate, but
- * a function in a module is looked up by name inside the isolate, and
- * its imports are resolved again there.
- *
- * @param Channel connections: accepted sockets arrive here, and the
- *    channel closes once no more connections will be accepted
- * @param Channel halt: closed when the server is stopped, at which
- *    point every connection is closed
- * @param function(1) setup: called once with this worker's server
- * @param dict options
- * @param Channel relay: where this worker's `publish()` sends
- * @param Channel inbox: what the relay passes on to this worker
- * @param Channel ready: told once `setup` has run
- */
-def worker_main(connections, halt, setup, options, relay, inbox, ready) {
+# How many transfers can run at once, unless the `transfers` option sets
+# another number.
+var _TRANSFERS = 16
+
+# How long an isolate added for a burst of transfers stays with nothing
+# to do, in seconds.
+var _TRANSFER_IDLE = 60
+
+# How long transfers get to finish once the server has been stopped, in
+# seconds.
+var _TRANSFER_GRACE = 30
+
+# Sets up one isolate's server.
+def _build(setup, options, halt, relay, inbox) {
   var instance = HttpServer(
     options.get('port', 8000),
     options.get('host', '127.0.0.1'),
@@ -88,12 +88,60 @@ def worker_main(connections, halt, setup, options, relay, inbox, ready) {
   instance.relay_through(relay, inbox)
   setup(instance)
 
+  return instance
+}
+
+/**
+ * The loop that each worker isolate runs. It builds its own server
+ * using `setup`, and then serves whatever connections the acceptor
+ * passes to it.
+ *
+ * This is in a module because it uses imported modules of its own
+ * (`HttpServer` and `net`). A module cannot be passed to an isolate, but
+ * a function in a module is looked up by name inside the isolate, and
+ * its imports are resolved again there.
+ *
+ * @param Channel connections: accepted sockets arrive here, and so do
+ *    the parcels of connections whose transfer is over. The channel
+ *    closes once there will not be any more.
+ * @param Channel halt: closed when the server is stopped, at which
+ *    point every connection is closed
+ * @param function(1) setup: called once with this worker's server
+ * @param dict options
+ * @param Channel relay: where this worker's `publish()` sends
+ * @param Channel inbox: what the relay passes on to this worker
+ * @param Channel ready: gets a message once `setup` has run, saying
+ *    whether there are any routes for transfers
+ * @param Channel transfers: where connections go for a transfer
+ * @param Channel places: holds a message for each transfer that's running
+ *    or waiting
+ * @param number transfer_limit: how many of those there can be, or `0` to
+ *    serve them here
+ */
+def worker_main(
+  connections,
+  halt,
+  setup,
+  options,
+  relay,
+  inbox,
+  ready,
+  transfers,
+  places,
+  transfer_limit,
+) {
+  var instance = _build(setup, options, halt, relay, inbox)
+
+  if transfer_limit > 0 {
+    instance.send_transfers_to(transfers, places, transfer_limit)
+  }
+
   var loop = ConnectionLoop(
     instance,
     options.get('max_connections_per_worker', _MAX_PER_WORKER),
   )
 
-  ready.send(true)
+  ready.send(instance.has_transfers())
 
   while !halt.is_closed() {
     var taken = _admit_waiting(loop, connections)
@@ -111,7 +159,7 @@ def worker_main(connections, halt, setup, options, relay, inbox, ready) {
           break
         }
 
-        loop.take(client)
+        _take(loop, client)
       }
 
       continue
@@ -122,6 +170,154 @@ def worker_main(connections, halt, setup, options, relay, inbox, ready) {
 
   loop.finish()
   _close_waiting(connections)
+}
+
+# Takes on a new connection, or one that has been away for a transfer.
+def _take(loop, client) {
+  if is_dict(client) {
+    loop.take_back(client)
+  } else {
+    loop.take(client)
+  }
+}
+
+/**
+ * What each transfer isolate runs. It serves one connection at a time,
+ * and nothing else meanwhile.
+ *
+ * @param Channel transfers: parcels arrive here, and the channel closes
+ *    once there will not be any more
+ * @param Channel connections: where a connection goes when its transfer
+ *    is over
+ * @param Channel places: one message is taken from it for each transfer
+ *    that ends
+ * @param Channel halt: closed when the server is stopped
+ * @param function(1) setup: called once with this isolate's server
+ * @param dict options
+ * @param Channel relay: where this isolate's `publish()` sends
+ * @param Channel started: gets a message once `setup` has run, saying
+ *    whether it succeeded
+ * @param ?number patience: how many seconds to wait for a transfer before
+ *    ending, or `nil` to stay
+ */
+def transfer_main(
+  transfers,
+  connections,
+  places,
+  halt,
+  setup,
+  options,
+  relay,
+  started,
+  patience,
+) {
+  var instance
+
+  catch {
+    instance = _build(setup, options, halt, relay, nil)
+    instance.send_back_to(connections, places)
+  } as error
+
+  started.send(error == nil)
+
+  if error != nil {
+    raise error
+  }
+
+  while true {
+    var parcel
+
+    catch {
+      parcel = transfers.recv(patience)
+    } as _nothing_to_do
+
+    if parcel == nil {
+      break
+    }
+
+    instance.carry(parcel)
+  }
+}
+
+# The transfer isolates of one server. More are added while transfers are
+# waiting, up to the limit.
+class _Transfers {
+  var limit
+  var channel
+  var _spawn
+  var _started
+  var _tasks = []
+  var _starting = 0
+
+  @new(limit, channel, started, spawn) {
+    self.limit = limit
+    self.channel = channel
+    self._started = started
+    self._spawn = spawn
+    self._tasks = []
+  }
+
+  # Adds one for each transfer waiting that none is on its way for.
+  grow() {
+    while self._starting > 0 and self._started.try_recv() != nil {
+      self._starting--
+    }
+
+    var wanted = self.channel.length() - self._starting
+
+    if wanted <= 0 {
+      return
+    }
+
+    self._tasks = self._tasks.filter(@(task) => !task.is_done())
+
+    while wanted > 0 and self._tasks.length() < self.limit {
+      self._add(_TRANSFER_IDLE)
+      wanted--
+    }
+  }
+
+  # Starts the one that's always there, and waits until it has run
+  # `setup`, whose error is raised here if it has one.
+  start() {
+    var first = self._add(nil)
+
+    var went_well = self._started.recv()
+
+    self._starting--
+
+    if !went_well {
+      first.join()
+    }
+  }
+
+  _add(patience) {
+    var spawn = self._spawn
+    var task = spawn(patience)
+
+    self._tasks.append(task)
+    self._starting++
+
+    return task
+  }
+
+  # Lets what's running and waiting finish, for `patience` seconds in all
+  # if that's given.
+  finish(patience) {
+    var give_up_at = time() + (patience == nil ? 0 : patience)
+
+    self.channel.close()
+
+    for task in self._tasks {
+      catch {
+        if patience == nil {
+          task.join()
+        } else {
+          task.join((give_up_at - time()).max(0))
+        }
+      }
+    }
+  }
 }
 
 # Waits for the next accepted socket, delivering whatever is published
@@ -161,12 +357,18 @@ var _START_INTERVAL = 0.01
 # Waits until every worker in `pool` has run `setup`. A worker whose
 # `setup` raised an error has finished with it, and `try_join()` raises
 # it here, with the worker's own stack trace.
+#
+# Returns whether they have any routes for transfers.
 def _await_workers(pool, ready) {
   var started = 0
+  var has_transfers = false
 
   while started < pool.length() {
-    if ready.try_recv() != nil {
+    var told = ready.try_recv()
+
+    if told != nil {
       started++
+      has_transfers = told
       continue
     }
 
@@ -178,6 +380,8 @@ def _await_workers(pool, ready) {
 
     os.sleep(_START_INTERVAL)
   }
+
+  return has_transfers
 }
 
 # Closes every socket still waiting in `connections`, which no worker
@@ -186,8 +390,12 @@ def _close_waiting(connections) {
   var left = connections.try_recv()
 
   while left != nil {
-    catch {
-      left.close()
+    if is_dict(left) {
+      transfer.discard(left)
+    } else {
+      catch {
+        left.close()
+      }
     }
 
     left = connections.try_recv()
@@ -212,7 +420,7 @@ def _admit_waiting(loop, connections) {
       break
     }
 
-    loop.take(client)
+    _take(loop, client)
     taken++
   }
 
@@ -229,8 +437,9 @@ def _admit_waiting(loop, connections) {
  * routes by calling `setup`.
  *
  * @note Each worker uses a thread from the isolate pool for as long as
- *    the server runs, and so does one more isolate, which passes what
- *    `HttpServer.publish()` sends on to every worker. If `serve()` is
+ *    the server runs. With more than one worker, so does the isolate that
+ *    passes what `HttpServer.publish()` sends on to every worker, and so
+ *    does `serve()` itself when it's called in an isolate. If `serve()` is
  *    the first thing in the process to use an isolate, it sizes the
  *    pool accordingly. Otherwise, the pool's size is already fixed,
  *    because something else has already spawned an isolate, so
@@ -244,6 +453,19 @@ def _admit_waiting(loop, connections) {
  * unlimited queue, a server under load would accept connections faster
  * than it could serve them and then answer all of them late, instead of
  * letting the kernel's own listen backlog apply backpressure.
+ *
+ * `transfers` is how many requests for routes registered with
+ * `HttpServer.transfer()` can run at once, each in an isolate of its own
+ * beside the workers. `setup` runs in those isolates too. One is there
+ * from the start if there are any such routes, others are added when
+ * transfers are waiting, and those stop again after a minute without a
+ * transfer. `max_waiting_transfers` is how many more can wait their turn.
+ * Any past that get the response that the handler set with
+ * `HttpServer.busy()` writes. With `transfers`
+ * set to `0`, they run on the workers, where each one holds up the other
+ * connections of its worker. Without the option, there are at most as many
+ * as the pool has threads to spare when the server starts, which can be
+ * none.
  *
  * The socket is bound first, so a port that's already in use fails at
  * once. Connections aren't accepted until every worker has run `setup`,
@@ -272,7 +494,8 @@ def _admit_waiting(loop, connections) {
  * Stopping the server, either with that function or by calling
  * `close()` on the server a worker was given, stops it from accepting
  * connections. Each worker then closes its connections, after giving
- * any queued data a chance to be sent, and `serve()` returns. Reaching
+ * any queued data a chance to be sent, and `serve()` returns. Transfers
+ * that are running or waiting get up to 30 seconds to finish. Reaching
  * `max_connections` also stops the server from accepting connections,
  * but the connections already accepted are served until each one
  * closes, and `serve()` returns after the last one.
@@ -280,9 +503,13 @@ def _admit_waiting(loop, connections) {
  * @param function(1) setup
  * @param ?dict options: `port`, `host`, `workers`, `backlog`,
  *    `on_ready`, `max_connections` (stop after serving that many),
- *    `cert_chain`, `private_key`, and any `HttpServer` field to apply
- *    to every worker
+ *    `transfers` (16 by default), `max_waiting_transfers` (as many as
+ *    `transfers` by default), `cert_chain`, `private_key`, and any
+ *    `HttpServer` field to apply to every worker, such as
+ *    `proxy_protocol`
  * @throws HttpError if the socket can't be bound
+ * @throws ValueError if `proxy_protocol` lists something that is not an
+ *    address or a range
  * @throws IsolateError if `setup` raises an error in a worker, with the
  *    worker's own stack trace
  */
@@ -305,6 +532,24 @@ def serve(setup, options: ?dict) {
   settings['host'] = host
   settings['port'] = port
 
+  var asked = settings.get('transfers', nil)
+  var most = asked == nil ? _TRANSFERS : asked
+
+  if !is_int(most) or most < 0 {
+    raise ValueError('transfers must be a whole number from 0: ${most}')
+  }
+
+  var queued = settings.get('max_waiting_transfers', most.max(1))
+
+  if !is_int(queued) or queued < 1 {
+    raise ValueError(
+      'max_waiting_transfers must be a whole number from 1: ${queued}',
+    )
+  }
+
+  # Each worker reads the list again, so a mistake in it shows here.
+  Networks(settings.get('proxy_protocol', []))
+
   var listener = net.TcpStream()
 
   catch {
@@ -326,7 +571,8 @@ def serve(setup, options: ?dict) {
 
   # Each worker occupies an isolate pool thread for the whole life of
   # the server: `worker_main` blocks on the channel and never returns.
-  # So does the relay that passes published messages between them.
+  # So does the relay that passes published messages between several
+  # workers, and so does this function in an isolate of its own.
   # The pool is a fixed number of threads, so a server sized to the
   # machine's cores claims every one of them, and anything else the
   # application later spawns is queued behind tasks that never finish.
@@ -336,33 +582,70 @@ def serve(setup, options: ?dict) {
   # effect when `serve()` is the first thing to touch it - the usual
   # case for a server process. When it is not, the check below turns
   # what would have been a hang into something that says so.
-  var threads = workers + 1
+  var is_relayed = workers > 1
+  var own = _isolate.is_isolate() ? 1 : 0
+  var threads = workers + (is_relayed ? 1 : 0) + own
 
   catch {
-    isolate.configure(threads + _POOL_HEADROOM)
+    isolate.configure(threads + most + _POOL_HEADROOM)
   }
 
   var available = isolate.pool_size()
 
   if available < threads {
     raise HttpError(
-      'cannot run ${workers} workers: with the relay between them they need ' +
-          '${threads} isolate pool threads, and the pool has only ${available}. ' +
+      'cannot run ${workers} workers: the server needs ${threads} isolate ' +
+          'pool threads in all, and the pool has only ${available}. ' +
           'Call isolate.configure(${threads + _POOL_HEADROOM}) before anything ' +
           'else uses an isolate, or ask for fewer workers.',
     )
   }
 
+  # In a pool someone else has sized, transfers make do with what's left,
+  # unless they asked for a number. With nothing left, the workers serve
+  # them. What else is running or waiting in the pool may never end.
+  var others = (isolate.active_count() + isolate.queued_count() - own).max(0)
+
+  if asked == nil {
+    most = most.min(available - threads - others).max(0)
+  } else if threads + most > available {
+    raise HttpError(
+      'cannot run ${most} transfers beside ${workers} workers: together ' +
+          'they need ${threads + most} isolate pool threads, and the pool ' +
+          'has only ${available}. Call isolate.configure(${threads + most + _POOL_HEADROOM}) ' +
+          'before anything else uses an isolate, or ask for fewer.',
+    )
+  }
+
   var connections = isolate.channel(backlog)
   var halt = isolate.channel()
-  var relay = isolate.channel()
   var ready = isolate.channel()
+  var started = isolate.channel()
+  var away = isolate.channel()
+  var places = isolate.channel()
   var inboxes = []
-  var pool = []
 
   iter var i = 0; i < workers; i++ {
     inboxes.append(isolate.channel())
   }
+
+  # What a single worker publishes only has to reach its own inbox.
+  var relay = is_relayed ? isolate.channel() : inboxes[0]
+  var transfers = _Transfers(most, away, started, @(patience) {
+    return isolate.spawn(
+      transfer_main,
+      away,
+      connections,
+      places,
+      halt,
+      setup,
+      settings,
+      relay,
+      started,
+      patience,
+    )
+  })
+  var pool = []
 
   iter var i = 0; i < workers; i++ {
     pool.append(
@@ -375,19 +658,41 @@ def serve(setup, options: ?dict) {
         relay,
         inboxes[i],
         ready,
+        away,
+        places,
+        most > 0 ? most + queued : 0,
       ),
     )
   }
 
   # Started after the workers, so it never stands in their way while
   # they start up.
-  var relaying = isolate.spawn(relay_main, relay, inboxes)
+  var relaying = is_relayed ? isolate.spawn(relay_main, relay, inboxes) : nil
+
+  # Ends the relay, once nothing more will be published.
+  var stop_relay = @() {
+    relay.close()
+
+    if relaying != nil {
+      catch {
+        relaying.join()
+      }
+    }
+  }
 
   # Nothing is accepted, and `on_ready` isn't called, until every worker
   # has run `setup`. Connections that arrive in the meantime wait in the
   # listen backlog, and are then shared out among all the workers.
+  var has_transfers = false
+
   catch {
-    _await_workers(pool, ready)
+    has_transfers = _await_workers(pool, ready) and most > 0
+
+    # The first is there from the start, so nobody has to wait for `setup`
+    # to run again.
+    if has_transfers {
+      transfers.start()
+    }
   } as failure
 
   if failure {
@@ -400,11 +705,7 @@ def serve(setup, options: ?dict) {
       }
     }
 
-    relay.close()
-
-    catch {
-      relaying.join()
-    }
+    stop_relay()
 
     catch {
       listener.close()
@@ -432,6 +733,10 @@ def serve(setup, options: ?dict) {
     # A worker's `close()` closes `halt` from that worker's isolate,
     # which this sees within one accept interval.
     while running[0] and !halt.is_closed() {
+      if has_transfers {
+        transfers.grow()
+      }
+
       var client = acceptor.next()
 
       # Nothing arrived within the interval. Round again, which is
@@ -457,14 +762,13 @@ def serve(setup, options: ?dict) {
     }
   }
 
+  # No worker is left to send another, so what there is can finish. A
+  # server that was stopped doesn't wait for long.
+  transfers.finish(halt.is_closed() ? _TRANSFER_GRACE : nil)
+
   _close_waiting(connections)
 
-  # Every worker has finished, so nothing more will be published.
-  relay.close()
-
-  catch {
-    relaying.join()
-  }
+  stop_relay()
 
   catch {
     listener.close()

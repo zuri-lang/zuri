@@ -599,6 +599,71 @@ same(
 )
 ok('transforms, renderers, highlighting and helpers')
 
+# ---------------------------------------------------------------------------
+# Repeated headings and email addresses
+# ---------------------------------------------------------------------------
+
+same(
+  markdown.render('# a\n# a-1\n# a\n# a-1\n# a', { heading_ids: true }),
+  '<h1 id="a">a</h1>\n<h1 id="a-1">a-1</h1>\n<h1 id="a-2">a</h1>\n' +
+      '<h1 id="a-1-1">a-1</h1>\n<h1 id="a-3">a</h1>\n',
+  'a repeated heading gets the next number that is free',
+)
+same(
+  markdown.render('a@b.c@d.e a@b.c'),
+  '<p>a@<a href="mailto:b.c@d.e">b.c@d.e</a> <a href="mailto:a@b.c">a@b.c</a></p>\n',
+  'an address with two @ signs links the part after the first one',
+)
+
+# How many times as long 8 times the text takes: about 8, or 64 when the time
+# grows with the square of the length. The shortest of three runs counts, so
+# that neither compiling nor a busy machine does.
+def growth(text, options) {
+  var shortest = @(source) {
+    var least = nil
+
+    for i in 0..3 {
+      var began = time()
+
+      markdown.render(source, options)
+
+      var spent = time() - began
+
+      least = least == nil ? spent : least.min(spent)
+    }
+
+    return least
+  }
+  var once = shortest(text)
+
+  return shortest(text * 8) / once
+}
+
+assert growth('# a\n' * 1000, { heading_ids: true }) < 30,
+    'repeated headings do not take quadratic time'
+assert growth('a@' * 1000, nil) < 30, '@ signs do not take quadratic time'
+ok('repeated headings and email addresses')
+
+# ---------------------------------------------------------------------------
+# Lists in lists on one line
+# ---------------------------------------------------------------------------
+
+same(
+  markdown.render('- - * * *'),
+  '<ul>\n<li>\n<ul>\n<li>\n<hr />\n</li>\n</ul>\n</li>\n</ul>\n',
+  'a thematic break can follow markers of another kind',
+)
+same(
+  markdown.render('- - a\n- - -'),
+  '<ul>\n<li>\n<ul>\n<li>a</li>\n</ul>\n</li>\n</ul>\n<hr />\n',
+  'each line is searched for a thematic break of its own',
+)
+began = time()
+markdown.parse('- ' * 5000 + 'a')
+
+assert time() - began < 10, 'nested lists do not take quadratic time'
+ok('lists in lists on one line')
+
 echo ''
 echo '═══════════════════════════════════════════════════════'
 echo '  All ${_passed} markdown checks passed.'

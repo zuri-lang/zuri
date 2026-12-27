@@ -1,0 +1,5 @@
+resumed: [false, true, false]
+sni localhost: served
+sni unknown name refused: true
+urgent sent: 1
+urgent inline: AB!CD

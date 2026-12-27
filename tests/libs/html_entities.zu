@@ -192,6 +192,10 @@ assert html.escape_attribute('a<b>c') == 'a<b>c',
     'escape_attribute() must leave angle brackets alone inside a quoted value'
 assert html.escape_attribute('a b') == 'a&nbsp;b',
     'escape_attribute() must escape a no-break space'
+assert html.escape_text('a\u00A0<b', true) == 'a\u00A0&lt;b',
+    'escape_text() must keep a no-break space when asked to'
+assert html.escape_text('&lt; $1 \\1') == '&amp;lt; $1 \\1',
+    'escape_text() must escape each character once and keep the rest'
 ok('escape_text() and escape_attribute() follow the serialization algorithm')
 
 echo ''

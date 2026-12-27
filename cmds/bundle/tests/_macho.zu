@@ -8,9 +8,10 @@ var STRINGS = '\0_main\0__mh_execute_header\0dyld_stub\0'
 
 # A thin 64-bit executable: __TEXT with one section starting at
 # `first_section`, then __LINKEDIT holding a string table and, when
-# `signed`, a stand-in for the linker's signature.
-def executable(signed: bool, first_section: number) {
-  var commands = 152 + 72 + 24 + (signed ? 16 : 0)
+# `signed`, a stand-in for the linker's signature. It is linked with
+# `uuid` when one is given.
+def executable(signed: bool, first_section: number, uuid: ?bytes) {
+  var commands = 152 + 72 + 24 + (uuid != nil ? 24 : 0) + (signed ? 16 : 0)
   var strings_at = TEXT_SIZE
   var strings_end = strings_at + STRINGS.length()
   var signature_at = ((strings_end + 15) / 16).floor() * 16
@@ -18,7 +19,7 @@ def executable(signed: bool, first_section: number) {
 
   var data = bytes(end)
 
-  var count = signed ? 4 : 3
+  var count = 3 + (uuid != nil ? 1 : 0) + (signed ? 1 : 0)
 
   struct.pack_into(
     'VVVVVVVV',
@@ -98,6 +99,16 @@ def executable(signed: bool, first_section: number) {
   )
   at += 24
 
+  if uuid != nil {
+    struct.pack_into('VV', data, at, 0x1b, 24)
+
+    iter var i = 0; i < 16; i++ {
+      data[at + 8 + i] = uuid[i]
+    }
+
+    at += 24
+  }
+
   if signed {
     struct.pack_into('VVVV', data, at, 0x1d, 16, signature_at, 64)
   }
@@ -156,6 +167,9 @@ def commands(data: bytes) {
           'signature',
           struct.unpack('V:dataoff/V:datasize', data, at + 8),
         )
+      }
+      when 0x1b {
+        found.set('uuid', data[at + 8, at + 24])
       }
     }
 

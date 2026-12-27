@@ -3,28 +3,28 @@
  * account and the packages it owns.
  *
  * Every page is a `wire` template, so everything shown is escaped for
- * where it lands. Every change is a `POST` carrying the form's CSRF
- * token, which is checked before anything else runs. Signing in
+ * where it lands. Every change is a `POST`, and `http.csrf` refuses one
+ * that a browser says another site sent, or that doesn't carry the
+ * token its form was given, before any handler runs. Signing in
  * replaces the session, so a session identifier planted beforehand is
- * worth nothing afterwards.
+ * worth nothing afterwards, and neither is a token issued under it.
  *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
-import crypto
 import date
 import hash
 import html
-import http.util { secure_equals }
+import http.csrf
 import json
 import os
+import semver
 import url
 import wire
+import zuri.package.manifest { DEFAULT_REGISTRY }
+import zuri.package.names
 
 import .._shared.fsx
-import .._shared.manifest { DEFAULT_REGISTRY }
-import .._shared.names
-import .._shared.semver
 import .context { fail, iso }
 import .highlight
 import .markup
@@ -34,6 +34,7 @@ import .service
 var PER_PAGE = 20
 
 var _ROOT = os.dir_name(__file__)
+var _FONTS = os.join_paths(os.dir_name(_ROOT), 'doc', 'theme', 'fonts')
 
 var _view = wire()
 
@@ -70,6 +71,13 @@ var LINKS = {
   security: 'https://github.com/zuri-lang/zuri/security/policy',
   license: 'https://github.com/zuri-lang/zuri/blob/main/LICENSE',
 }
+
+# The standard library's module list and rendered pages, by runtime.
+# They only change with the runtime, and rendering the summaries of
+# every module made each page slow, so each worker keeps them once
+# built.
+var _std_modules = {}
+var _std_pages = {}
 
 /** How many of the most used keywords the home page lists. */
 var TOP_KEYWORDS = 24
@@ -108,6 +116,21 @@ def _api_link(destination: string, base: string) {
   )
 }
 
+# What an image in text a version holds is shown from: the picture in
+# its archive that the address names, read from _from_, the file the
+# text was written in, or the address itself when it names none.
+def _pictures(name: string, version: dict, from: string) {
+  return @(address) {
+    var path = service.archive_path(address, from)
+
+    if path == nil or service.picture_type(path) == nil {
+      return address
+    }
+
+    return service.picture_address(name, version.version, path)
+  }
+}
+
 # What the API tab shows for _version_ of the package called _name_:
 # every module of its reference, and the page of the one asked for.
 def _api(nyssa, request, name: string, version: dict, base: string) {
@@ -125,25 +148,162 @@ def _api(nyssa, request, name: string, version: dict, base: string) {
   }
 
   var row = nyssa.db.doc_page(version.id, slug)
+  var entries = modules.map(
+    @(module) => {
+      name: module.name,
+      url: '${base}?tab=api&module=${module.slug}',
+      current: module.slug == slug,
+    },
+  )
+  var find = request.query_param('find', nil)
+  var named = _named(entries, find)
 
   return {
-    modules: modules.map(
-      @(module) => {
-        name: module.name,
-        url: '${base}?tab=api&module=${module.slug}',
-        current: module.slug == slug,
-        depth: module.name.count('.'),
-      },
-    ),
+    modules: entries,
+    nav: _sidebar(entries, '.', find, {
+      action: base,
+      fields: [
+        { name: 'tab', value: 'api' },
+        { name: 'module', value: slug },
+      ],
+      clear: '${base}?tab=api&module=${slug}',
+    }),
+    go: named == nil ? nil : named.url,
     page: row == nil
         ? nil
         : wire.safe(
             markup.render(
               row.markdown,
               @(destination) => _api_link(destination, base),
+              # A doc block's images are read from the package's root.
+              _pictures(name, version, 'project.toml'),
             ),
           ),
   }
+}
+
+/** A sidebar offers a filter once it lists more than this many entries. */
+var FILTER_FROM = 20
+
+# _entries_, each `{ name, url, current }`, as the nodes of a sidebar's
+# tree. A name is split on _separator_, so `compress.gzip` sits under
+# `compress`, and `app/index.zu` under a folder `app` that has no page
+# of its own. A module keeps its whole name, and a file only its own. A
+# group starts open when what is shown is inside it, or when the whole
+# list is short enough to read at a glance.
+def _tree(entries: list, separator: string) {
+  var roots = []
+  var short = entries.length() <= FILTER_FROM
+
+  for entry in entries {
+    var parts = entry.name.split(separator)
+    var level = roots
+    var trail = []
+
+    iter var i = 0; i < parts.length(); i++ {
+      var name = separator.join(parts[0, i + 1])
+      var node = level.find(@(candidate) => candidate.name == name)
+
+      if node == nil {
+        node = {
+          name,
+          label: separator == '/' ? parts[i] : name,
+          url: nil,
+          current: false,
+          open: short,
+          children: [],
+        }
+
+        level.append(node)
+      }
+
+      trail.append(node)
+      level = node.children
+    }
+
+    var leaf = trail.last()
+
+    leaf['url'] = entry.url
+    leaf['current'] = entry.current
+
+    if entry.current {
+      for node in trail {
+        node['open'] = true
+      }
+    }
+  }
+
+  _order(roots, separator == '/')
+
+  return roots
+}
+
+# _nodes_ in order of name, with each folder ahead of the files beside
+# it when _folders_ is `true`, as a listing of a directory reads.
+def _order(nodes: list, folders: bool) {
+  nodes.sort(@(a, b) {
+    var a_file = folders and a.children.is_empty() ? 1 : 0
+    var b_file = folders and b.children.is_empty() ? 1 : 0
+
+    return a_file != b_file ? a_file - b_file : a.name.compare(b.name)
+  })
+
+  for node in nodes {
+    _order(node.children, folders)
+  }
+}
+
+# What a sidebar of _entries_ shows: their tree, or, with _find_, the
+# entries whose names hold it. _form_ says where its filter is sent:
+# `{ action, fields, clear }`, `fields` being the query parameters it
+# keeps and `clear` the address without a filter.
+def _sidebar(entries: list, separator: string, find: ?string, form: dict) {
+  var wanted = find == nil ? '' : find.trim()
+  var nodes = nil
+  var matched = entries.length()
+
+  if wanted.is_empty() {
+    nodes = _tree(entries, separator)
+  } else {
+    var lower = wanted.lower()
+    var found = entries.filter(@(entry) => entry.name.lower().contains(lower))
+
+    matched = found.length()
+    nodes = found.map(
+      @(entry) => {
+        name: entry.name,
+        label: entry.name,
+        url: entry.url,
+        current: entry.current,
+        open: false,
+        children: [],
+      },
+    )
+  }
+
+  return {
+    nodes,
+    find: wanted.is_empty() ? nil : wanted,
+    total: entries.length(),
+    matched,
+    searchable: entries.length() > FILTER_FROM,
+    names: entries.map(@(entry) => entry.name),
+    action: form.action,
+    fields: form.fields,
+    clear: form.clear,
+  }
+}
+
+# The entry _find_ names exactly, as a filter does once the browser has
+# filled in one of its suggestions, or `nil`.
+def _named(entries: list, find: ?string) {
+  if find == nil {
+    return nil
+  }
+
+  var wanted = find.trim()
+
+  return entries.find(@(entry) => entry.name == wanted)
 }
 
 # What the Source tab shows for _version_ of the package at _base_: every
@@ -154,21 +314,45 @@ def _source(request, files: dict, base: string) {
   paths.sort()
 
   var wanted = request.query_param('file', nil)
+  var address = @(path) {
+    return '${base}?tab=source&file=${url.encode(path, false, false)}'
+  }
   var listing = paths.map(
-    @(path) => {
-      path,
-      url: '${base}?tab=source&file=${url.encode(path, false, false)}',
-      size: files.get(path).length(),
-    },
+    @(path) => { path, url: address(path), size: files.get(path).length() },
   )
+  var entries = paths.map(
+    @(path) => { name: path, url: address(path), current: path == wanted },
+  )
+  var find = request.query_param('find', nil)
+  var fields = [
+    { name: 'tab', value: 'source' },
+  ]
+
+  if wanted != nil {
+    fields.append({ name: 'file', value: wanted })
+  }
+
+  var named = _named(entries, find)
+  var nav = _sidebar(entries, '/', find, {
+    action: base,
+    fields,
+    clear: wanted == nil ? '${base}?tab=source' : address(wanted),
+  })
 
   if wanted == nil {
-    return { files: listing, file: nil }
+    return {
+      files: listing,
+      file: nil,
+      nav,
+      go: named == nil ? nil : named.url,
+    }
   }
 
   if !files.contains(wanted) {
     return {
       files: listing,
+      nav,
+      go: named == nil ? nil : named.url,
       file: {
         path: wanted,
         lines: nil,
@@ -182,6 +366,8 @@ def _source(request, files: dict, base: string) {
   if data.length() > MAX_SOURCE {
     return {
       files: listing,
+      nav,
+      go: named == nil ? nil : named.url,
       file: {
         path: wanted,
         lines: nil,
@@ -199,6 +385,8 @@ def _source(request, files: dict, base: string) {
   if text == nil or text.contains('\0') {
     return {
       files: listing,
+      nav,
+      go: named == nil ? nil : named.url,
       file: { path: wanted, lines: nil, note: 'This file is not text.' },
     }
   }
@@ -222,21 +410,10 @@ def _source(request, files: dict, base: string) {
 
   return {
     files: listing,
+    nav,
+    go: named == nil ? nil : named.url,
     file: { path: wanted, lines: numbered, note: nil },
   }
-}
-
-# The CSRF token of the visitor's session, made on first use.
-def _csrf(request) {
-  var session = request.session()
-  var token = session.get('csrf', nil)
-
-  if token == nil {
-    token = fsx.hex(crypto.random_bytes(24))
-    session.set('csrf', token)
-  }
-
-  return token
 }
 
 # The signed-in publisher, or `nil`.
@@ -295,6 +472,10 @@ def _site_values(nyssa) {
   }
 }
 
+# The pages that show a form to a visitor who isn't signed in. Every
+# other form is only shown to a signed-in visitor.
+var _FORM_PAGES = ['login', 'signup', 'recover', 'reset']
+
 # Renders a page with what every page needs. A page's title is
 # `page_title` when the caller gives one, the name `_TITLES` holds for
 # it, or its own `title`.
@@ -310,7 +491,13 @@ def _page(
   var values = _site_values(nyssa)
 
   values.set('viewer', viewer == nil ? nil : viewer.username)
-  values.set('csrf', _csrf(request))
+
+  # A form needs a token, and the first token starts a session. Pages a
+  # visitor can only read don't ask for one, so browsing, and a crawler
+  # that keeps no cookies, leaves no sessions behind.
+  if viewer != nil or _FORM_PAGES.contains(template) {
+    values.set('csrf', request.csrf_token())
+  }
   values.set('notice', request.session().take_flash('notice'))
 
   if variables != nil {
@@ -457,25 +644,21 @@ def _form(
 }
 
 /**
- * Refuses a form that does not carry the session's CSRF token.
+ * Refuses a form that does not carry the session's CSRF token, or that
+ * a browser says another site sent, with the repository's own page.
+ *
+ * The API is exempt. It never reads the session, so a cookie gives a
+ * forged request nothing there, and the command line has no form to
+ * take a token from.
  *
  * @param nyssa
  * @returns function: middleware.
  */
 def csrf_guard(nyssa) {
-  return @(request, response, next) {
-    var changes = !['GET', 'HEAD', 'OPTIONS'].contains(request.method)
-
-    if !changes or request.path.starts_with('/api/') {
-      next()
-
-      return
-    }
-
-    var expected = request.session().get('csrf', nil)
-    var given = request.form_field('_csrf', '')
-
-    if expected == nil or !secure_equals(expected, given) {
+  return csrf({
+    tokens: true,
+    exempt: ['/api/'],
+    on_reject: @(request, response, reason) {
       _message(
         nyssa,
         request,
@@ -484,12 +667,8 @@ def csrf_guard(nyssa) {
         'Go back, reload the page, and send it again.',
         403,
       )
-
-      return
-    }
-
-    next()
-  }
+    },
+  })
 }
 
 /**
@@ -597,7 +776,13 @@ def routes(server, nyssa) {
 
     var readme = shown.readme == nil
         ? nil
-        : wire.safe(markup.render(shown.readme))
+        : wire.safe(
+            markup.render(
+              shown.readme,
+              nil,
+              _pictures(package.name, shown, service.readme_path(shown)),
+            ),
+          )
     var tab = request.query_param('tab', TABS[0])
 
     if !TABS.contains(tab) {
@@ -611,6 +796,22 @@ def routes(server, nyssa) {
     var api = tab == 'api'
         ? _api(nyssa, request, package.name, shown, base)
         : nil
+    var source = tab == 'source'
+        ? _source(request, service.files_of(nyssa, shown), base)
+        : nil
+    var go = api != nil ? api.get('go', nil) : nil
+
+    if go == nil and source != nil {
+      go = source.go
+    }
+
+    # A whole name in a sidebar's filter goes straight to what it names.
+    if go != nil {
+      response.redirect(go)
+
+      return
+    }
+
     var docs = nyssa.db.docs_of(shown.id)
     var guide = nyssa.db.guide_of(shown.id)
 
@@ -633,9 +834,7 @@ def routes(server, nyssa) {
               documented: docs.documented,
               percent: docs.documented * 100 // docs.names,
             },
-      source: tab == 'source'
-          ? _source(request, service.files_of(nyssa, shown), base)
-          : nil,
+      source,
       latest: package.latest,
       manifest_line: _manifest_line(nyssa, package.name, shown.version),
       package: {
@@ -684,15 +883,10 @@ def routes(server, nyssa) {
   var show_std = @(request, response, slug) {
     var runtime = service.runtime_key()
 
+    # It is written in the background the first time the repository runs
+    # on this runtime. Until it is there, the published one stands in.
     if !nyssa.db.std_ready(runtime) {
-      _message(
-        nyssa,
-        request,
-        response,
-        'Not ready yet',
-        "The standard library's reference is being written. Try again in a moment.",
-        503,
-      )
+      response.redirect(service.published_std_address(slug))
 
       return
     }
@@ -711,19 +905,56 @@ def routes(server, nyssa) {
       return
     }
 
-    var modules = nyssa.db
-        .std_modules(runtime)
-        .map(
-          @(module) => {
-            name: module.name,
-            url: service.std_address(module.slug, nil),
-            current: module.slug == slug,
-            depth: module.name.count('.'),
-            summary: module.summary.is_empty()
-                ? nil
-                : wire.safe(markup.inline(module.summary)),
-          },
-        )
+    if !_std_modules.contains(runtime) {
+      _std_modules[runtime] = nyssa.db
+          .std_modules(runtime)
+          .map(
+            @(module) => {
+              slug: module.slug,
+              name: module.name,
+              url: service.std_address(module.slug, nil),
+              depth: module.name.count('.'),
+              summary: module.summary.is_empty()
+                  ? nil
+                  : wire.safe(markup.inline(module.summary)),
+            },
+          )
+    }
+
+    var modules = _std_modules[runtime].map(
+      @(module) => {
+        name: module.name,
+        url: module.url,
+        current: module.slug == slug,
+        depth: module.depth,
+        summary: module.summary,
+      },
+    )
+    var find = request.query_param('find', nil)
+    var named = _named(modules, find)
+
+    # A whole name, as the filter's suggestions fill one in, goes
+    # straight to its page.
+    if named != nil {
+      response.redirect(named.url)
+
+      return
+    }
+
+    var here = slug == nil ? '/std' : service.std_address(slug, nil)
+    var key = '${runtime} ${slug}'
+
+    if row != nil and !_std_pages.contains(key) {
+      _std_pages[key] = wire.safe(
+        markup.render(
+          row.markdown,
+          @(destination) => _reference_link(
+            destination,
+            @(page) => service.std_address(page, nil),
+          ),
+        ),
+      )
+    }
 
     _page(nyssa, request, response, 'std', {
       page_title: row == nil
@@ -731,18 +962,13 @@ def routes(server, nyssa) {
           : '${row.name} · Standard library',
       runtime: os.version,
       modules,
+      nav: _sidebar(modules, '.', find, {
+        action: here,
+        fields: [],
+        clear: here,
+      }),
       roots: modules.filter(@(module) => module.depth == 0),
-      page: row == nil
-          ? nil
-          : wire.safe(
-              markup.render(
-                row.markdown,
-                @(destination) => _reference_link(
-                  destination,
-                  @(page) => service.std_address(page, nil),
-                ),
-              ),
-            ),
+      page: row == nil ? nil : _std_pages[key],
     })
   }
 
@@ -756,6 +982,54 @@ def routes(server, nyssa) {
 
   server.get('/packages/:name', @(request, response) {
     show_package(request, response, nil)
+  })
+
+  # A picture from a published version, for the images in its README
+  # and its pages. Only pictures are served, under a policy that lets
+  # one opened on its own, as an SVG may be, run nothing.
+  server.get('/packages/:name/:version/files/*path', @(request, response) {
+    var package = nyssa.db.package_by_name(
+      names.normalized(request.param('name')),
+    )
+    var wanted = request.param('version')
+    var path = request.param('path')
+    var type = path == nil ? nil : service.picture_type(path)
+    var shown = nil
+
+    if package != nil and type != nil and semver.is_valid(wanted) {
+      var version = semver.parse(wanted).to_string()
+
+      for row in nyssa.db.versions_of(package.id) {
+        if row.version == version {
+          shown = row
+        }
+      }
+    }
+
+    var files = shown == nil ? {} : service.files_of(nyssa, shown)
+
+    if !files.contains(path) {
+      _message(
+        nyssa,
+        request,
+        response,
+        'No such picture',
+        'There is no picture at this address.',
+        404,
+      )
+
+      return
+    }
+
+    # What a version holds never changes once it is published.
+    response.cache_for(31536000, true)
+    response.header(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    )
+    response.header('X-Content-Type-Options', 'nosniff')
+    response.content_type(type)
+    response.write(files.get(path))
   })
 
   server.get('/packages/:name/:version', @(request, response) {
@@ -822,7 +1096,6 @@ def routes(server, nyssa) {
 
       request.session().regenerate()
       request.session().set('publisher_id', publisher.id)
-      request.session().remove('csrf')
       response.redirect(next_path, 303)
     })
   })
@@ -880,7 +1153,6 @@ def routes(server, nyssa) {
 
       request.session().regenerate()
       request.session().set('publisher_id', created.publisher.id)
-      request.session().remove('csrf')
 
       _page(nyssa, request, response, 'welcome', {
         recovery_key: created.recovery_key,
@@ -1227,6 +1499,8 @@ def routes(server, nyssa) {
     })
   })
 
+  # The site's fonts are the ones zuri doc's theme ships, beside it.
+  server.serve_files('/static/fonts', _FONTS, { cache_age: 86400 })
   server.serve_files('/static', os.join_paths(_ROOT, 'public'), {
     cache_age: 86400,
   })

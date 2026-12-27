@@ -561,7 +561,77 @@ that matters, and `brotli` for text that you'll serve over HTTP.
 
 ### Archives
 
-`compress.tar` and `compress.zip` read and write archives, and
+`compress.tar` and `compress.zip` pack files into an archive and extract them
+again. Both have `compress()` and `extract()` for a whole file or directory:
+
+```zuri
+import compress.zip
+import os
+
+os.create_dir('notes', nil, true)
+file('notes/today.txt', 'w').write('Buy milk')
+
+zip.compress('notes', 'notes.zip')
+zip.extract('notes.zip', 'copy')
+
+echo file('copy/today.txt').read()
+```
+
+```console
+Buy milk
+```
+
+A `.tar` archive can be compressed with gzip or bzip2, which is decided by the
+name: `tar.compress('notes', 'notes.tar.gz')`.
+
+`zip.ZipArchive` and `tar.Tar` add one entry at a time, or look into an archive
+without extracting it:
+
+```zuri
+import compress.zip
+
+for entry in zip.ZipArchive('notes.zip').entries().files {
+  echo '${entry.path}: ${entry.uncompressed_size} bytes'
+}
+```
+
+```console
+today.txt: 8 bytes
+```
+
+Files are read and written in pieces, so they can be larger than the memory.
+`tar.TarWriter`, `tar.TarReader` and `zip.ZipWriter` also work without a file,
+on the next bytes of an archive while it's sent or received:
+
+```zuri
+import compress.tar
+
+var reader = tar.TarReader({
+  on_entry: @(header) {
+    echo '${header.filename}: ${header.size} bytes'
+  },
+  on_data: @(data) {
+    echo data.to_string()
+  },
+})
+var writer = tar.TarWriter(@(data) {
+  reader.feed(data)
+})
+
+writer.start({ filename: 'hello.txt', size: 5 })
+writer.write('hello'.to_bytes())
+writer.close()
+```
+
+```console
+hello.txt: 5 bytes
+hello
+```
+
+> When you extract an archive from somebody else, an entry whose name or link
+> leads out of the directory isn't written. `zip.extract()` then returns
+> `false`, and `tar.extract()` raises a `TarCorruptedError`.
+
 `compress.checksum` provides `crc32()` and `adler32()`:
 
 ```zuri
@@ -606,8 +676,9 @@ echo hash.hmac_sha256('key', 'hello')
 9307b3b915efb5171ff14d8cb55fbcc798c6c0ef1456d66ded1a6aa723a58b7b
 ```
 
-Each function takes an optional last argument, `as_bytes`. Pass `true` to
-get raw `bytes` instead of a hex string.
+Each function takes an optional argument after the data, `as_bytes`. Pass
+`true` to get raw `bytes` instead of a hex string. `blake2b512()` also takes the
+length of the digest in bytes after it, such as `blake2b512('hello', false, 32)`.
 
 The available algorithms are md2, md4, md5, sha1, sha224, sha256, sha384,
 sha512, the sha3 family, shake128 and shake256, blake2b512, blake2s256,

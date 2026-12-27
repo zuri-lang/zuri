@@ -23,3 +23,12 @@ bigint '**' does not accept a negative exponent
 0n
 cannot convert 3.5 to a bigint, it is not an integer
 1267650600228229401496703205376n
+1180591620717411303424n
+-3n
+2n
+0n
+-1n
+bigint '<<' does not accept a negative count
+bigint '>>' does not accept a negative count
+bigint '>>>' does not accept a negative count
+bigint '<<' count is too large

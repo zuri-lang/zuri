@@ -1,0 +1,143 @@
+/**
+ * @module transfer
+ *
+ * A record of one finished transfer, for auditing.
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import date
+
+/**
+ * One upload or download, as the servers report it to `on_transfer`.
+ *
+ * ```zuri
+ * import ftp.transfer { TransferRecord }
+ *
+ * var record = TransferRecord({
+ *   direction: 'download',
+ *   path: '/reports/q3.csv',
+ *   bytes: 2048,
+ *   started: 1709555696,
+ *   seconds: 2,
+ *   username: 'ada',
+ *   peer: '203.0.113.7',
+ *   protocol: 'ftp',
+ *   binary: true,
+ *   completed: true,
+ * })
+ *
+ * echo record.to_xferlog()
+ * ```
+ *
+ * ```console
+ * Mon Mar 04 12:34:56 2024 2 203.0.113.7 2048 /reports/q3.csv b _ o r ada ftp 0 * c
+ * ```
+ *
+ * @printable
+ */
+class TransferRecord {
+
+  /**
+   * `upload` or `download`.
+   * @type string
+   */
+  var direction
+
+  /**
+   * The path on the server.
+   * @type string
+   */
+  var path
+
+  /**
+   * The bytes moved.
+   * @type number
+   */
+  var bytes
+
+  /**
+   * When it began, in seconds since the Unix epoch.
+   * @type number
+   */
+  var started
+
+  /**
+   * How long it took, in seconds.
+   * @type number
+   */
+  var seconds
+
+  /**
+   * The account, or `nil` for anonymous.
+   * @type ?string
+   */
+  var username
+
+  /**
+   * The client's address.
+   * @type string
+   */
+  var peer
+
+  /**
+   * `ftp`, `ftps`, `sftp` or `scp`.
+   * @type string
+   */
+  var protocol
+
+  /**
+   * Whether it moved bytes as they are, rather than as text.
+   * @type bool
+   */
+  var binary
+
+  /**
+   * Whether it finished, rather than being cut short.
+   * @type bool
+   */
+  var completed
+
+  /**
+   * @param dict fields: values for the fields above.
+   */
+  @new(fields: dict) {
+    self.direction = fields.get('direction', 'download')
+    self.path = fields.get('path', '')
+    self.bytes = fields.get('bytes', 0)
+    self.started = fields.get('started', time())
+    self.seconds = fields.get('seconds', 0)
+    self.username = fields.get('username', nil)
+    self.peer = fields.get('peer', 'unknown')
+    self.protocol = fields.get('protocol', 'ftp')
+    self.binary = fields.get('binary', true)
+    self.completed = fields.get('completed', true)
+  }
+
+  /**
+   * Writes the record as one line in the `xferlog` format that
+   * wu-ftpd introduced and log tools still read.
+   *
+   * @returns string
+   */
+  to_xferlog() {
+    var stamp = date.from_time(self.started).format('D M d H:i:s Y')
+    var anonymous = self.username == nil or self.username == 'anonymous'
+    var path = self.path.replace(' ', '_')
+
+    return '${stamp} ${self.seconds.round()} ${self.peer} ${self.bytes} ${path} ' +
+        '${self.binary ? 'b' : 'a'} _ ${self.direction == 'upload' ? 'i' : 'o'} ' +
+        '${anonymous ? 'a' : 'r'} ${self.username or 'anonymous'} ${self.protocol} 0 * ' +
+        '${self.completed ? 'c' : 'i'}'
+  }
+
+  to_string() {
+    return '<TransferRecord ${self.direction} ${self.path} ${self.bytes} bytes>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}

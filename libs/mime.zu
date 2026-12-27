@@ -206,7 +206,7 @@ var _mimes = {
     [0xFF, 0xD8, 0xFF, 0xE8],
   ]),
   '.jpgv': MimeFormat('video/jpeg', nil),
-  '.js': MimeFormat('application/x-javascript', nil),
+  '.js': MimeFormat('text/javascript', nil),
   '.json': MimeFormat('application/json', nil),
   '.jsonld': MimeFormat('application/ld+json', nil),
   '.kar': MimeFormat('audio/midi', nil),
@@ -219,13 +219,17 @@ var _mimes = {
   '.log': MimeFormat('text/plain', nil),
   '.lzh': MimeFormat('application/octet-stream', nil),
   '.m3u': MimeFormat('audio/x-mpegurl', nil),
-  '.m4a': MimeFormat('audio/mp4a-latm', nil),
-  '.m4b': MimeFormat('audio/mp4a-latm', nil),
-  '.m4p': MimeFormat('audio/mp4a-latm', nil),
+  '.m4a': MimeFormat('audio/mp4', nil),
+  '.m4b': MimeFormat('audio/mp4', nil),
+  '.m4p': MimeFormat('audio/mp4', nil),
   '.m4u': MimeFormat('video/vnd.mpegurl', nil),
   '.m4v': MimeFormat('video/x-m4v', nil),
   '.mac': MimeFormat('image/x-macpaint', nil),
   '.man': MimeFormat('application/x-troff-man', nil),
+  '.map': MimeFormat('application/json', nil),
+  # The first of the two is what mime_to_extension() returns.
+  '.md': MimeFormat('text/markdown', nil),
+  '.markdown': MimeFormat('text/markdown', nil),
   '.mathml': MimeFormat('application/mathml+xml', nil),
   '.me': MimeFormat('application/x-troff-me', nil),
   '.mesh': MimeFormat('model/mesh', nil),
@@ -288,7 +292,7 @@ var _mimes = {
   '.odt': MimeFormat('application/vnd.oasis.opendocument.text', [
     [0x50, 0x4B, 0x03, 0x04],
   ]),
-  '.ogg': MimeFormat('video/ogg', [
+  '.ogg': MimeFormat('audio/ogg', [
     [0x4F, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00],
   ]),
   '.ogx': MimeFormat('application/ogg', [
@@ -465,7 +469,7 @@ var _mimes = {
   '.tr': MimeFormat('application/x-troff', nil),
   '.ts': MimeFormat('video/mp2t', nil),
   '.tsv': MimeFormat('text/tab-separated-values', nil),
-  '.ttf': MimeFormat('application/x-font-ttf', [
+  '.ttf': MimeFormat('font/ttf', [
     [0x00, 0x01, 0x00, 0x00, 0x00],
   ]),
   '.txt': MimeFormat('text/plain', nil),
@@ -480,7 +484,7 @@ var _mimes = {
   '.wasm': MimeFormat('application/wasm', [
     [0x00, 0x61, 0x73, 0x6D],
   ]),
-  '.wav': MimeFormat('audio/x-wav', [
+  '.wav': MimeFormat('audio/wav', [
     [0x52, 0x49, 0x46, 0x46],
   ]),
   '.wbmp': MimeFormat('image/vnd.wap.wbmp', nil),

@@ -20,6 +20,7 @@ browsers. All of those features are built into this module.
   - [Request Methods](#request-methods)
   - [Request Bodies](#request-bodies)
   - [Uploading Files](#uploading-files)
+  - [Streaming a Request Body](#streaming-a-request-body)
   - [Reading a Response](#reading-a-response)
   - [Query Parameters and Headers](#query-parameters-and-headers)
   - [Authentication](#authentication)
@@ -358,7 +359,7 @@ dictionary:
 
 | Option | Sends | Content-Type |
 | --- | --- | --- |
-| `body` | A string or bytes, exactly as given | None, unless `content_type` is set |
+| `body` | A string or bytes, sent as given, or a file or function, as [below](#streaming-a-request-body) | None, unless `content_type` is set |
 | `json` | Any value, encoded as JSON | `application/json` |
 | `form` | A dictionary | `application/x-www-form-urlencoded` |
 | `multipart` | A `MultipartBuilder` | `multipart/form-data`, including the boundary |
@@ -447,13 +448,65 @@ api.post('/photos', nil, { body, content_type: form.content_type() })
 
 > **Note**
 > `build()` assembles the entire body in memory. For an upload that's large
-> enough for this to matter, send the file as a raw body with its own
-> content type instead. `multipart/form-data` is only worth its overhead
-> when there are other fields alongside the file.
+> enough for this to matter, send the file as a
+> [raw body](#streaming-a-request-body) with its own content type instead.
+> Use `multipart/form-data` when other fields go with the file.
 
 The boundary is generated from the platform's secure random number
 generator, not from a timestamp or a counter. If someone else could predict
 the boundary, they could include it in a field value to forge extra parts.
+
+### Streaming a Request Body
+
+A large request body doesn't have to be held in memory either. If you give
+the client a file, it sends the file in pieces:
+
+```zuri,ignore
+api.put('/backups/today', file('backup.tar', 'rb'), {
+  content_type: 'application/x-tar',
+})
+```
+
+If the body is made while it's sent, pass a function. Its argument is a
+writer, as in [`response.stream()`](#streaming-a-response-body) on the server:
+
+```zuri,ignore
+import compress.zip
+
+api.post('/exports', @(writer) {
+  var archive = zip.ZipWriter(@(data) {
+    writer.write(data)
+  })
+
+  for note in notes {
+    archive.start_file('${note.id}.txt')
+    archive.write(note.text.to_bytes())
+    archive.end_file()
+  }
+
+  archive.close()
+})
+```
+
+`write()` takes a string or bytes. The body is sent with chunked transfer
+encoding over HTTP/1.1, because its length isn't known at the start. If you
+know it and the server needs it, set `content_length` in the options. The
+request then fails with an `HttpError` if the function writes more or less than
+that.
+
+The function is only called once, because it may read from something that can't
+be read again. That has two consequences:
+
+- A request with a function isn't retried after a network failure, and it isn't
+  repeated with renewed credentials after a `401`.
+- If the server answers with a `307` or `308`, which ask for the same body at
+  another address, that response is returned instead of followed.
+
+A file doesn't have these limits, since it can be sent again.
+
+If the server answers before it has read the whole body, for example with a
+`413`, you get that response, and no error is raised for the upload that was
+cut short.
 
 ### Reading a Response
 
@@ -525,6 +578,24 @@ Credentials passed this way only apply to the origin you sent the request
 to. If the response redirects to a different scheme, host or port, the
 credentials are dropped. Otherwise, a redirect to a host chosen by someone
 else would be a way to collect your `Authorization` header.
+
+To send the same credentials with every request, set them on the client:
+
+```zuri,ignore
+var api = http.client('https://api.example.com', {
+  auth: ['bearer', token],
+})
+```
+
+A request's own `auth` replaces the client's.
+
+Credentials that change, such as an OAuth token that has to be renewed, can
+be given as an object with two methods. `authorize(request)` is called
+before each request is sent, and sets whatever headers the scheme needs.
+`retry(response)` is called when a response is a `401`, and returns `true`
+when it has new credentials worth one more attempt. The request is then
+sent once more, and only once. The tokens that `http.oauth2` hands out work this way. See
+[OAuth 2.0](#oauth-20).
 
 ### Redirects
 
@@ -624,9 +695,11 @@ way of knowing when you've finished reading.
 
 ### TLS and Certificates
 
-By default, certificates are verified against the platform's trusted
-certificates. To connect to a service with an internal or self-signed
-certificate, add its certificate authority:
+Certificates are verified against the certificate authorities in the
+operating system's trust store. On a machine that has none, such as a minimal
+container, Zuri uses the list it comes with. To connect to a service with an
+internal or self-signed certificate that the machine doesn't trust, add its
+certificate authority:
 
 ```zuri,ignore
 api.add_ca(file('/etc/ssl/internal-ca.pem').read())
@@ -689,7 +762,8 @@ A literal segment always takes priority over a parameter, and a parameter
 always takes priority over a catch-all. So `/users/new` and `/users/:id` can
 both exist, and the more specific route wins, whichever was registered
 first. Routes are matched using a trie, so a router with a thousand routes
-costs the same per request as one with ten.
+costs the same per request as one with ten. Each route gets its parameters
+under its own names, so `/:name` and `/:scope/:name` can exist together.
 
 `get()`, `post()`, `put()`, `patch()`, `delete()`, `head()` and `options()`
 each register a route for one method. `any()` registers `GET`, `POST`,
@@ -942,9 +1016,10 @@ against the limit and either responds with `100 Continue` or rejects the
 request straight away, so a rejected upload only costs one round trip
 instead of a whole transfer.
 
-For an upload that's too large to hold in memory, accept it as a raw body
-and stream it, rather than as a form field. `multipart/form-data` is only
-worth its overhead when there are other fields alongside the file.
+For an upload that's too large to hold in memory, register its route as a
+transfer and read the body as it arrives. [Large Uploads and
+Downloads](#large-uploads-and-downloads) shows how, for a raw body and for a
+form with files in it.
 
 ### Request Validation
 
@@ -971,8 +1046,9 @@ server.post('/users', @(request, response) {
 ```
 
 `validate()` returns the input it checked, so the success path takes one
-line, and the data you go on to use is the data that was validated. If
-validation fails, it raises the schema's own `validate.ValidationError`,
+line, and the data you go on to use is the data that was validated. If the
+schema cleans a field with `trim()` or `transform()`, the returned data has
+the cleaned value. If validation fails, it raises the schema's own `validate.ValidationError`,
 which has an `errors` list of `{ field, message }` entries. `group_errors()`
 turns that list into a dictionary keyed by field, which is the format most
 front ends want:
@@ -1339,9 +1415,141 @@ transfer encoding over HTTP/1.1, and as an ordinary DATA stream over HTTP/2.
 The handler doesn't need to know which one is being used.
 
 The producer runs on the isolate that serves the connection, and nothing
-else there is served until it returns. A body that stays open while it waits
-for something to send is better written as an event stream, as
-[Server-Sent Events](#server-sent-events) shows.
+else there is served until it returns. If that takes a while, register the
+route with [`transfer()`](#large-uploads-and-downloads) instead. A body that
+stays open while it waits for something to send is better written as an event
+stream, as [Server-Sent Events](#server-sent-events) shows.
+
+### Large Uploads and Downloads
+
+An ordinary handler runs once the whole body has arrived, and holds up the
+other connections of its worker until it returns. For a request that carries
+gigabytes or lasts for minutes, register the route with `server.transfer()`
+instead:
+
+```zuri,ignore
+import os
+
+server.transfer('PUT', '/backups/:name', @(request, response) {
+  var target = file(os.join_paths('backups', request.param('name')), 'wb')
+  var piece = request.body_reader.read()
+
+  target.open()
+
+  while !piece.is_empty() {
+    target.write(piece)
+    piece = request.body_reader.read()
+  }
+
+  target.close()
+  response.text('stored', 201)
+})
+
+server.transfer('GET', '/exports/:table', @(request, response) {
+  response.stream(@(writer) {
+    for row in rows_of(request.param('table')) {
+      writer.write(row)
+    }
+  })
+})
+```
+
+The handler starts as soon as the head of the request has arrived.
+`request.body` is empty, and `request.body_reader.read()` waits for the next
+part of the body and returns it, or empty bytes once there's no more.
+`read()` takes the most bytes to return, 64 KiB if you leave it out, and
+`reader.trailers` has the trailers once the body has been read to its end.
+`max_body_size` doesn't apply, so a handler that needs a limit counts what it
+reads. A client that sends faster than the handler reads is made to wait, so
+memory use stays the same however large the body is.
+
+Under `http.serve()`, a transfer doesn't run on the worker that accepted the
+connection. The connection moves to an isolate that serves only that
+transfer, and goes back to a worker once the transfer is done, with its TLS
+and HTTP/2 state intact. Other requests on the same HTTP/2 connection are
+answered while the transfer runs, and transfers on one connection run one
+after the other.
+
+Two options of `http.serve()` set how many there can be:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `transfers` | `16` | How many transfers run at once. With `0`, they run on the workers. |
+| `max_waiting_transfers` | Same as `transfers` | How many more can wait for their turn |
+
+Each transfer that runs uses a thread of the isolate pool. If your program
+has used an isolate before it calls `http.serve()`, the pool already has a
+fixed size, and the default is at most the number of threads left in it. If
+none are left, transfers run on the workers. To make room for them, call
+[`isolate.configure()`](ch11-00-isolates.md#why-the-pool-size-matters) at the
+start of the program.
+
+A transfer past both limits gets a `503` with a `Retry-After` header.
+`server.busy()` sets a handler that writes the rest of that response:
+
+```zuri,ignore
+server.busy(@(request, response) {
+  response.html('<h1>We are a little busy. Try again in a minute.</h1>')
+})
+```
+
+A few things work differently for transfers:
+
+- The server looks at the method and path as they arrived to decide whether a
+  request is a transfer. Middleware still runs around it, in the isolate that
+  serves it, but can't turn another request into one.
+- `setup` also runs in each isolate that serves transfers, so what it opens
+  is opened there too.
+- A client that sends `Expect: 100-continue` gets `100 Continue` when the
+  handler first reads the body. If the handler responds without reading it,
+  the client never sends the body.
+- If the handler returns before reading the whole body, the response is sent,
+  and then the rest is read and discarded if it's no more than
+  `max_body_size`. Otherwise the connection is closed. Over HTTP/2, only that
+  stream is closed.
+- An event stream on an HTTP/2 connection ends when the connection moves, and
+  one opened during a transfer is reset with `REFUSED_STREAM`. Browsers
+  reconnect in both cases.
+- `on_disconnect()` listeners run in whichever isolate has the connection
+  when it closes.
+
+A form with a file in it arrives as `multipart/form-data`, and
+`request.form()` and `request.files()` need the whole body in memory. In a
+transfer, read the form with `http.multipart.read()` instead. It takes the
+body reader and the boundary from the `Content-Type` header, keeps the text
+fields in memory, and writes each file to disk as it arrives:
+
+```zuri,ignore
+import http.multipart
+
+server.transfer('POST', '/releases/:tag/assets', @(request, response) {
+  var boundary = multipart.boundary_of(request.header('content-type', ''))
+  var form = multipart.read(request.body_reader, boundary, {
+    max_file_size: 2147483648,
+    folder: 'uploads/incoming',
+  })
+
+  for upload in form.files.get('asset', []) {
+    file(upload.path).rename('uploads/${upload.safe_name()}')
+  }
+
+  form.discard()
+  response.text('stored', 201)
+})
+```
+
+Each `UploadedFile` has the `path` of its file and no `content`. Move the ones
+you keep, and `discard()` deletes the rest. If the body is malformed or a
+limit is exceeded, the files that were already written are deleted before the
+error is raised. `max_file_size` has no default, and a text field can be up to
+1 MiB unless you set `max_field_size`. Put `folder` on the same disk as the
+files' final place, so that moving them doesn't copy them.
+
+Under `listen()`, a transfer also reads its body as it arrives, but runs on
+the same thread as everything else, so other connections wait until it's
+done. Sending a file that's already on disk needs none of this:
+`response.file()` and `serve_files()` send a file of any size without
+holding up other connections.
 
 ### Setting Cookies
 
@@ -1876,6 +2084,8 @@ server.use(middleware.force_https()) # before any work is done
 server.use(middleware.security_headers())
 server.use(middleware.cors({ origins: allowed }))
 server.use(middleware.rate_limit({ limit: 100 }))
+server.use(http.session()) # before anything that reads a session
+server.use(http.csrf()) # after the session its tokens are kept in
 server.use(middleware.jwt_auth(verifier)) # after the cheap refusals
 server.use(middleware.etag()) # innermost: it needs the finished body
 ```
@@ -1883,8 +2093,13 @@ server.use(middleware.etag()) # innermost: it needs the finished body
 Here's the reasoning behind each position. Identifiers come before anything
 that might log. Logging wraps everything else so that it records what
 actually happened. Cheap checks that might reject a request come before
-expensive ones. And anything that looks at the response body goes on the
-inside, where the body exists.
+expensive ones. A session has to exist before `http.csrf()` can keep tokens
+in it. And anything that looks at the response body goes on the inside,
+where the body exists.
+
+[Sessions](#sessions) and [Cross-Site Request
+Forgery](#cross-site-request-forgery) cover the two middleware from outside
+`http.middleware`.
 
 ## Sessions
 
@@ -2207,6 +2422,543 @@ never sees half a session, and the SQL store writes in a single statement,
 but neither one takes a lock. Don't use a session as a counter that several
 requests increment at the same time.
 
+## Cross-Site Request Forgery
+
+A browser sends a site's cookies with every request to that site, including
+a request that a page on some other site started. A form on another site
+that posts to your server arrives with your visitor's session cookie, and
+without protection, that page can act as whoever is signed in. This is
+cross-site request forgery.
+
+`http.csrf()` is the middleware that stops it:
+
+```zuri
+import http
+
+var server = http.server(3000)
+
+server.use(http.session())
+server.use(http.csrf())
+```
+
+### How a Request Is Judged
+
+A `GET`, `HEAD`, `OPTIONS` or `TRACE` request only reads, so it always
+passes. For any other method, and for a WebSocket handshake, the middleware
+decides in this order:
+
+1. A path in `exempt` passes.
+2. A request carrying `Authorization: Bearer` passes. A browser never adds
+   a bearer token by itself, so a page on another site can't have sent one.
+   `Basic` credentials don't pass, because browsers do resend those.
+3. `Sec-Fetch-Site: same-origin` or `none` passes. The browser is saying
+   that the request came from one of your own pages, or from the visitor
+   typing an address.
+4. An `Origin` listed in `origins` passes.
+5. Any other `Sec-Fetch-Site` is refused.
+6. Without `Sec-Fetch-Site`, an `Origin` naming your server's host and port
+   passes. Any other `Origin` is refused, including `null`, which a browser
+   sends when it won't say where a request came from.
+7. A request with neither header passes. It didn't come from a browser, and
+   only a browser adds cookies by itself.
+
+Current browsers send `Sec-Fetch-Site` with their requests to an HTTPS site
+or to `localhost`, and `Origin` with every cross-origin request that changes
+something. This check keeps no state and needs no session, so it works for
+a JSON API as well as for forms.
+
+A sibling subdomain counts as the same *site*, so a `SameSite=Lax` session
+cookie is sent with its requests. `same-site` is refused for that reason: a
+forgotten subdomain, or one that serves pages other people write, could
+otherwise act for your visitors.
+
+### Tokens
+
+With `tokens: true`, a request that changes something must also carry a
+token that your server issued to the same session. It protects visitors
+whose browser sends neither header, and needs `http.session()` registered
+first:
+
+```zuri,ignore
+server.use(http.session({ secret: env.require('SESSION_SECRET') }))
+server.use(http.csrf({ tokens: true }))
+
+server.get('/profile', @(request, response) {
+  response.render('profile', { csrf: request.csrf_token() })
+})
+```
+
+The template puts the token in a hidden field called `_csrf`:
+
+```html
+<form method="post" action="/profile">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  ...
+</form>
+```
+
+Script sends the token in an `X-CSRF-Token` header instead. Render it into a
+`<meta name="csrf-token" content="{{ csrf }}">` tag, and read it from there
+when you make the request. A token is never read from the query string,
+because a URL ends up in logs and in the `Referer` header sent to other
+sites.
+
+`csrf_token()` returns a different string each time you call it, and all of
+them are accepted. Each one is the session's token under a fresh random
+mask. A page that's compressed on its way to the browser, whether by your
+server or by a proxy in front of it, can otherwise give a fixed token away
+one character at a time to a page that watches the compressed size. That
+attack is called BREACH.
+
+The token is tied to the session's identifier. When `regenerate()` gives
+the session a new identifier at sign-in, the next `csrf_token()` issues a
+new token, and the ones issued before are refused. An identifier that an
+attacker planted before sign-in therefore doesn't come with a token they
+already know.
+
+A page that never calls `csrf_token()` doesn't start a session, so pages
+without forms cost nothing.
+
+### Visitors Without a Session
+
+When tokens are kept in the session, each person who opens a form, such as
+your sign-in page, gets a session written to your store, even if they never
+sign in. To avoid that, give `csrf()` a `secret`. A request without a
+session then gets a token tied to a random identifier, which is kept in a
+cookie of its own. The token is the identifier signed with the secret, so
+the server stores nothing:
+
+```zuri,ignore
+server.use(http.session({ secret: env.require('SESSION_SECRET') }))
+server.use(
+  http.csrf({
+    tokens: true,
+    secret: env.require('CSRF_SECRET'),
+    cookie: '__Host-csrf',
+    secure: true,
+  }),
+)
+```
+
+Pages call `csrf_token()` in the same way. A request is checked against its
+session's token when the session has an identifier, and against the token
+of its cookie otherwise.
+
+A session that starts on a visitor's request takes over the visitor's
+tokens, so forms they already have open still work. That happens when the
+first step of a sign-in, or a shopping basket, stores something in the
+session. `regenerate()` replaces those tokens, as it does for any session.
+The token on a sign-in form therefore works for the sign-in itself, and
+stops working once the visitor is signed in. An attacker who plants the
+cookie on a visitor can't use a token they know in that visitor's account.
+
+Tokens for visitors also work without `http.session()`, in an application
+that has no sessions.
+
+The cookie lasts until the browser closes or a session takes over its
+tokens. It's `HttpOnly` and `SameSite=Lax`. Over HTTPS, give it a name that
+starts with `__Host-` and set `secure`, so that other sites on the same
+domain can't set it for your visitors. All workers need the same secret.
+
+### Exemptions
+
+Some requests arrive from other sites by design, such as a payment
+provider's webhook. A webhook is usually sent by a server, without the
+headers a browser adds, so it passes the origin check anyway. With
+`tokens` on, it has no token to send, so exempt its path:
+
+```zuri
+server.use(http.csrf({ tokens: true, exempt: ['/webhooks/'] }))
+```
+
+`exempt` also takes a function, which receives the request and returns
+`true` for a request to skip. A request with a bearer token passes without
+being listed, so an API authenticated that way needs no exemption.
+
+### WebSockets
+
+A WebSocket handshake is a `GET`, but a page on another site can still open
+a socket to your server, and the browser sends your visitor's cookies with
+the handshake when their `SameSite` setting allows it. `csrf()` applies the
+origin check to every handshake. It never asks a handshake for a token,
+because the browser's WebSocket API can't send one.
+
+### When a Request Is Refused
+
+A refused request gets a `403` with a body that doesn't say which check
+failed. Pass `on_reject` to write your own response:
+
+```zuri
+server.use(
+  http.csrf({
+    tokens: true,
+    on_reject: @(request, response, reason) {
+      echo 'refused ${request.method} ${request.path}: ${reason}'
+      response.html('<p>That form has expired. Reload the page.</p>')
+    },
+  }),
+)
+```
+
+The status is already `403` when `on_reject` is called. `reason` is one of
+these:
+
+| Reason | Meaning |
+| --- | --- |
+| `'cross-origin'` | The browser said the request came from another origin |
+| `'missing token'` | `tokens` is on and the request carried no token |
+| `'invalid token'` | The token wasn't issued by this session or for this visitor's cookie, or the session has ended |
+
+### Behind a Proxy, and with CORS
+
+A browser that sends `Sec-Fetch-Site` is judged by that header alone, so a
+proxy in front of your server makes no difference to it. A request that only
+carries `Origin` is compared with the request's `Host` header. If your proxy
+rewrites `Host`, list your public origin in `origins`.
+
+An origin that `middleware.cors()` allows to send credentials, such as a
+front end on its own subdomain, has to be listed in `origins` too. `cors()`
+decides whether a script may read your response, and `csrf()` decides
+whether the request may change anything.
+
+```zuri
+server.use(
+  middleware.cors({ origins: ['https://app.example.com'], credentials: true }),
+)
+server.use(http.csrf({ origins: ['https://app.example.com'] }))
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `origins` | `[]` | Other origins allowed to send requests that change something, written as `scheme://host` or `scheme://host:port` |
+| `exempt` | `nil` | Path prefixes, or a function of the request, for requests to skip |
+| `tokens` | `false` | Whether to require a token from the session as well |
+| `secret` | `nil` | Text or bytes used to sign the tokens of requests without a session, so that these tokens aren't stored |
+| `cookie` | `'_csrf'` | The name of the cookie that holds the identifier these tokens are tied to |
+| `secure` | `false` | Whether that cookie is only sent over HTTPS |
+| `field` | `'_csrf'` | The form field a token is read from |
+| `header` | `'X-CSRF-Token'` | The header a token is read from |
+| `on_reject` | `nil` | A function of `(request, response, reason)` that writes the response to a refused request |
+
+## OAuth 2.0
+
+OAuth 2.0 is how an application gets permission to act for someone at
+another service, and OpenID Connect builds sign-in on top of it. With
+`http.oauth2`, an application can:
+
+- Sign visitors in through a provider such as Google or GitHub
+- Call an API with a visitor's token, or with a token of its own
+- Sign in from a command-line tool, which has no page to redirect to
+- Check the access tokens that its own API receives
+
+It's a separate import, so a program that doesn't use it never loads it, or
+the `jwt` module it uses to check tokens:
+
+```zuri
+import http.oauth2
+```
+
+The module doesn't include an authorization server, the service that
+issues tokens. That needs accounts, consent screens and key management, and
+belongs in an application of its own.
+
+### Signing In with a Provider
+
+A provider that supports OpenID Connect publishes its endpoints, and
+`oauth2.discover()` reads them:
+
+```zuri,ignore
+import env
+import http
+import http.oauth2
+
+var google = oauth2.discover('https://accounts.google.com', {
+  client_id: env.require('GOOGLE_CLIENT_ID'),
+  client_secret: env.require('GOOGLE_CLIENT_SECRET'),
+  redirect_uri: 'https://app.example.com/auth/google/callback',
+  scopes: ['openid', 'email'],
+})
+
+var server = http.server(3000)
+
+server.use(http.session({ secret: env.require('SESSION_SECRET') }))
+
+server.get('/auth/google', @(request, response) {
+  google.redirect(request, response)
+})
+
+server.get('/auth/google/callback', @(request, response) {
+  var token = google.callback(request)
+
+  request.session().regenerate()
+  request.session().set('account', account_for(token.claims['sub']))
+  response.redirect('/')
+})
+```
+
+`redirect()` sends the visitor to the provider, and keeps what checking
+their return needs in their session. `callback()` checks the parameters the
+provider sent them back with, exchanges the code for a token, and returns
+the token. Call `regenerate()` once the visitor is signed in, for the reason
+[Signing In](#signing-in) gives.
+
+The sign-in in progress lives in the session, so it needs `http.session()`,
+and the session cookie has to come back with the visitor. A `same_site` of
+`'Lax'`, the default, allows that. `'Strict'` doesn't, because the browser
+doesn't send a strict cookie on a redirect from another site.
+
+`discover()` fetches the provider's metadata when it's called, so a provider
+that can't be reached stops the program with a clear error when it starts.
+Build the client in `setup` when the server runs on several workers. For a
+provider that doesn't publish metadata, `oauth2.client()` takes the
+endpoints directly:
+
+```zuri
+import http.oauth2
+
+var github = oauth2.client({
+  authorization_url: 'https://github.com/login/oauth/authorize',
+  token_url: 'https://github.com/login/oauth/access_token',
+  client_id: 'the id GitHub gave you',
+  client_secret: 'the secret GitHub gave you',
+  redirect_uri: 'https://app.example.com/auth/github/callback',
+  scopes: ['read:user'],
+})
+```
+
+A call to the provider waits for its answer, so a handler that makes one,
+such as a callback exchanging its code, holds its worker until the answer
+comes.
+
+### What the Callback Checks
+
+A forged callback is how an attacker would sign a visitor into the
+attacker's own account, or trick your server into using a code it never
+asked for. `callback()` refuses one before it exchanges anything:
+
+- The `state` has to be one this server sent from this session, and each one
+  is used once. A visitor can have several sign-ins in progress, one per tab.
+- The sign-in has to have been started by the same client. An application
+  with two providers can't have one provider's callback finish the other's
+  sign-in.
+- The visitor has ten minutes to come back.
+- When the provider names itself in an `iss` parameter (RFC 9207), it has to
+  be the provider the visitor was sent to. A provider that says in its
+  metadata that it always sends `iss` has to send it.
+- The code can only be exchanged together with its PKCE verifier, which
+  never passes through the browser.
+
+A request to the token endpoint never follows a redirect. It carries the
+code and your client secret, and a redirect would send them on to wherever
+it pointed. Every endpoint has to use `https`, except on this machine's
+loopback addresses.
+
+Each failure raises its own error, and all of them descend from
+`oauth2.OAuthError`:
+
+| Error | Raised when |
+| --- | --- |
+| `AuthorizationError` | The provider sent the visitor back with an error, such as `access_denied` when they declined |
+| `CallbackError` | The callback doesn't belong to a sign-in that this client started in this session |
+| `TokenError` | The token endpoint refused, such as `invalid_grant` for a code that was already used |
+| `IdTokenError` | The ID token failed a check |
+
+Each carries the provider's `error` code and `description`. A description
+is the provider's text, so log it and show the visitor something of your
+own:
+
+```zuri,ignore
+server.get('/auth/google/callback', @(request, response) {
+  var token
+
+  catch {
+    token = google.callback(request)
+  } as error
+
+  if instance_of(error, oauth2.AuthorizationError) {
+    response.redirect('/?declined=1')
+    return
+  }
+
+  if error {
+    raise error
+  }
+
+  request.session().regenerate()
+  request.session().set('account', account_for(token.claims['sub']))
+  response.redirect('/')
+})
+```
+
+### OpenID Connect
+
+When the scopes include `openid`, the provider sends an ID token along with
+the access token. `callback()` makes the checks that OpenID Connect Core
+§3.1.3.7 lists:
+
+- The signature, with the key the token names in the provider's published
+  key set. RS256 is what most providers use, and ES256, EdDSA and the PS
+  algorithms are accepted too. An HMAC algorithm is accepted only from a
+  client with a secret, which is its key. An unsigned token never is.
+- The issuer, the audience, and `azp` when there's more than one audience
+- The expiry and the time it was issued, with `clock_tolerance` seconds
+  allowed for clocks that differ
+- The `nonce`, which has to be the one this sign-in sent
+
+The checked claims are on the token, as `token.claims`. Use `sub`, which is
+the provider's permanent identifier for the account, to find the visitor's
+account. An email address can change hands.
+
+`userinfo()` asks the provider for the rest of what it holds about the
+visitor. An answer about a different account from the one in the ID token
+is refused.
+
+### Keeping a Token
+
+A session holds JSON only, so keep a token there as a dictionary:
+
+```zuri,ignore
+request.session().set('github', token.to_dict())
+
+var token = oauth2.Token.from_dict(request.session().get('github'))
+```
+
+The dictionary holds the access token and the refresh token, so keep it
+where only your server can read it. Printing a `Token` never shows either.
+
+### Calling an API with a Token
+
+A token can be the `auth` of a client or of a single request:
+
+```zuri,ignore
+var me = http.get('https://api.github.com/user', { auth: token }).as_dict()
+```
+
+Access tokens expire. `bearer()` renews one with its refresh token shortly
+before it does, or when the API refuses it with a `401`. Pass `on_refresh`
+to keep each new token:
+
+```zuri,ignore
+var api = http.client('https://api.github.com', {
+  auth: github.bearer(token, {
+    on_refresh: @(fresh) {
+      request.session().set('github', fresh.to_dict())
+    },
+  }),
+})
+```
+
+A refresh token that the provider has revoked raises a `TokenError` with
+the code `invalid_grant` from the request that needed it. The visitor has
+to sign in again.
+
+### Calling an API as the Application
+
+An application calling another service as itself, with no visitor
+involved, uses the client credentials grant. `credentials()` gets a token
+on the first request and a new one when it expires:
+
+```zuri,ignore
+var billing = http.client('https://billing.internal', {
+  auth: issuer.credentials({ scopes: ['invoices:read'] }),
+})
+```
+
+`client_credentials()` gets a single token, for when you want to manage it
+yourself. Each worker of `http.serve()` gets its own tokens, just as each
+keeps its own `rate_limit()` counts.
+
+### Command-Line Tools
+
+A command-line tool has no page for the provider to redirect to. The device
+flow (RFC 8628) shows the person a code to enter in a browser, on this
+machine or any other, and waits for them to approve it:
+
+```zuri,ignore
+var device = cli.device_authorization()
+
+echo 'Open ${device.verification_uri} and enter ${device.user_code}'
+
+var token = cli.wait_for_device(device)
+```
+
+`wait_for_device()` polls no more often than the provider allows, and slows
+down when the provider tells it to. A person who declines raises a
+`TokenError` with the code
+`access_denied`, and codes that expire raise one with `expired_token`. A
+tool that runs on other people's machines can't keep a secret, so register
+it as a public client and leave `client_secret` out.
+
+### Protecting an API
+
+An API that accepts access tokens checks them with
+`middleware.jwt_auth()`, which handles the `Authorization` header, the
+scopes and the RFC 6750 challenges. `http.oauth2` gives it a verifier for
+each kind of token.
+
+Tokens that are JWTs, as RFC 9068 describes, are checked against the
+issuer's published keys:
+
+```zuri,ignore
+server.use(
+  middleware.jwt_auth(
+    oauth2.jwt_verifier('https://login.example.com', { audience: 'orders' }),
+    { scopes: ['orders:read'] },
+  ),
+)
+```
+
+`audience` is required, so that a token the same issuer made for another of
+its APIs is refused. The issuer's keys are fetched when the first token
+arrives, and again when a token names a key that's new, at most once a
+minute.
+
+Tokens that only the issuer can read are checked by asking it, with token
+introspection (RFC 7662). Your API needs its own registration with the
+issuer to ask:
+
+```zuri,ignore
+var issuer = oauth2.discover('https://login.example.com', {
+  client_id: 'orders-api',
+  client_secret: env.require('ORDERS_API_SECRET'),
+})
+
+server.use(middleware.jwt_auth(issuer.introspector()))
+```
+
+An answer for an active token is kept for a minute, so a client making many
+requests doesn't cost a round trip each. A token revoked in that minute is
+still accepted until the answer expires. Pass `{ cache_for: 0 }` to ask
+about every request.
+
+### Revoking a Token
+
+When a visitor signs out, tell the provider their token is no longer
+needed:
+
+```zuri,ignore
+github.revoke(token)
+```
+
+For a token with a refresh token, `revoke()` revokes the refresh token,
+which ends the grant and the access tokens issued under it.
+
+### Client Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `client_id` | required | The client's identifier at the provider |
+| `client_secret` | `nil` | The client's secret. Leave it out for a public client, such as a command-line tool. |
+| `redirect_uri` | `nil` | Where the provider sends a visitor back to, as registered with it |
+| `scopes` | `[]` | The scopes asked for when a call doesn't name its own |
+| `issuer` | from `discover()` | The provider's issuer identifier, which ID tokens are checked against |
+| `authorization_url`, `token_url`, `revocation_url`, `introspection_url`, `userinfo_url`, `device_authorization_url`, `jwks_url` | from `discover()` | The provider's endpoints. Each is needed only by the calls that use it. |
+| `token_auth_method` | `client_secret_basic` with a secret, `none` without | `client_secret_basic`, `client_secret_post`, `private_key_jwt` or `none` |
+| `signer` | `nil` | For `private_key_jwt`, an object with `sign(payload, options)`, such as a `jwt.Signer` holding the client's private key |
+| `pkce` | `true` | Whether sign-ins use PKCE. Turn it off only for a provider that refuses it. |
+| `clock_tolerance` | `60` | Seconds of difference allowed between your clock and the provider's |
+| `http_client` | a new one | The `HttpClient` that talks to the provider, for a proxy, a certificate authority or timeouts |
+
 ## TLS
 
 ```zuri,ignore
@@ -2520,7 +3272,8 @@ reading doesn't hold up anyone else. Neither does an open WebSocket or event
 stream. A handler does run until it finishes, though, so a slow handler
 delays every other connection. So does a body given to `response.stream()`
 while its producer runs, and a WebSocket that its handler reads with
-`receive()`.
+`receive()`. `http.serve()` can run a slow route in isolates of its own, as
+[Large Uploads and Downloads](#large-uploads-and-downloads) shows.
 
 `http.serve()` runs the same pipeline across a pool of isolates. A single
 accept loop hands each connection to whichever worker takes it next.
@@ -2602,6 +3355,17 @@ server.max_body_size = 100 * 1024 * 1024
 
 A request that declares a body larger than the limit is rejected with `413`
 before any of the body is read, which is exactly what the header is for.
+`server.too_large()` sets a handler for that response, so that people see
+one of your own pages:
+
+```zuri
+server.too_large(@(request, response) {
+  response.html('<h1>That file is too large. The limit is 100 MB.</h1>')
+})
+```
+
+A route registered with `transfer()` isn't subject to `max_body_size`. Its
+handler reads the body itself and can apply a limit of its own.
 
 ### Graceful Shutdown
 
@@ -2626,7 +3390,8 @@ http.serve(app.setup, {
 
 `stop()` closes the listener, which ends the accept loop. Each worker then
 closes its connections, after giving any data already queued on each one a
-chance to be sent, and then `serve()` returns. A handler can do the same by
+chance to be sent, and then `serve()` returns. Transfers that are running or
+waiting get up to 30 seconds to finish first. A handler can do the same by
 calling `close()` on the server its worker was given:
 
 ```zuri,ignore
@@ -2664,6 +3429,29 @@ the connection's address is treated as the client's. That's the right
 default, because those headers are ordinary request headers, which anyone
 can fill with anything.
 
+A load balancer that passes on TCP connections instead of requests, so that
+TLS ends at your server, can't add a header to the request. It can send the
+PROXY protocol instead: a short header before anything else on the
+connection, with the client's address. List the balancers' addresses or
+ranges as `proxy_protocol`:
+
+```zuri,ignore
+http.serve(app.setup, {
+  host: '0.0.0.0',
+  port: 443,
+  cert_chain: cert,
+  private_key: key,
+  proxy_protocol: ['10.0.0.0/8'],
+})
+```
+
+The header is read before the TLS handshake, without holding up other
+connections, and the client's address in it becomes the `remote_address` of
+every request on the connection. Connections from other addresses are
+served as usual. A connection from a listed address without a valid header
+is closed, and reported to `on_error()` listeners. The header itself is
+described in [Behind a Load Balancer](ch12-00-networking.md#behind-a-load-balancer).
+
 ## Requests the Module Rejects
 
 Part of this module's job is to reject certain requests. It's worth listing
@@ -2696,12 +3484,14 @@ them explicitly, because other implementations would accept each of these:
 | `http.cookies` | `Cookie`, `CookieJar` and both cookie header formats |
 | `http.session` | `Session`, `SessionStore`, `FileStore`, `MemoryStore` |
 | `http.session.sql` | `SqlStore`, for sessions stored in a database |
+| `http.csrf` | `csrf()`, the middleware against cross-site request forgery, and `CsrfError` |
+| `http.oauth2` | OAuth 2.0 and OpenID Connect: `Client`, `Token`, `BearerAuth`, `JwtVerifier`, `Introspector` |
 | `http.request` | `HttpRequest`, and encoding and decoding query strings |
 | `http.response` | `HttpResponse` |
 | `http.router` | `Router`, `Route`, `RouteMatch` |
 | `http.middleware` | CORS, logging, security headers, authentication, rate limiting |
 | `http.files` | `StaticFiles`, byte ranges and validators |
-| `http.multipart` | `MultipartBuilder`, `UploadedFile` and the parser |
+| `http.multipart` | `MultipartBuilder`, `UploadedFile`, and the parsers for a body in memory and one that is still arriving |
 | `http.negotiate` | Parsing and matching `Accept` headers |
 | `http.body` | Message framing, chunked encoding and content codings |
 | `http.h1` | The HTTP/1.1 wire format |
@@ -2718,10 +3508,12 @@ Two other standard library modules work with this one without it depending
 on either of them. `HttpRequest.validate()` accepts a schema from
 `validate`, and `middleware.jwt_auth()` accepts a verifier from `jwt`. Both
 rely on duck typing, so a server that doesn't use them never loads either
-module.
+module. `http.oauth2` does use `jwt`, to check ID tokens and access tokens,
+which is why it's an import of its own.
 
 Every error this module raises descends from `HttpError`:
 `ProtocolError` for a malformed message, `ConnectionError` for a
 connection that failed, `TimeoutError`, `TooLargeError`,
-`TooManyRedirectsError`, `StatusError`, `UnsupportedProtocolError` and
-`SessionError`.
+`TooManyRedirectsError`, `StatusError`, `UnsupportedProtocolError`,
+`SessionError`, `CsrfError`, and `OAuthError` with the errors `http.oauth2`
+raises under it.

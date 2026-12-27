@@ -1,0 +1,9 @@
+first line
+second
+(72 61 77 c3 bf 62 79 74 65 73)
+(31 32 33)
+true
+reply
+the peer sent a line longer than 10 bytes
+ValueError closed: the connection ended in the middle of a line
+true

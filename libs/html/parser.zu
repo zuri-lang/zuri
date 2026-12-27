@@ -22,6 +22,7 @@
 import .node
 import .tokenizer
 import .elements
+import .xml
 
 import .namespaces { HTML_NAMESPACE, SVG_NAMESPACE, MATHML_NAMESPACE }
 
@@ -60,6 +61,9 @@ var _BLOCK_TAGS = [
 # another.
 var _HEADING_TAGS = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']
 
+# What button scope stops at, besides the elements every scope stops at.
+var _BUTTON = ['button']
+
 # What "clear the stack back to a table context" stops at.
 var _TABLE_CONTEXT = ['table', 'template', 'html']
 
@@ -71,6 +75,10 @@ var _TABLE_ROW_CONTEXT = ['tr', 'template', 'html']
 
 # Elements that foster parenting redirects insertions out of.
 var _FOSTER_PARENTS = ['table', 'tbody', 'tfoot', 'thead', 'tr']
+
+# How deeply elements nest by default, counting `<html>`: the 512 that
+# Blink and WebKit allow below the root, and the root itself.
+var _DEFAULT_ELEMENT_DEPTH = 513
 
 # The start tags "in head" handles by inserting and immediately
 # popping.
@@ -227,6 +235,12 @@ class TreeBuilder {
    */
   var open_elements = []
 
+  # Whether a `<p>` is in button scope with each open element as the
+  # current node. Nearly every start tag asks, so the answers are kept
+  # instead of searching the whole stack each time. The list only covers
+  # the elements that were there at the last question.
+  var _paragraphs = []
+
   /**
    * The list of active formatting elements, holding `FormattingEntry`
    * instances. Marker entries separate the formatting context of
@@ -287,6 +301,14 @@ class TreeBuilder {
   var foster_parenting = false
 
   /**
+   * How deeply elements and comments can nest, counting the root
+   * element, or `-1` for no limit. Once that many elements are open,
+   * the next element or comment goes beside the current node instead of
+   * inside it.
+   */
+  var max_element_depth = _DEFAULT_ELEMENT_DEPTH
+
+  /**
    * Character tokens collected by the "in table text" insertion mode
    * before it decides whether they are legal where they landed.
    */
@@ -309,7 +331,8 @@ class TreeBuilder {
 
   /**
    * @param Tokenizer source
-   * @param ?dict options `scripting` (default `false`).
+   * @param ?dict options `scripting` (default `false`) and
+   *    `max_element_depth` (513 by default).
    * @constructor
    */
   @new(source, options: ?dict) {
@@ -321,10 +344,15 @@ class TreeBuilder {
     self.document = node.Document()
     self.errors = []
     self.open_elements = []
+    self._paragraphs = []
     self.formatting = []
     self.template_modes = []
     self.pending_characters = []
     self.scripting = options.get('scripting', false)
+    self.max_element_depth = options.get(
+      'max_element_depth',
+      _DEFAULT_ELEMENT_DEPTH,
+    )
   }
 
   # ==========================================================
@@ -586,7 +614,33 @@ class TreeBuilder {
    * @returns ?Element
    */
   _pop() {
-    return self.open_elements.pop()
+    var popped = self.open_elements.pop()
+
+    self._forget_paragraphs(self.open_elements.length())
+
+    return popped
+  }
+
+  /**
+   * Drops what is known about paragraphs from the open element at _at_
+   * upwards, because the stack changed there.
+   *
+   * @param number at
+   */
+  _forget_paragraphs(at: number) {
+    while self._paragraphs.length() > at {
+      self._paragraphs.pop()
+    }
+  }
+
+  /**
+   * Takes the element at _at_ off the stack, wherever it is.
+   *
+   * @param number at
+   */
+  _remove_open(at: number) {
+    self.open_elements.remove_at(at)
+    self._forget_paragraphs(at)
   }
 
   /**
@@ -721,14 +775,28 @@ class TreeBuilder {
   }
 
   /**
-   * "In button scope", which additionally stops at a `<button>`. This
-   * is what makes `<p><button><p>` produce nested paragraphs.
+   * Whether a `<p>` is "in button scope", which additionally stops at a
+   * `<button>`. This is what makes `<p><button><p>` produce nested
+   * paragraphs.
    *
-   * @param string name
    * @returns bool
    */
-  _has_in_button_scope(name: string) {
-    return self._in_scope([name], ['button'])
+  _has_paragraph() {
+    var known = self._paragraphs
+
+    iter var i = known.length(); i < self.open_elements.length(); i++ {
+      var element = self.open_elements[i]
+
+      if element.is_html() and element.tag_name == 'p' {
+        known.append(true)
+      } else if i == 0 or self._is_scope_barrier(element, _BUTTON) {
+        known.append(false)
+      } else {
+        known.append(known[i - 1])
+      }
+    }
+
+    return !known.is_empty() and known.last()
   }
 
   /**
@@ -999,10 +1067,16 @@ class TreeBuilder {
    * table instead of being dropped, which is why a stray `<div>`
    * inside a `<table>` still shows up in the tree.
    *
+   * With _limited_, as for an element or a comment, a tree that already
+   * holds `max_element_depth` open elements gets the node beside the
+   * current node instead of inside it. Blink and WebKit keep deep
+   * documents in bounds the same way, and text goes inside as usual.
+   *
    * @param ?Element override_target
+   * @param ?bool limited
    * @returns dict
    */
-  _insertion_place(override_target) {
+  _insertion_place(override_target, limited: ?bool) {
     var target = override_target
 
     if target == nil {
@@ -1015,6 +1089,8 @@ class TreeBuilder {
         target.is_html() and
         _FOSTER_PARENTS.contains(target.tag_name) {
       place = self._foster_place()
+    } else if limited == true and self._too_deep(target) {
+      place = { host: target.parent_node, before: nil }
     }
 
     # A template never holds its own children; they live in the
@@ -1026,6 +1102,24 @@ class TreeBuilder {
     }
 
     return place
+  }
+
+  /**
+   * Whether an element or comment for _target_ has to go beside it,
+   * because `max_element_depth` elements are already open. A target
+   * whose parent is the document keeps it, since a document has only
+   * one root element.
+   *
+   * @param Node target
+   * @returns bool
+   */
+  _too_deep(target) {
+    var most = self.max_element_depth
+
+    return most >= 0 and
+        self.open_elements.length() >= most and
+        target.parent_node != nil and
+        !target.parent_node.is_document()
   }
 
   /**
@@ -1140,7 +1234,7 @@ class TreeBuilder {
 
     var element = self._create_element(token, namespace)
 
-    self._insert_at(self._insertion_place(nil), element)
+    self._insert_at(self._insertion_place(nil, true), element)
     self.open_elements.append(element)
 
     return element
@@ -1192,7 +1286,7 @@ class TreeBuilder {
    */
   _insert_comment(token, place: ?dict) {
     if place == nil {
-      place = self._insertion_place(nil)
+      place = self._insertion_place(nil, true)
     }
 
     self._insert_at(place, node.Comment(token.data))
@@ -1520,7 +1614,7 @@ class TreeBuilder {
       }
 
       if entry_at < 0 {
-        self.open_elements.remove_at(at)
+        self._remove_open(at)
         continue
       }
 
@@ -1531,6 +1625,7 @@ class TreeBuilder {
 
       self.formatting[entry_at] = FormattingEntry(replacement, entry.token)
       self.open_elements[at] = replacement
+      self._forget_paragraphs(at)
 
       if id(last) == id(furthest_block) {
         bookmark = entry_at + 1
@@ -1572,11 +1667,12 @@ class TreeBuilder {
     var old_at = self._stack_index(formatting_element)
 
     if old_at >= 0 {
-      self.open_elements.remove_at(old_at)
+      self._remove_open(old_at)
     }
 
     var block_at = self._stack_index(furthest_block)
     self.open_elements.insert(wrapper, block_at + 1)
+    self._forget_paragraphs(block_at + 1)
   }
 
   # ==========================================================
@@ -2002,7 +2098,7 @@ class TreeBuilder {
         var at = self._stack_index(self.head_element)
 
         if at >= 0 {
-          self.open_elements.remove_at(at)
+          self._remove_open(at)
         }
 
         return
@@ -2127,7 +2223,7 @@ class TreeBuilder {
     }
 
     if _BLOCK_TAGS.contains(name) {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2136,7 +2232,7 @@ class TreeBuilder {
     }
 
     if _HEADING_TAGS.contains(name) {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2154,7 +2250,7 @@ class TreeBuilder {
     }
 
     if name == 'pre' or name == 'listing' {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2180,7 +2276,7 @@ class TreeBuilder {
     }
 
     if name == 'plaintext' {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2231,7 +2327,7 @@ class TreeBuilder {
     }
 
     if name == 'table' {
-      if self.document.mode != 'quirks' and self._has_in_button_scope('p') {
+      if self.document.mode != 'quirks' and self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2273,7 +2369,7 @@ class TreeBuilder {
     }
 
     if name == 'hr' {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2305,7 +2401,7 @@ class TreeBuilder {
     }
 
     if name == 'xmp' {
-      if self._has_in_button_scope('p') {
+      if self._has_paragraph() {
         self._close_p(token)
       }
 
@@ -2456,7 +2552,7 @@ class TreeBuilder {
       return
     }
 
-    if self._has_in_button_scope('p') {
+    if self._has_paragraph() {
       self._close_p(token)
     }
 
@@ -2501,7 +2597,7 @@ class TreeBuilder {
       }
     }
 
-    if self._has_in_button_scope('p') {
+    if self._has_paragraph() {
       self._close_p(token)
     }
 
@@ -2532,7 +2628,7 @@ class TreeBuilder {
       var still_open = self._stack_index(existing)
 
       if still_open >= 0 {
-        self.open_elements.remove_at(still_open)
+        self._remove_open(still_open)
       }
     }
 
@@ -2580,7 +2676,7 @@ class TreeBuilder {
     }
 
     if name == 'p' {
-      if !self._has_in_button_scope('p') {
+      if !self._has_paragraph() {
         self._error('unexpected-end-tag', token)
         self._insert_element(_synthetic_start('p', token), nil)
       }
@@ -2710,7 +2806,7 @@ class TreeBuilder {
     var at = self._stack_index(form)
 
     if at >= 0 {
-      self.open_elements.remove_at(at)
+      self._remove_open(at)
     }
   }
 
@@ -4471,11 +4567,30 @@ def _same_formatting_shape(a, b) {
  *   if scripting were enabled. With the default, the content of
  *   `<noscript>` is parsed as markup, which suits a program that reads
  *   a page instead of rendering it. Nothing is ever run, either way.
+ * - `xml`, a bool that defaults to `false`: read _source_ as an XML
+ *   document instead, as described in `html.xml`. _source_ can then be
+ *   bytes, which are decoded from their byte order mark or encoding
+ *   declaration.
+ * - `dtd`, a bool that defaults to `true`: with `false`, an XML
+ *   document that has a `<!DOCTYPE>` raises an `XmlError`.
+ * - `max_entity_depth`, a number that defaults to 20: how deeply entity
+ *   references can nest in an XML document.
+ * - `max_entity_expansion`, a number that defaults to 100: how many
+ *   times the length of an XML document the text from its entity
+ *   references and attribute defaults can add up to. Up to 1,048,576
+ *   characters are always allowed.
+ * - `max_element_depth`, a number: how deeply elements can nest,
+ *   counting the root element, or `-1` for no limit. For HTML it's 513
+ *   by default, the depth Blink and WebKit allow. Once that many
+ *   elements are open, the next element or comment goes beside the
+ *   current node instead of inside it, so the content is all there but
+ *   nests no deeper. For XML it's 256 by default, and a document that
+ *   nests deeper raises an `XmlError`.
  *
- * The source is treated as UTF-8 text that has already been decoded.
- * There's no character set detection, byte order mark handling or
- * `<meta charset>` processing, because a Zuri string is already Unicode
- * by the time it gets here.
+ * An HTML source is treated as UTF-8 text that has already been
+ * decoded. There is no character set detection, byte order mark handling
+ * or `<meta charset>` processing, because a Zuri string is already
+ * Unicode by the time it gets here.
  *
  * ```zuri-repl
  * %> import html
@@ -4486,14 +4601,36 @@ def _same_formatting_shape(a, b) {
  * '<body><p>Hello</p><p>World</p></body>'
  * ```
  *
- * @param string source
+ * An XML document has no error recovery. The first well-formedness
+ * error raises an `XmlError` with the position it was found at.
+ *
+ * ```zuri
+ * import html
+ *
+ * var doc = html.parse('<feed><entry id="1"/><entry id="2"/></feed>', { xml: true })
+ *
+ * echo doc.content_type()                         # application/xml
+ * echo doc.query_selector_all('entry').length()   # 2
+ * echo doc.outer_html()   # <feed><entry id="1"/><entry id="2"/></feed>
+ * ```
+ *
+ * @param string|bytes source
  * @param ?dict options
  * @returns Document
+ * @throws XmlError when `xml` is `true` and _source_ is not well-formed
+ *   XML.
+ * @throws TypeError when _source_ is bytes and `xml` is not `true`.
  */
-def parse(source: string, options: ?dict) {
+def parse(source: string|bytes, options: ?dict) {
   if options == nil {
     options = {}
   }
+
+  if options.get('xml', false) == true {
+    return xml.parse(source, options)
+  }
+
+  _require_text(source)
 
   var scripting = options.get('scripting', false)
 
@@ -4502,15 +4639,22 @@ def parse(source: string, options: ?dict) {
     auto_content_state: false,
   })
 
-  return TreeBuilder(stream, { scripting }).run()
+  return TreeBuilder(stream, {
+    scripting,
+    max_element_depth: options.get('max_element_depth', _DEFAULT_ELEMENT_DEPTH),
+  })
+      .run()
 }
 
 /**
- * Reads the file at _path_ and parses it as HTML.
+ * Reads the file at _path_ and parses it as HTML, or as XML with
+ * `{ xml: true }`.
  *
- * The file is read as UTF-8. Bytes that aren't valid UTF-8 are replaced
- * with U+FFFD, instead of causing an error, so a file with the wrong
- * encoding still produces something you can inspect.
+ * An HTML file is read as UTF-8. Bytes that are not valid UTF-8 are
+ * replaced with U+FFFD, instead of causing an error, so a file with the
+ * wrong encoding still produces something you can inspect. An XML file
+ * is read as bytes, and decoded from its byte order mark or encoding
+ * declaration.
  *
  * ```zuri
  * import html
@@ -4523,8 +4667,14 @@ def parse(source: string, options: ?dict) {
  * @param ?dict options The same options as for `parse()`.
  * @returns Document
  * @throws Error if the file can't be read.
+ * @throws XmlError when `xml` is `true` and the file is not well-formed
+ *   XML.
  */
 def parse_file(path: string, options: ?dict) {
+  if options != nil and options.get('xml', false) == true {
+    return xml.parse(file(path, 'rb').read(), options)
+  }
+
   var handle = file(path)
   var source = handle.read()
 
@@ -4547,6 +4697,10 @@ def parse_file(path: string, options: ?dict) {
  * children are detached from any document, ready to be inserted
  * wherever you want them.
  *
+ * With `{ xml: true }`, _source_ is read as XML content. The namespace
+ * prefixes in scope at _context_ are in scope for _source_ as well, and
+ * a string or `nil` for _context_ means none but `xml`.
+ *
  * ```zuri-repl
  * %> import html
  * %> html.parse_fragment('<td>x', 'tr').inner_html()
@@ -4555,15 +4709,24 @@ def parse_file(path: string, options: ?dict) {
  * 'x'
  * ```
  *
- * @param string source
+ * @param string|bytes source
  * @param {?Element|string} context
  * @param ?dict options The same options `parse()` takes.
  * @returns DocumentFragment
+ * @throws XmlError when `xml` is `true` and _source_ is not well-formed
+ *   XML.
+ * @throws TypeError when _source_ is bytes and `xml` is not `true`.
  */
-def parse_fragment(source: string, context, options: ?dict) {
+def parse_fragment(source: string|bytes, context, options: ?dict) {
   if options == nil {
     options = {}
   }
+
+  if options.get('xml', false) == true {
+    return xml.parse_fragment(source, context, options)
+  }
+
+  _require_text(source)
 
   var scripting = options.get('scripting', false)
   var element = _fragment_context_element(context)
@@ -4573,7 +4736,10 @@ def parse_fragment(source: string, context, options: ?dict) {
     auto_content_state: false,
   })
 
-  var builder = TreeBuilder(stream, { scripting })
+  var builder = TreeBuilder(stream, {
+    scripting,
+    max_element_depth: options.get('max_element_depth', _DEFAULT_ELEMENT_DEPTH),
+  })
   var root = builder.prepare_fragment(element)
 
   builder.run()
@@ -4585,6 +4751,21 @@ def parse_fragment(source: string, context, options: ?dict) {
   }
 
   return fragment
+}
+
+/**
+ * Raises a `TypeError` when _source_ is bytes, since HTML is read from
+ * text that has already been decoded.
+ *
+ * @param string|bytes source
+ * @throws TypeError
+ */
+def _require_text(source) {
+  if !is_string(source) {
+    raise TypeError(
+      'HTML is read from a string. Decode the bytes first, or pass { xml: true } for an XML document',
+    )
+  }
 }
 
 /**

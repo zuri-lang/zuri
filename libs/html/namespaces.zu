@@ -1,7 +1,7 @@
 /**
  * @module html.namespaces
  *
- * The five namespace URIs that the HTML parser uses.
+ * The six namespace URIs that the HTML and XML parsers use.
  *
  * They're in a module of their own, with no imports, because almost
  * every other module in `html` needs them when it's loaded, and a

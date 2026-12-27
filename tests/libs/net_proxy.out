@@ -1,0 +1,14 @@
+asked for name localhost
+socks5h: hello from the target / ping
+asked for address 127.0.0.1
+socks5: hello from the target / ping
+asked for name localhost
+socks5 with credentials: hello from the target / ping
+refused: wrong credentials
+wrong password: true the proxy rejected the user name or password
+socks4 user grace host localhost
+socks4a: hello from the target / ping
+CONNECT localhost HTTP/1.1
+http connect: hello from the target / ping
+parsed: socks5h ::1 9050 nil
+unknown scheme refused: true

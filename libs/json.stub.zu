@@ -77,10 +77,13 @@ def encode(value, compact, max_depth) {}
  * @param string value: The string to decode
  * @param ?bool allow_comments: Can be set to enable/disable
  *    C-style comments in json [default = true]
- * @raises Error: If the json is invalid.
+ * @param ?number max_depth: How deeply arrays and objects can nest,
+ *    default = 1024. This keeps a small text from an untrusted source
+ *    from using up the call stack.
+ * @raises Error: If the json is invalid or nests too deeply.
  * @returns object
  */
-def decode(value, allow_comments) {}
+def decode(value, allow_comments, max_depth) {}
 
 /**
  * Parses a file containing json data.
@@ -88,11 +91,14 @@ def decode(value, allow_comments) {}
  * @param string path
  * @param ?bool allow_comments: Can be set to enable/disable
  *    C-style comments in json [default = true]
+ * @param ?number max_depth: How deeply arrays and objects can nest,
+ *    default = 1024. This keeps a small text from an untrusted source
+ *    from using up the call stack.
  * @raises Error: If the file cannot be read or if the json is
- *    invalid.
+ *    invalid or nests too deeply.
  * @returns object
  */
-def parse(path, allow_comments) {}
+def parse(path, allow_comments, max_depth) {}
 
 /**
  * Dumps the given value into a json file at the specified path.

@@ -1,0 +1,35 @@
+/**
+ * `TcpStream.connect()` with a timeout, given a host name: it resolves
+ * the name and tries each address, as it does without a timeout.
+ */
+
+import net
+
+var listener = net.TcpStream()
+
+listener.bind('127.0.0.1:0')
+
+var port = listener.local_address().port()
+var client = net.TcpStream()
+
+client.connect('localhost:${port}', 2000)
+echo client.is_connected()
+
+var accepted = listener.accept()
+
+client.write_all('ping')
+echo accepted.read(4).to_string()
+client.close()
+accepted.close()
+
+# Nothing listens on the port any more, so every address refuses.
+listener.close()
+
+var refused = net.TcpStream()
+
+catch {
+  refused.connect('localhost:${port}', 2000)
+  echo 'connected'
+} as error {
+  echo 'refused'
+}

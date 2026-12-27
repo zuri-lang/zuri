@@ -80,6 +80,38 @@ assert file(inner).exists(),
     'a temp directory created by create_temp_dir() must be a genuinely usable directory'
 ok('a temp directory created by create_temp_dir() can hold real files')
 
+# ---------------------------------------------------------------------------
+# A folder of your own
+# ---------------------------------------------------------------------------
+var f4 = os.create_temp_file('zuri-test-', '.txt', d1)
+var d3 = os.create_temp_dir('zuri-test-dir-', d1)
+assert os.dir_name(f4) == d1 and file(f4).exists(),
+    'create_temp_file() must create the file in the folder given'
+assert os.dir_name(d3) == d1 and os.dir_exists(d3),
+    'create_temp_dir() must create the directory in the folder given'
+assert os.create_temp_file('zuri-test-', '.txt', d1) != f4,
+    'two files in the same folder must never collide'
+ok('both create in a folder of your own')
+
+# ---------------------------------------------------------------------------
+# Permissions
+# ---------------------------------------------------------------------------
+var shared = os.create_temp_file('zuri-test-')
+
+if os.platform != 'windows' {
+  for path in [shared, f4] {
+    assert (file(path).stats().mode & 0c777) == 0c600,
+        'only the owner may read or write a temp file'
+  }
+
+  for path in [d1, d3] {
+    assert (file(path).stats().mode & 0c777) == 0c700,
+        'only the owner may use a temp directory'
+  }
+}
+ok('only the owner can use what they create')
+
+file(shared).delete()
 os.remove_dir(d1, true)
 os.remove_dir(d2, true)
 

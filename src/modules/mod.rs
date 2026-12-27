@@ -13,6 +13,7 @@ mod base64;
 mod compress;
 pub(crate) mod compress_util;
 mod crypto;
+pub(crate) mod crypto_util;
 mod date;
 mod ffi;
 pub(crate) mod ffi_util;
@@ -37,6 +38,7 @@ pub(crate) mod os_util;
 mod sqlite;
 pub(crate) mod sqlite_util;
 mod r#struct;
+mod tls_roots;
 mod zuri_compile;
 mod zuri_lex;
 mod zuri_parse;
@@ -56,6 +58,20 @@ const READ_SCRATCH_LIMIT: usize = 1 << 20;
 
 thread_local! {
   static READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Repeats a blocking socket call that a signal interrupted before it
+/// did anything, as `read_exact` and `write_all` already do. The call
+/// is still wanted; only the signal's arrival stopped it.
+pub(crate) fn retry_interrupted<T>(
+  mut call: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+  loop {
+    match call() {
+      Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+      other => return other,
+    }
+  }
 }
 
 /// Runs a read of at most `length` bytes and returns the bytes that

@@ -78,6 +78,21 @@ assert mime.mime_to_extension('does/not-exist') == nil,
     'mime_to_extension() must return nil for an unregistered mime type'
 ok('mime_to_extension() correctly reverses detect_from_name()')
 
+for name, type in {
+  'song.ogg': 'audio/ogg',
+  'film.ogv': 'video/ogg',
+  'song.m4a': 'audio/mp4',
+  'song.wav': 'audio/wav',
+  'page.js': 'text/javascript',
+  'page.js.map': 'application/json',
+  'font.ttf': 'font/ttf',
+  'notes.md': 'text/markdown',
+  'notes.markdown': 'text/markdown',
+} {
+  assert mime.detect_from_name(name) == type, '${name} must be ${type}'
+}
+ok('audio files, scripts, fonts and markdown have their current types')
+
 # ---------------------------------------------------------------------------
 # extend()
 # ---------------------------------------------------------------------------

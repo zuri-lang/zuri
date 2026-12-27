@@ -1,0 +1,1657 @@
+/**
+ * @module sftp_server
+ *
+ * The SFTP server: a `FileSystem` served over SSH.
+ *
+ * `SftpServer` answers the `sftp` subsystem of an `SshServer`. It
+ * speaks version 3 of the protocol, the one OpenSSH speaks, with the
+ * OpenSSH extensions its clients use: renaming over an existing file,
+ * hard links, `fsync`, free space, limits, `~` in paths and copying
+ * on the server. It also computes checksums for clients that ask with
+ * `check-file`. Accounts, filesystems and `Permissions` work as they
+ * do for `FtpServer`, so one `FileSystem` can be served over both.
+ *
+ * ```zuri,ignore
+ * import ftp { SftpServer, LocalFileSystem, Permissions }
+ * import ssh
+ *
+ * var server = SftpServer({ host: '0.0.0.0', port: 2222 })
+ *
+ * server.ssh.add_host_key(ssh.load_private(file('/etc/myapp/host_ed25519').read(), nil))
+ * server.add_user('ada', secret, { filesystem: LocalFileSystem('/srv/sftp/ada', nil) })
+ * server.add_user('backup', nil, {
+ *   filesystem: LocalFileSystem('/srv/backups', nil),
+ *   keys: file('/etc/myapp/backup.pub').read(),
+ *   permissions: Permissions({ delete: false }),
+ * })
+ *
+ * server.listen()
+ * ```
+ *
+ * To serve SFTP from an `SshServer` that does other things too, such
+ * as running commands, pass it as `ssh`. Its own handlers then decide
+ * who logs in, and `on_session` decides what each account sees:
+ *
+ * ```zuri,ignore
+ * var files = SftpServer({ ssh: shell_server })
+ *
+ * files.on_session(@(session) {
+ *   session.filesystem = LocalFileSystem('/srv/sftp/${session.username}', nil)
+ * })
+ * ```
+ *
+ * @copyright 2026, Richard Ore and Zuri contributors
+ */
+
+#! part of the ftp module
+
+import compress.checksum
+import hash
+import ssh.authorized_keys
+import ssh.errors as ssh_errors
+import ssh.server { SshServer }
+import ssh.wire { Reader, Writer }
+import struct
+
+import ._password
+import ._sftp
+import .scp
+import .errors { * }
+import .filesystem { normalize, Permissions }
+import .listing
+import .transfer { TransferRecord }
+
+# The largest request accepted, and the most a read or write may move,
+# as OpenSSH's server has them.
+var _MAX_PACKET = 262144
+var _MAX_DATA = _MAX_PACKET - 1024
+
+# Directory entries sent in each READDIR reply.
+var _BATCH = 100
+
+var _CHUNK = 65536
+
+# The options an `SftpServer` passes on to the `SshServer` it makes.
+var _SSH_OPTIONS = [
+  'host',
+  'port',
+  'host_keys',
+  'banner',
+  'login_grace',
+  'idle_timeout',
+  'max_auth_tries',
+  'kex',
+  'ciphers',
+  'macs',
+  'compression',
+]
+
+# What `check-file` computes, best first, by the names the draft gives.
+var _CHECKSUMS = [
+  'sha512',
+  'sha384',
+  'sha256',
+  'sha224',
+  'sha1',
+  'md5',
+  'crc32',
+]
+
+# The extensions announced in the VERSION reply, with their versions.
+var _EXTENSIONS = [
+  ['posix-rename@openssh.com', '1'],
+  ['statvfs@openssh.com', '2'],
+  ['fstatvfs@openssh.com', '2'],
+  ['hardlink@openssh.com', '1'],
+  ['fsync@openssh.com', '1'],
+  ['lsetstat@openssh.com', '1'],
+  ['limits@openssh.com', '1'],
+  ['expand-path@openssh.com', '1'],
+  ['copy-data', '1'],
+  ['home-directory', '1'],
+  ['check-file', ','.join(_CHECKSUMS)],
+]
+
+/**
+ * One SFTP session, or one SCP command, on one channel of an SSH
+ * connection.
+ *
+ * `on_session` sets `filesystem`, and optionally `home` and
+ * `permissions`, to decide what an account sees. `state` is an empty
+ * dictionary for the handlers' own use, kept as long as the session.
+ *
+ * @printable
+ */
+class SftpSession {
+
+  /**
+   * The SSH connection the session runs on.
+   * @type SshSession
+   */
+  var ssh
+
+  /**
+   * The account that logged in.
+   * @type string
+   */
+  var username
+
+  /**
+   * The client's IP address.
+   * @type string
+   */
+  var peer
+
+  /**
+   * The files the session sees.
+   * @type ?FileSystem
+   */
+  var filesystem
+
+  /**
+   * The directory relative paths start from, `/` unless set.
+   * @type string
+   */
+  var home
+
+  /**
+   * What the session may do.
+   * @type Permissions
+   */
+  var permissions
+
+  /**
+   * `sftp`, or `scp` for an SCP command.
+   * @type string
+   */
+  var protocol
+
+  /**
+   * For the handlers' own use.
+   * @type dict
+   */
+  var state
+
+  /**
+   * @param SshSession ssh
+   * @param ?string protocol: `sftp` when not given.
+   */
+  @new(ssh, protocol: ?string) {
+    self.ssh = ssh
+    self.username = ssh.username
+    self.peer = ssh.peer
+    self.protocol = protocol or 'sftp'
+    self.filesystem = nil
+    self.home = '/'
+    self.permissions = Permissions(nil)
+    self.state = {}
+  }
+
+  /**
+   * Turns a path the client sent into a normalised path in the
+   * filesystem's tree, relative to `home`.
+   *
+   * @param string path
+   * @returns string
+   */
+  resolve(path: string) {
+    return normalize(path == '' ? '.' : path, self.home)
+  }
+
+  to_string() {
+    return '<SftpSession ${self.username}@${self.peer}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# An open file or directory, by the handle the client was given.
+class _Handle {
+  @new(path: string, kind: string) {
+    self.path = path
+    self.kind = kind
+    self.reading = false
+    self.writing = false
+    self.append = false
+    self.stream = nil
+    self.mode = nil
+    self.position = 0
+    self.entries = nil
+    self.next = 0
+    self.read_bytes = 0
+    self.written_bytes = 0
+    self.started = time()
+  }
+}
+
+/**
+ * The receiving side of SFTP, and of SCP when it is turned on.
+ *
+ * @printable
+ */
+class SftpServer {
+
+  /**
+   * The SSH server the sessions run on.
+   * @type SshServer
+   */
+  var ssh
+
+  /**
+   * | Option | Default | What it does |
+   * | - | - | - |
+   * | `ssh` | a new `SshServer` | The server to answer the `sftp` subsystem of |
+   * | `filesystem` | none | The `FileSystem` for accounts that have none of their own |
+   * | `home` | `/` | The directory those accounts start in |
+   * | `permissions` | everything | What those accounts may do |
+   * | `max_handles` | `256` | Files and directories a session may have open at once |
+   * | `max_upload` | none | The largest file an upload may make, in bytes |
+   * | `scp` | `false` | Also serve `scp -O` and older clients, over the same accounts |
+   * | `password_hash` | `bcrypt` | How `add_user()` stores passwords: `bcrypt`, or `argon2` for Argon2id |
+   *
+   * Without `ssh`, the options `host`, `port`, `host_keys`, `banner`,
+   * `login_grace`, `idle_timeout`, `max_auth_tries`, `kex`, `ciphers`,
+   * `macs` and `compression` go to the `SshServer` made here, which
+   * lets in only the accounts given to `add_user()`.
+   *
+   * SCP arrives as a command, so with `ssh`, `scp` is up to that
+   * server's own `on_exec` handler, which can pass the command to
+   * `serve_command()`.
+   *
+   * @param ?dict options
+   */
+  @new(options: ?dict) {
+    var given = options == nil ? {} : options
+
+    self.filesystem = given.get('filesystem', nil)
+    self.home = given.get('home', '/')
+    self.permissions = given.get('permissions', Permissions(nil))
+    self.max_handles = given.get('max_handles', 256)
+    self.max_upload = given.get('max_upload', nil)
+    self.scp = given.get('scp', false)
+    self.password_hash = given.get('password_hash', 'bcrypt')
+
+    if self.password_hash != 'bcrypt' and self.password_hash != 'argon2' {
+      raise ValueError(
+        'password_hash must be bcrypt or argon2, not ${self.password_hash}',
+      )
+    }
+
+    self._users = {}
+    self._decoy = nil
+    self._owns_ssh = given.get('ssh', nil) == nil
+
+    self._on_session = nil
+    self._on_transfer = nil
+    self._on_change = nil
+    self._on_close = nil
+    self._on_error = nil
+
+    if self._owns_ssh {
+      var settings = {}
+
+      for name in _SSH_OPTIONS {
+        if given.contains(name) {
+          settings[name] = given[name]
+        }
+      }
+
+      self.ssh = SshServer(settings)
+      self.ssh.on_password(
+        @(session, password) => self.check_password(session.username, password),
+      )
+      self.ssh.on_publickey(@(session, key) => self.find_key(session, key))
+
+      if self.scp {
+        self.ssh.on_exec(@(session, channel, command) {
+          if !self.serve_command(session, channel, command) {
+            channel.write_stderr(
+              'This server only copies files, with SFTP or SCP.\n',
+            )
+            channel.exit(1)
+          }
+        })
+      }
+    } else {
+      self.ssh = given.ssh
+    }
+
+    self.ssh.add_subsystem(
+      'sftp',
+      @(session, channel) => self.serve_channel(session, channel),
+    )
+  }
+
+  /**
+   * Called with the `SftpSession` when a client starts SFTP or an SCP
+   * command, after it has logged in. Set `session.filesystem`, and optionally `home` and
+   * `permissions`, to decide what the account sees; an account given
+   * to `add_user()` already has its own. Returning `false` refuses.
+   *
+   * @param function(1) handler
+   * @returns SftpServer itself.
+   */
+  on_session(handler) {
+    self._on_session = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session and a `TransferRecord` each time a client
+   * closes a file it read or wrote, and for files still open when a
+   * session ends.
+   *
+   * @param function(2) handler
+   * @returns SftpServer itself.
+   */
+  on_transfer(handler) {
+    self._on_transfer = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session and a description of each change a client
+   * makes besides writing files: `{ action, path }`, with `to` for a
+   * rename. `action` is `delete`, `rename`, `mkdir`, `rmdir`, `chmod`,
+   * `set_times`, `link` or `truncate`.
+   *
+   * @param function(2) handler
+   * @returns SftpServer itself.
+   */
+  on_change(handler) {
+    self._on_change = handler
+
+    return self
+  }
+
+  /**
+   * Called with the session when it ends, however it ended.
+   *
+   * @param function(1) handler
+   * @returns SftpServer itself.
+   */
+  on_close(handler) {
+    self._on_close = handler
+
+    return self
+  }
+
+  /**
+   * Called with an error and the session when something fails inside
+   * the server. Errors a client causes, such as asking for a file that
+   * isn't there, are answered and not reported.
+   *
+   * @param function(2) handler
+   * @returns SftpServer itself.
+   */
+  on_error(handler) {
+    self._on_error = handler
+
+    return self
+  }
+
+  /**
+   * Adds an account, for servers with a handful of users. The password
+   * is kept only as a hash: bcrypt by default, or Argon2id when the
+   * server was created with `password_hash: 'argon2'`.
+   *
+   * @param string username
+   * @param ?string password: `nil` for an account that logs in only
+   *    with a key.
+   * @param dict options: `filesystem`, the `FileSystem` to serve;
+   *    optionally `home` and `permissions`; and `keys`, the public keys
+   *    the account may log in with, as the text of an
+   *    `authorized_keys` file or a list of `PublicKey` and
+   *    `AuthorizedKey` objects.
+   * @returns SftpServer itself.
+   * @throws StateError if the server was given an `SshServer`, whose
+   *    own handlers decide who logs in.
+   */
+  add_user(username: string, password: ?string, options: dict) {
+    if !self._owns_ssh {
+      raise StateError(
+        'add_user() needs the SshServer SftpServer makes; the one given decides who logs in',
+      )
+    }
+
+    if options.get('filesystem', nil) == nil {
+      raise ValueError('add_user() needs a filesystem for ${username}')
+    }
+
+    self._users[username] = {
+      hash: password == nil
+          ? nil
+          : _password.hash(password, self.password_hash),
+      keys: _key_entries(options.get('keys', nil)),
+      filesystem: options.filesystem,
+      home: options.get('home', '/'),
+      permissions: options.get('permissions', Permissions(nil)),
+    }
+
+    return self
+  }
+
+  /**
+   * Whether a password is right for an account added with
+   * `add_user()`. An unknown account takes as long to refuse as a
+   * known one, so the time doesn't tell which accounts exist.
+   *
+   * @param string username
+   * @param string password
+   * @returns bool
+   * @internal
+   */
+  check_password(username: string, password: string) {
+    var user = self._users.get(username, nil)
+
+    if user == nil or user.hash == nil {
+      if self._decoy == nil {
+        self._decoy = _password.hash('not a password', self.password_hash)
+      }
+
+      _password.matches(password, self._decoy)
+
+      return false
+    }
+
+    return _password.matches(password, user.hash)
+  }
+
+  /**
+   * The entry that lets a key log in to an account added with
+   * `add_user()`, if any.
+   *
+   * @param SshSession session
+   * @param PublicKey key
+   * @returns ?AuthorizedKey
+   * @internal
+   */
+  find_key(session, key) {
+    var user = self._users.get(session.username, nil)
+
+    if user == nil {
+      return nil
+    }
+
+    return authorized_keys.find(user.keys, key, session.username, session.peer)
+  }
+
+  /**
+   * Binds the listening socket without accepting anything yet.
+   *
+   * @returns SftpServer itself.
+   */
+  bind() {
+    self.ssh.bind()
+
+    return self
+  }
+
+  /**
+   * The address the server listens on.
+   *
+   * @returns SocketAddr
+   */
+  address() {
+    return self.ssh.address()
+  }
+
+  /**
+   * Accepts one connection and serves it to the end.
+   *
+   * @returns SftpServer itself.
+   */
+  accept() {
+    self.ssh.accept()
+
+    return self
+  }
+
+  /**
+   * Serves connections one after another until `close()`.
+   *
+   * @returns SftpServer itself.
+   */
+  listen() {
+    self.ssh.listen()
+
+    return self
+  }
+
+  /**
+   * Stops listening.
+   *
+   * @returns SftpServer itself.
+   */
+  close() {
+    self.ssh.close()
+
+    return self
+  }
+
+  /**
+   * Serves SFTP on a channel whose client asked for the `sftp`
+   * subsystem. The `SshServer` calls this; call it yourself only for a
+   * subsystem registered under another name.
+   *
+   * @param SshSession ssh_session
+   * @param Channel channel
+   */
+  serve_channel(ssh_session, channel) {
+    var session = self._start(ssh_session, channel, 'sftp')
+
+    if session != nil {
+      _Service(self, session, channel).start()
+    }
+  }
+
+  /**
+   * Serves an SCP command, `scp -t` or `scp -f`, with the account's
+   * filesystem and permissions. With an `SshServer` of your own, call
+   * this from its `on_exec` handler; it returns `false`, having done
+   * nothing, for any other command.
+   *
+   * @param SshSession ssh_session
+   * @param Channel channel
+   * @param string command
+   * @returns bool whether the command was an SCP one.
+   */
+  serve_command(ssh_session, channel, command: string) {
+    var parsed = nil
+
+    catch {
+      parsed = scp.parse_command(command)
+    } as error {
+      channel.write(bytes([2]) + '${error.message}\n'.to_bytes())
+      channel.exit(1)
+
+      return true
+    }
+
+    if parsed == nil {
+      return false
+    }
+
+    var session = self._start(ssh_session, channel, 'scp')
+
+    if session == nil {
+      return true
+    }
+
+    var status = 1
+
+    catch {
+      status = scp.serve(self, session, channel, parsed)
+    } as error {
+      if !instance_of(error, ssh_errors.SshError) and
+          !instance_of(error, ConnectionClosed) {
+        self.report(error, session)
+      }
+    }
+
+    catch {
+      channel.exit(status)
+    } as error {
+      # The client has gone.
+    }
+
+    self.closed(session)
+
+    return true
+  }
+
+  # The session for an account, with what `add_user()` or `on_session`
+  # gave it, or nil after refusing it.
+  _start(ssh_session, channel, protocol: string) {
+    var session = SftpSession(ssh_session, protocol)
+    var user = self._owns_ssh ? self._users.get(ssh_session.username, nil) : nil
+
+    if user != nil {
+      session.filesystem = user.filesystem
+      session.home = user.home
+      session.permissions = user.permissions
+    } else {
+      session.filesystem = self.filesystem
+      session.home = self.home
+      session.permissions = self.permissions
+    }
+
+    if self._on_session != nil {
+      var decide = self._on_session
+
+      if decide(session) == false {
+        channel.exit(1)
+
+        return nil
+      }
+    }
+
+    if session.filesystem == nil {
+      self.report(
+        StateError(
+          'no filesystem for ${session.username}; set one in on_session',
+        ),
+        session,
+      )
+      channel.exit(1)
+
+      return nil
+    }
+
+    session.home = normalize(session.home, '/')
+
+    return session
+  }
+
+  /**
+   * @internal
+   */
+  report(error, session) {
+    if self._on_error == nil {
+      return
+    }
+
+    var callback = self._on_error
+
+    catch {
+      callback(error, session)
+    } as failure {
+      # An error handler that fails has nowhere left to report to.
+    }
+  }
+
+  /**
+   * @internal
+   */
+  record(session, handle, direction: string, completed: bool) {
+    if self._on_transfer == nil {
+      return
+    }
+
+    var callback = self._on_transfer
+
+    catch {
+      callback(
+        session,
+        TransferRecord({
+          direction,
+          path: handle.path,
+          bytes: direction == 'upload'
+              ? handle.written_bytes
+              : handle.read_bytes,
+          started: handle.started,
+          seconds: time() - handle.started,
+          username: session.username,
+          peer: session.peer,
+          protocol: session.protocol,
+          binary: true,
+          completed,
+        }),
+      )
+    } as error {
+      self.report(error, session)
+    }
+  }
+
+  /**
+   * @internal
+   */
+  changed(session, action: string, path: string, to: ?string) {
+    if self._on_change == nil {
+      return
+    }
+
+    var callback = self._on_change
+    var event = { action, path }
+
+    if to != nil {
+      event.to = to
+    }
+
+    catch {
+      callback(session, event)
+    } as error {
+      self.report(error, session)
+    }
+  }
+
+  /**
+   * @internal
+   */
+  closed(session) {
+    if self._on_close == nil {
+      return
+    }
+
+    var callback = self._on_close
+
+    catch {
+      callback(session)
+    } as error {
+      self.report(error, session)
+    }
+  }
+
+  to_string() {
+    return '<SftpServer ${self.ssh.host}:${self.ssh.port}>'
+  }
+
+  @to_string() {
+    return self.to_string()
+  }
+}
+
+# The keys `add_user()` was given, as `AuthorizedKey` entries.
+def _key_entries(keys) {
+  if keys == nil {
+    return []
+  }
+
+  if is_string(keys) {
+    return authorized_keys.parse(keys)
+  }
+
+  var found = []
+
+  for key in keys {
+    if is_string(key) {
+      found.extend(authorized_keys.parse(key))
+    } else if instance_of(key, authorized_keys.AuthorizedKey) {
+      found.append(key)
+    } else {
+      found.append(authorized_keys.AuthorizedKey(key, {}))
+    }
+  }
+
+  return found
+}
+
+# One session's conversation. Requests are answered as they arrive on
+# the channel, from the connection's event loop, so a session never
+# holds up the other channels of its connection.
+class _Service {
+  @new(server, session, channel) {
+    self._server = server
+    self._session = session
+    self._files = session.filesystem
+    self._channel = channel
+    self._buffer = bytes(0)
+    self._handles = {}
+    self._next_handle = 1
+    self._started = false
+    self._busy = false
+    self._stopping = false
+    self._finished = false
+  }
+
+  start() {
+    self._channel.state.on_data = @(opened) => self._receive()
+    self._channel.state.on_eof = @(opened) => self._receive()
+    self._channel.state.on_close = @(opened) => self._receive()
+
+    # The client may have sent INIT before the subsystem started.
+    self._receive()
+  }
+
+  # Answers every complete request that has arrived. Writing a reply
+  # can read the connection while it waits for the client's window,
+  # which delivers more data and calls this again; that call returns at
+  # once and leaves the data on the channel for the loop below.
+  _receive() {
+    if self._busy or self._finished {
+      return
+    }
+
+    self._busy = true
+
+    catch {
+      self._drain()
+    } as error {
+      self._stopping = true
+
+      if !instance_of(error, ssh_errors.SshError) {
+        self._server.report(error, self._session)
+      }
+    }
+
+    self._busy = false
+
+    if self._stopping or self._channel.eof_received or self._channel.closed {
+      self._finish()
+    }
+  }
+
+  _drain() {
+    while !self._stopping and !self._channel.closed {
+      var incoming = self._channel.take_available(false)
+
+      if incoming.is_empty() {
+        return
+      }
+
+      self._buffer.extend(incoming)
+
+      var at = 0
+
+      while !self._stopping and self._buffer.length() - at >= 4 {
+        var length = struct.unpack('N:v', self._buffer, at).v
+
+        if length == 0 or length > _MAX_PACKET {
+          raise RemoteError('an SFTP request of ${length} bytes', nil)
+        }
+
+        if self._buffer.length() - at - 4 < length {
+          break
+        }
+
+        var packet = self._buffer[at + 4, at + 4 + length]
+
+        at += 4 + length
+        self._answer(packet)
+      }
+
+      if at > 0 {
+        self._buffer = self._buffer[at, self._buffer.length()]
+      }
+    }
+  }
+
+  _finish() {
+    if self._finished {
+      return
+    }
+
+    self._finished = true
+
+    for id, handle in self._handles {
+      self._close_handle(handle, false)
+    }
+
+    self._handles = {}
+
+    if !self._channel.closed {
+      catch {
+        self._channel.exit(0)
+      } as error {
+        # The connection has gone.
+      }
+    }
+
+    self._server.closed(self._session)
+  }
+
+  _send(payload: bytes) {
+    self._channel.write(struct.pack('N', payload.length()) + payload)
+  }
+
+  _status(id: number, code: number, message: string) {
+    self._send(
+      Writer()
+          .byte(_sftp.STATUS)
+          .uint32(id)
+          .uint32(code)
+          .string(message)
+          .string('en')
+          .to_bytes(),
+    )
+  }
+
+  _ok(id: number) {
+    self._status(id, _sftp.OK, 'Success')
+  }
+
+  _name(id: number, path: string) {
+    self._send(
+      Writer()
+          .byte(_sftp.NAME)
+          .uint32(id)
+          .uint32(1)
+          .string(path)
+          .string(path)
+          .uint32(0)
+          .to_bytes(),
+    )
+  }
+
+  # -- requests ---------------------------------------------------------------------
+
+  _answer(packet: bytes) {
+    var type = packet[0]
+    var reader = Reader(packet, 1)
+
+    if type == _sftp.INIT {
+      if self._started {
+        raise RemoteError('a second INIT', nil)
+      }
+
+      self._started = true
+
+      var reply = Writer().byte(_sftp.VERSION).uint32(3)
+
+      for extension in _EXTENSIONS {
+        reply.string(extension[0]).string(extension[1])
+      }
+
+      self._send(reply.to_bytes())
+
+      return
+    }
+
+    if !self._started {
+      raise RemoteError('a request before INIT', nil)
+    }
+
+    if packet.length() < 5 {
+      raise RemoteError('a request without an id', nil)
+    }
+
+    var id = reader.uint32()
+
+    catch {
+      self._dispatch(type, id, reader)
+    } as error {
+      if instance_of(error, FtpError) {
+        self._status(id, _sftp.status_for(error), error.message)
+      } else if instance_of(error, ssh_errors.ProtocolError) {
+        # A request whose fields ran past its end.
+        self._status(id, _sftp.BAD_MESSAGE, 'Bad message')
+      } else if instance_of(error, ssh_errors.SshError) {
+        # The channel or the connection has gone.
+        raise error
+      } else {
+        self._server.report(error, self._session)
+        self._status(id, _sftp.FAILURE, 'Failure')
+      }
+    }
+  }
+
+  _dispatch(type: number, id: number, reader) {
+    if type == _sftp.READ {
+      self._read(id, reader)
+    } else if type == _sftp.WRITE {
+      self._write(id, reader)
+    } else if type == _sftp.OPEN {
+      self._open(id, reader)
+    } else if type == _sftp.CLOSE {
+      var key = reader.text()
+      var handle = self._handle(key)
+
+      self._handles.remove(key)
+      self._close_handle(handle, true)
+      self._ok(id)
+    } else if type == _sftp.STAT or type == _sftp.LSTAT {
+      self._allow('list')
+
+      var entry = self._files.stat(
+        self._path(reader.text()),
+        type == _sftp.STAT,
+      )
+
+      self._send(
+        Writer()
+            .byte(_sftp.ATTRS)
+            .uint32(id)
+            .raw(_sftp.entry_attrs(entry))
+            .to_bytes(),
+      )
+    } else if type == _sftp.FSTAT {
+      var handle = self._handle(reader.text())
+      var entry = self._files.stat(handle.path, true)
+
+      self._send(
+        Writer()
+            .byte(_sftp.ATTRS)
+            .uint32(id)
+            .raw(_sftp.entry_attrs(entry))
+            .to_bytes(),
+      )
+    } else if type == _sftp.SETSTAT {
+      self._set_attrs(self._path(reader.text()), reader, true)
+      self._ok(id)
+    } else if type == _sftp.FSETSTAT {
+      var handle = self._handle(reader.text())
+
+      # Whatever was written through the handle goes first.
+      self._release(handle)
+      self._set_attrs(handle.path, reader, true)
+      self._ok(id)
+    } else if type == _sftp.OPENDIR {
+      self._allow('list')
+
+      var path = self._path(reader.text())
+      var handle = _Handle(path, 'dir')
+
+      handle.entries = self._files.list(path)
+      self._send(
+        Writer()
+            .byte(_sftp.HANDLE)
+            .uint32(id)
+            .string(self._register(handle))
+            .to_bytes(),
+      )
+    } else if type == _sftp.READDIR {
+      self._read_dir(id, self._handle(reader.text()))
+    } else if type == _sftp.REMOVE {
+      self._allow('delete')
+
+      var path = self._path(reader.text())
+
+      self._files.remove(path)
+      self._server.changed(self._session, 'delete', path, nil)
+      self._ok(id)
+    } else if type == _sftp.MKDIR {
+      self._allow('mkdir')
+
+      var path = self._path(reader.text())
+      var attrs = _sftp.read_attrs(reader, 3, '')
+
+      self._files.mkdir(path, attrs.permissions)
+      self._server.changed(self._session, 'mkdir', path, nil)
+      self._ok(id)
+    } else if type == _sftp.RMDIR {
+      self._allow('rmdir')
+
+      var path = self._path(reader.text())
+
+      self._files.rmdir(path)
+      self._server.changed(self._session, 'rmdir', path, nil)
+      self._ok(id)
+    } else if type == _sftp.REALPATH {
+      self._name(id, self._path(reader.text()))
+    } else if type == _sftp.RENAME {
+      self._rename(id, reader, false)
+    } else if type == _sftp.READLINK {
+      self._allow('list')
+      self._name(id, self._files.readlink(self._path(reader.text())))
+    } else if type == _sftp.SYMLINK {
+      # OpenSSH sends the target first, the reverse of the draft, and
+      # every client since has followed it.
+      var target = reader.text()
+      var link = self._path(reader.text())
+
+      self._allow('link')
+      self._files.symlink(target, link)
+      self._server.changed(self._session, 'link', link, nil)
+      self._ok(id)
+    } else if type == _sftp.EXTENDED {
+      self._extended(id, reader.text(), reader)
+    } else {
+      self._status(id, _sftp.OP_UNSUPPORTED, 'Operation unsupported')
+    }
+  }
+
+  _path(path: string) {
+    return self._session.resolve(path)
+  }
+
+  _allow(action: string) {
+    if !self._session.permissions.allows(action) {
+      raise PermissionDenied('Permission denied', nil)
+    }
+  }
+
+  _register(handle) {
+    if self._handles.length() >= self._server.max_handles {
+      raise RemoteError('too many open handles', nil)
+    }
+
+    var key = '${self._next_handle}'
+
+    self._next_handle++
+    self._handles[key] = handle
+
+    return key
+  }
+
+  _handle(key: string) {
+    var handle = self._handles.get(key, nil)
+
+    if handle == nil {
+      raise RemoteError('invalid handle', nil)
+    }
+
+    return handle
+  }
+
+  _file_handle(key: string) {
+    var handle = self._handle(key)
+
+    if handle.kind != 'file' {
+      raise RemoteError('the handle is a directory\'s', nil)
+    }
+
+    return handle
+  }
+
+  _stat_or_nil(path: string) {
+    catch {
+      return self._files.stat(path, true)
+    } as error {
+      if instance_of(error, NotFound) {
+        return nil
+      }
+
+      raise error
+    }
+  }
+
+  # -- files ------------------------------------------------------------------------
+
+  _open(id: number, reader) {
+    var path = self._path(reader.text())
+    var flags = reader.uint32()
+    var attrs = _sftp.read_attrs(reader, 3, '')
+    var writing = flags & (_sftp.OPEN_WRITE | _sftp.OPEN_APPEND) != 0
+    var reading = flags & _sftp.OPEN_READ != 0 or !writing
+    var existing = self._stat_or_nil(path)
+    var handle = _Handle(path, 'file')
+
+    if existing != nil and existing.is_dir() {
+      raise PermissionDenied('${path} is a directory', { path })
+    }
+
+    if reading {
+      self._allow('read')
+    }
+
+    if writing {
+      var create = flags & _sftp.OPEN_CREATE != 0
+      var truncate = flags & _sftp.OPEN_TRUNCATE != 0
+      var exclusive = create and flags & _sftp.OPEN_EXCLUSIVE != 0
+
+      handle.append = flags & _sftp.OPEN_APPEND != 0
+
+      if existing == nil {
+        if !create {
+          raise NotFound('${path} does not exist', { path })
+        }
+
+        self._allow('write')
+      } else if exclusive {
+        raise AlreadyExists('${path} already exists', { path })
+      } else if truncate {
+        self._allow('write')
+
+        # Without the right to delete, an upload may not replace a file.
+        self._allow('delete')
+      } else {
+        # Writing into a file that is there, as resuming an upload does.
+        self._allow('append')
+      }
+
+      handle.stream = self._files.open_write(path, {
+        truncate: existing == nil or truncate,
+        exclusive,
+        append: handle.append,
+      })
+      handle.mode = 'write'
+      handle.writing = true
+
+      if existing == nil and attrs.permissions != nil {
+        catch {
+          self._files.chmod(path, attrs.permissions & 0c777)
+        } as error {
+          # Storage without permission bits keeps its own.
+        }
+      }
+    } else {
+      handle.stream = self._files.open_read(path, 0)
+      handle.mode = 'read'
+    }
+
+    handle.reading = reading
+
+    catch {
+      var key = self._register(handle)
+
+      self._send(Writer().byte(_sftp.HANDLE).uint32(id).string(key).to_bytes())
+    } as error {
+      self._release(handle)
+      raise error
+    }
+  }
+
+  # Puts the handle's file where a request wants it. Reads and writes
+  # usually follow on from the last, and the file is only reopened when
+  # one doesn't.
+  _seek(handle, mode: string, offset: number) {
+    if handle.stream != nil and
+        handle.mode == mode and
+        (handle.position == offset or (mode == 'write' and handle.append)) {
+      return handle.stream
+    }
+
+    self._release(handle)
+
+    if mode == 'read' {
+      handle.stream = self._files.open_read(handle.path, offset)
+    } else if handle.append {
+      handle.stream = self._files.open_write(handle.path, { append: true })
+    } else {
+      handle.stream = self._files.open_write(handle.path, {
+        offset,
+        truncate: false,
+      })
+    }
+
+    handle.mode = mode
+    handle.position = offset
+
+    return handle.stream
+  }
+
+  _release(handle) {
+    if handle.stream != nil {
+      var stream = handle.stream
+
+      handle.stream = nil
+      handle.mode = nil
+      stream.close()
+    }
+  }
+
+  _close_handle(handle, completed: bool) {
+    catch {
+      self._release(handle)
+    } as error {
+      if completed {
+        raise error
+      }
+    }
+
+    if handle.kind != 'file' {
+      return
+    }
+
+    if handle.writing {
+      self._server.record(self._session, handle, 'upload', completed)
+    }
+
+    if handle.reading and (!handle.writing or handle.read_bytes > 0) {
+      self._server.record(self._session, handle, 'download', completed)
+    }
+  }
+
+  _read(id: number, reader) {
+    var handle = self._file_handle(reader.text())
+    var offset = reader.uint64()
+    var length = reader.uint32()
+
+    if !handle.reading {
+      raise PermissionDenied('the file was not opened for reading', {
+        path: handle.path,
+      })
+    }
+
+    var data = self
+        ._seek(handle, 'read', offset)
+        .gets(length > _MAX_DATA ? _MAX_DATA : length)
+
+    if data == nil or data.is_empty() {
+      self._status(id, _sftp.EOF, 'End of file')
+
+      return
+    }
+
+    handle.position += data.length()
+    handle.read_bytes += data.length()
+    self._send(Writer().byte(_sftp.DATA).uint32(id).string(data).to_bytes())
+  }
+
+  _write(id: number, reader) {
+    var handle = self._file_handle(reader.text())
+    var offset = reader.uint64()
+    var data = reader.string()
+
+    if !handle.writing {
+      raise PermissionDenied('the file was not opened for writing', {
+        path: handle.path,
+      })
+    }
+
+    var limit = self._server.max_upload
+
+    if limit != nil and offset + data.length() > limit {
+      raise QuotaExceeded('the upload is larger than the server allows', {
+        path: handle.path,
+      })
+    }
+
+    self._seek(handle, 'write', offset).puts(data)
+    handle.position += data.length()
+    handle.written_bytes += data.length()
+    self._ok(id)
+  }
+
+  _read_dir(id: number, handle) {
+    if handle.kind != 'dir' {
+      raise RemoteError('the handle is a file\'s', nil)
+    }
+
+    if handle.next >= handle.entries.length() {
+      self._status(id, _sftp.EOF, 'End of directory')
+
+      return
+    }
+
+    var now = time()
+    var stop = handle.next + _BATCH > handle.entries.length()
+        ? handle.entries.length()
+        : handle.next + _BATCH
+    var reply = Writer().byte(_sftp.NAME).uint32(id).uint32(stop - handle.next)
+
+    iter var index = handle.next; index < stop; index++ {
+      var entry = handle.entries[index]
+
+      reply
+          .string(entry.name)
+          .string(listing.format_line(entry, now))
+          .raw(_sftp.entry_attrs(entry))
+    }
+
+    handle.next = stop
+    self._send(reply.to_bytes())
+  }
+
+  _set_attrs(path: string, reader, follow: bool) {
+    var attrs = _sftp.read_attrs(reader, 3, '')
+
+    if attrs.size != nil {
+      self._allow('write')
+      self._files.truncate(path, attrs.size)
+      self._server.changed(self._session, 'truncate', path, nil)
+    }
+
+    if attrs.owner != nil {
+      self._allow('chmod')
+      self._files.chown(path, attrs.owner.to_number(), attrs.group.to_number())
+      self._server.changed(self._session, 'chmod', path, nil)
+    }
+
+    if attrs.permissions != nil {
+      self._allow('chmod')
+      self._files.chmod(path, attrs.permissions)
+      self._server.changed(self._session, 'chmod', path, nil)
+    }
+
+    if attrs.modified != nil {
+      self._allow('set_times')
+      self._files.set_times(path, attrs.accessed, attrs.modified, follow)
+      self._server.changed(self._session, 'set_times', path, nil)
+    }
+  }
+
+  _rename(id: number, reader, overwrite: bool) {
+    self._allow('rename')
+
+    var from = self._path(reader.text())
+    var to = self._path(reader.text())
+
+    self._files.rename(from, to, overwrite)
+    self._server.changed(self._session, 'rename', from, to)
+    self._ok(id)
+  }
+
+  # -- extensions -------------------------------------------------------------------
+
+  _reply(id: number, body: bytes) {
+    self._send(
+      Writer().byte(_sftp.EXTENDED_REPLY).uint32(id).raw(body).to_bytes(),
+    )
+  }
+
+  _extended(id: number, name: string, reader) {
+    if name == 'posix-rename@openssh.com' {
+      self._rename(id, reader, true)
+    } else if name == 'statvfs@openssh.com' {
+      self._statvfs(id, self._path(reader.text()))
+    } else if name == 'fstatvfs@openssh.com' {
+      self._statvfs(id, self._handle(reader.text()).path)
+    } else if name == 'hardlink@openssh.com' {
+      self._allow('link')
+
+      var existing = self._path(reader.text())
+      var link = self._path(reader.text())
+
+      self._files.link(existing, link)
+      self._server.changed(self._session, 'link', link, nil)
+      self._ok(id)
+    } else if name == 'fsync@openssh.com' {
+      var handle = self._file_handle(reader.text())
+
+      self._release(handle)
+      self._files.sync(handle.path)
+      self._ok(id)
+    } else if name == 'lsetstat@openssh.com' {
+      self._set_attrs(self._path(reader.text()), reader, false)
+      self._ok(id)
+    } else if name == 'limits@openssh.com' {
+      self._reply(
+        id,
+        Writer()
+            .uint64(_MAX_PACKET)
+            .uint64(_MAX_DATA)
+            .uint64(_MAX_DATA)
+            .uint64(self._server.max_handles)
+            .to_bytes(),
+      )
+    } else if name == 'expand-path@openssh.com' {
+      self._name(id, self._expand(reader.text()))
+    } else if name == 'home-directory' {
+      var username = reader.text()
+
+      if username != '' and username != self._session.username {
+        raise NotFound('no home directory for ${username}', nil)
+      }
+
+      self._name(id, self._session.home)
+    } else if name == 'copy-data' {
+      self._copy(id, reader)
+    } else if name == 'check-file-name' {
+      self._allow('read')
+      self._check_file(id, self._path(reader.text()), reader)
+    } else if name == 'check-file-handle' {
+      var handle = self._file_handle(reader.text())
+
+      if !handle.reading {
+        raise PermissionDenied('the file was not opened for reading', {
+          path: handle.path,
+        })
+      }
+
+      self._check_file(id, handle.path, reader)
+    } else {
+      self._status(id, _sftp.OP_UNSUPPORTED, 'Unsupported extension ${name}')
+    }
+  }
+
+  _statvfs(id: number, path: string) {
+    var space = self._files.space(path)
+    var unit = 4096
+    var read_only = !self._session.permissions.allows('write') and
+        !self._session.permissions.allows('append')
+
+    self._reply(
+      id,
+      Writer()
+          .uint64(unit)
+          .uint64(unit)
+          .uint64(space.total // unit)
+          .uint64(space.free // unit)
+          .uint64(space.available // unit)
+          .uint64(0)
+          .uint64(0)
+          .uint64(0)
+          .uint64(0)
+          .uint64(read_only ? 1 : 0)
+          .uint64(255)
+          .to_bytes(),
+    )
+  }
+
+  # `~` and `~/rest` start from the account's home, as a shell has it.
+  _expand(path: string) {
+    if path == '~' or path == '~${self._session.username}' {
+      return self._session.home
+    }
+
+    if path.starts_with('~/') {
+      return normalize(path[2, path.length()], self._session.home)
+    }
+
+    var own = '~${self._session.username}/'
+
+    if path.starts_with(own) {
+      return normalize(path[own.length(), path.length()], self._session.home)
+    }
+
+    if path.starts_with('~') {
+      raise NotFound('no such user in ${path}', { path })
+    }
+
+    return self._path(path)
+  }
+
+  _copy(id: number, reader) {
+    var source = self._file_handle(reader.text())
+    var offset = reader.uint64()
+    var length = reader.uint64()
+    var target = self._file_handle(reader.text())
+    var position = reader.uint64()
+
+    if !source.reading or !target.writing {
+      raise PermissionDenied(
+        'copy-data reads from a file opened for reading into one opened for writing',
+        nil,
+      )
+    }
+
+    if source == target {
+      raise RemoteError('copy-data needs two different handles', nil)
+    }
+
+    var remaining = length == 0 ? -1 : length
+    var limit = self._server.max_upload
+
+    while remaining != 0 {
+      var piece = self
+          ._seek(source, 'read', offset)
+          .gets(remaining < 0 or remaining > _CHUNK ? _CHUNK : remaining)
+
+      if piece == nil or piece.is_empty() {
+        break
+      }
+
+      if limit != nil and position + piece.length() > limit {
+        raise QuotaExceeded('the upload is larger than the server allows', {
+          path: target.path,
+        })
+      }
+
+      self._seek(target, 'write', position).puts(piece)
+      source.position += piece.length()
+      source.read_bytes += piece.length()
+      target.position += piece.length()
+      target.written_bytes += piece.length()
+      offset += piece.length()
+      position += piece.length()
+
+      if remaining > 0 {
+        remaining -= piece.length()
+      }
+    }
+
+    self._ok(id)
+  }
+
+  # The `check-file` extension: one digest of the range asked for, or
+  # one for each block of it, in the first algorithm both sides know.
+  _check_file(id: number, path: string, reader) {
+    var asked = reader.text().lower().split(',').map(@(name) => name.trim())
+    var start = reader.uint64()
+    var length = reader.uint64()
+    var block = reader.uint32()
+    var algorithm = nil
+
+    for name in asked {
+      if _CHECKSUMS.contains(name) {
+        algorithm = name
+        break
+      }
+    }
+
+    if algorithm == nil {
+      raise NotSupported('none of ${', '.join(asked)} is supported', { path })
+    }
+
+    if block != 0 and block < 256 {
+      raise RemoteError('a block size under 256 bytes', { path })
+    }
+
+    var entry = self._files.stat(path, true)
+
+    if !entry.is_file() {
+      raise PermissionDenied('${path} is not a file', { path })
+    }
+
+    var stop = length == 0 ? entry.size : start + length
+
+    if stop > entry.size {
+      stop = entry.size
+    }
+
+    var digests = bytes(0)
+    var source = self._files.open_read(path, start)
+
+    catch {
+      var at = start
+
+      while at < stop or (at == stop and digests.is_empty()) {
+        var end = block == 0 or at + block > stop ? stop : at + block
+
+        digests.extend(_digest(source, algorithm, end - at))
+        at = end
+
+        if at == stop {
+          break
+        }
+      }
+    } as error {
+      source.close()
+      raise error
+    }
+
+    source.close()
+    self._reply(id, Writer().string(algorithm).raw(digests).to_bytes())
+  }
+}
+
+# The digest of the next `count` bytes of an open file, as raw bytes.
+def _digest(source, algorithm: string, count: number) {
+  var crc = algorithm == 'crc32'
+  var hasher = crc ? nil : hash.Hasher(algorithm)
+  var running = 0
+  var remaining = count
+
+  while remaining > 0 {
+    var piece = source.gets(remaining > _CHUNK ? _CHUNK : remaining)
+
+    if piece == nil or piece.is_empty() {
+      break
+    }
+
+    if crc {
+      running = checksum.crc32(piece, running)
+    } else {
+      hasher.update(piece)
+    }
+
+    remaining -= piece.length()
+  }
+
+  return crc ? struct.pack('N', running) : hasher.digest(true)
+}

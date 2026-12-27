@@ -108,6 +108,28 @@
  * in a module of its own. The isolate then finds it by name and
  * resolves its imports itself.
  *
+ * ### Large uploads and downloads
+ *
+ * `HttpServer.transfer()` registers a route whose handler reads the body
+ * as it arrives, however large it is. Under `serve()`, it runs in an
+ * isolate of its own, so a slow transfer does not hold up other requests:
+ *
+ * ```zuri
+ * server.transfer('PUT', '/backups', @(request, response) {
+ *   var target = file('backup.tar', 'wb')
+ *   var piece = request.body_reader.read()
+ *
+ *   target.open()
+ *
+ *   while !piece.is_empty() {
+ *     target.write(piece)
+ *     piece = request.body_reader.read()
+ *   }
+ *
+ *   target.close()
+ * })
+ * ```
+ *
  * ### What the module handles for you
  *
  * Requests are parsed strictly. A header name with whitespace before
@@ -145,6 +167,23 @@
  * a database with `http.session.sql`, or anywhere else a `SessionStore`
  * can reach.
  *
+ * ### Cross-site request forgery
+ *
+ * `http.csrf` refuses a request that changes something when a browser
+ * says it came from another site, and can also require a token from
+ * the session in every form:
+ *
+ * ```zuri
+ * server.use(http.csrf())
+ * ```
+ *
+ * ### OAuth 2.0
+ *
+ * `http.oauth2`, which is a separate import, signs visitors in through
+ * a provider with OAuth 2.0 and OpenID Connect, calls APIs with their
+ * tokens or the application's own, and checks the tokens an API
+ * receives.
+ *
  * @copyright 2026, Richard Ore and Zuri contributors
  */
 
@@ -166,6 +205,7 @@ import @.server { HttpServer }
 import @.client { HttpClient }
 import @.middleware
 import @.session
+import @.csrf
 import @.proxy { LoadBalancer, ReverseProxy }
 import @.sse
 import @.websocket { WebSocket }

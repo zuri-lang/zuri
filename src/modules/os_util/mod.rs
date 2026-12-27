@@ -6,6 +6,7 @@
 //! trapping OS signals for graceful shutdown, and `watch` delivers
 //! filesystem events.
 
+pub mod files;
 pub mod process;
 pub mod signal;
 pub mod sysinfo;
