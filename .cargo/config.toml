@@ -12,6 +12,12 @@ rustflags = ["-C", "target-feature=-crt-static"]
 [target.aarch64-unknown-linux-musl]
 rustflags = ["-C", "target-feature=-crt-static"]
 
+# PCRE2 is built from the source in pcre2-sys. Without this, the build links
+# to the PCRE2 that pkg-config finds, such as Homebrew's, and the program
+# only starts on machines that have the same library.
+[env]
+PCRE2_SYS_STATIC = "1"
+
 # Documentation. See docs/README.md, or `cargo docs help`.
 #
 # Each builds `zuri` and runs docs/tools/site.zu with it, from the

@@ -171,6 +171,22 @@ jobs:
           echo "echo 'ran'" > "${RUNNER_TEMP}/check.zu"
           test "$("${zuri}" run "${RUNNER_TEMP}/check.zu")" = ran
 
+      # The runner has Homebrew, so a program that needs one of its
+      # libraries starts here but not on a Mac without them.
+      - name: Check the libraries on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          libraries="$(otool -L "target/${{ matrix.target }}/production/zuri" | awk 'NR > 1 { print $1 }')"
+          echo "${libraries}"
+
+          if echo "${libraries}" | grep -vE '^(/usr/lib|/System/Library)/'; then
+            echo "::error::zuri needs libraries that macOS doesn't have"
+            exit 1
+          fi
+
       # The binary alone is not a working install: at startup it looks
       # for `libs` beside itself (or at $ZURI_ROOT), and without it no
       # `import` resolves; `cmds` holds the commands it ships, such as
