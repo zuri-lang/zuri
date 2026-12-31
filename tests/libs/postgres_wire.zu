@@ -11,6 +11,7 @@ import sql.postgres { DRIVER }
 import sql.postgres.auth
 import sql.postgres.errors as pg_errors
 import sql.postgres.messages { Writer, Reader, read_cstring, PROTOCOL_VERSION }
+import sql.postgres.protocol { Protocol }
 import sql.postgres.results { affected_rows, describe_columns, type_name_of }
 import sql.postgres.types { * }
 import sql.errors { * }
@@ -418,6 +419,80 @@ class OneRead {
   }
 }
 
+# A stream that answers each read with the next of `replies`, and raises an
+# error for nil, as a read that takes too long does.
+class SlowStream {
+  var _replies
+
+  @new(replies) {
+    self._replies = replies
+  }
+
+  read(length) {
+    var reply = self._replies.remove_at(0)
+
+    if reply == nil {
+      raise Error('timed out')
+    }
+
+    return reply
+  }
+
+  write_all(data) {}
+
+  close() {}
+}
+
+def test_unread_answers() {
+  var done = Writer().cstring('SELECT 0').frame('C') +
+      Writer().byte(73).frame('Z')
+  var protocol = Protocol(SlowStream([done, nil, done]), TypeRegistry())
+
+  assert protocol.simple_query('select 1').length() == 1
+  assert !protocol.is_closed()
+
+  # The answer to the second query is still on its way, so the next query
+  # would read it as its own.
+  var failed = nil
+
+  catch {
+    protocol.simple_query('select 2')
+  } as error {
+    failed = error
+  }
+
+  assert instance_of(failed, ConnectionError)
+  assert protocol.is_closed()
+
+  # An error from the server is a complete answer.
+  var refused = Protocol(
+    SlowStream([
+      Writer()
+              .byte('C'.ord())
+              .cstring('42601')
+              .byte('M'.ord())
+              .cstring('syntax error')
+              .byte(0)
+              .frame('E') +
+          Writer().byte(73).frame('Z'),
+    ]),
+    TypeRegistry(),
+  )
+
+  failed = nil
+
+  catch {
+    refused.simple_query('selec')
+  } as error {
+    failed = error
+  }
+
+  assert failed != nil
+  assert !refused.is_closed()
+
+  echo 'test_unread_answers passed'
+}
+
 def test_md5() {
   # The salt is four random bytes and rarely valid text.
   assert auth.md5_response(
@@ -588,6 +663,7 @@ test_unknown_types()
 test_temporal()
 test_error_classes()
 test_framing()
+test_unread_answers()
 test_md5()
 test_command_tags()
 test_scram()

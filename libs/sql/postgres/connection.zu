@@ -327,7 +327,7 @@ class PostgresConnection < DriverConnection {
    * @returns bool
    */
   ping() {
-    if self._closed {
+    if self.is_closed() {
       return false
     }
 

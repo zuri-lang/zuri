@@ -286,7 +286,7 @@ class MySqlConnection < DriverConnection {
   }
 
   ping() {
-    if self._closed {
+    if self.is_closed() {
       return false
     }
 
