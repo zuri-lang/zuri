@@ -37,9 +37,8 @@ var SCRAM_SHA_256 = 'SCRAM-SHA-256'
  */
 def md5_response(user: string, password: string, salt) {
   var inner = hash.md5(password + user, false)
-  var salted = inner + salt.to_string()
 
-  return 'md5' + hash.md5(salted, false)
+  return 'md5' + hash.md5(inner.to_bytes() + salt, false)
 }
 
 /**

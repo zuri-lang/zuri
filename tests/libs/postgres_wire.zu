@@ -418,6 +418,18 @@ class OneRead {
   }
 }
 
+def test_md5() {
+  # The salt is four random bytes and rarely valid text.
+  assert auth.md5_response(
+        'alice',
+        'secret',
+        bytes([0xff, 0x00, 0x9c, 0x80]),
+      ) ==
+      'md580544942d954d7cda654c03612ebb0c6'
+
+  echo 'test_md5 passed'
+}
+
 def test_command_tags() {
   # The last field is the row count, whatever came before it.
   assert affected_rows('INSERT 0 3') == 3
@@ -576,6 +588,7 @@ test_unknown_types()
 test_temporal()
 test_error_classes()
 test_framing()
+test_md5()
 test_command_tags()
 test_scram()
 test_nonce()
