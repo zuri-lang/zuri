@@ -1,6 +1,6 @@
 [package]
 name = "zuri"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 
 # Repository chores that are not a build, kept out of the runtime crate
@@ -309,8 +309,8 @@ chrono = "0.4.45"
 toml = "1.1.2"
 
 [package.metadata.zuri]
-version = "0.1.2"
-vm_version = "0.1.2"
+version = "0.1.3"
+vm_version = "0.1.3"
 history_size = 1000
 
 [profile.release]
