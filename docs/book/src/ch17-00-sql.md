@@ -177,6 +177,16 @@ merged with, and override, the values in the string:
 sql.open('sqlite://./app.db', { journal_mode: 'wal' })
 ```
 
+On PostgreSQL and MySQL, `timeout` sets how many milliseconds to wait for the
+server, both to connect and for each read. The default is 30000. A query that
+waits longer raises a `ConnectionError` and closes the connection, because the
+late answer would otherwise be taken for the answer to the next query. A pool
+replaces a connection that closed this way.
+
+```zuri,ignore
+sql.open('postgres://localhost/app', { timeout: 120000 })
+```
+
 Close a connection when you're done with it. A `catch` block makes sure that
 happens, even if the code in between raises an error:
 

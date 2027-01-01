@@ -130,6 +130,11 @@ class Protocol {
   var _version = ''
   var _flavor = 'mysql'
   var _closed = false
+
+  # Whether an answer from the server is still unread. It stays set when
+  # a command fails before the end of its answer, and the next command
+  # would then read the rest of that answer as its own.
+  var _is_waiting = false
   var _private = false
   var _local_infile = false
 
@@ -209,12 +214,13 @@ class Protocol {
   }
 
   /**
-   * Whether the connection is closed.
+   * Whether the connection is closed, or lost its place in the answers
+   * of the server because a command failed halfway.
    *
    * @returns bool
    */
   is_closed() {
-    return self._closed
+    return self._closed or self._is_waiting
   }
 
   /**
@@ -285,6 +291,10 @@ class Protocol {
    */
   send_command(command: number, payload) {
     self._require_open()
+
+    # These two are the only commands without an answer.
+    self._is_waiting = command != COMMANDS.STMT_CLOSE and
+        command != COMMANDS.QUIT
     self._stream.reset_sequence()
 
     var writer = Writer()
@@ -324,6 +334,7 @@ class Protocol {
     if first == 0x00 {
       var result = self._read_ok(self._cursor.reset(packet).skip(1))
       self._drain(binary)
+      self._is_waiting = false
 
       return result
     }
@@ -347,6 +358,7 @@ class Protocol {
     }
 
     self._drain(binary)
+    self._is_waiting = false
 
     return { kind: 'rows', columns, rows }
   }
@@ -497,6 +509,7 @@ class Protocol {
         : []
 
     self._known.set(id, known)
+    self._is_waiting = false
 
     return { id, parameters, columns, parameter_count }
   }
@@ -530,19 +543,25 @@ class Protocol {
     var first = packet.length() > 0 ? packet[0] : 0
 
     if first == 0x00 {
-      return self._read_ok(self._cursor.reset(packet).skip(1))
+      var result = self._read_ok(self._cursor.reset(packet).skip(1))
+      self._is_waiting = false
+
+      return result
     }
 
     var count = self._cursor.reset(packet).lenenc_int()
+    var columns = nil
 
     if self._metadata_follows(self._cursor) {
-      return { kind: 'cursor', columns: self.read_columns(count, true, known) }
+      columns = self.read_columns(count, true, known)
+    } else {
+      # Without the definitions, the packet that says the cursor is open
+      # still closes the metadata.
+      columns = self._cached_columns(known, count)
+      self._read_trailer(self._read(nil))
     }
 
-    # Without the definitions, the packet that says the cursor is open
-    # still closes the metadata.
-    var columns = self._cached_columns(known, count)
-    self._read_trailer(self._read(nil))
+    self._is_waiting = false
 
     return { kind: 'cursor', columns }
   }
@@ -574,6 +593,7 @@ class Protocol {
 
       if _is_trailer(first, packet) {
         self._read_trailer(packet)
+        self._is_waiting = false
 
         return { rows, done: (self._status & STATUS.LAST_ROW_SENT) != 0 }
       }
@@ -1276,8 +1296,6 @@ class Protocol {
   }
 
   _read(sql) {
-    self._require_open()
-
     var packet = self._stream.read_packet()
 
     if packet.length() > 0 and packet[0] == 0xff {
@@ -1287,7 +1305,10 @@ class Protocol {
     return packet
   }
 
+  # An error ends the answer to a command.
   _raise(packet, sql) {
+    self._is_waiting = false
+
     var cursor = Cursor(packet).skip(1)
     var code = cursor.int2()
     var sqlstate = nil
@@ -1303,7 +1324,7 @@ class Protocol {
   }
 
   _require_open() {
-    if self._closed {
+    if self.is_closed() {
       raise ConnectionError('this connection has been closed', {
         driver: 'mysql',
       })

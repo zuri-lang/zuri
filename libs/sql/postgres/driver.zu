@@ -252,7 +252,7 @@ class PostgresDriver < Driver {
     var stream = tcp.TcpStream()
 
     catch {
-      stream.connect(tcp.resolve(address)[0], options.timeout)
+      stream.connect(address, options.timeout)
       stream.set_read_timeout(options.timeout)
       stream.set_write_timeout(options.timeout)
 

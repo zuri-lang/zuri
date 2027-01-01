@@ -108,6 +108,11 @@ class Protocol {
   var _status = 'I'
   var _closed = false
 
+  # Whether an answer from the server is still unread. It stays set when
+  # a request fails before ReadyForQuery, and the next request would
+  # then read the rest of that answer as its own.
+  var _is_waiting = false
+
   /**
    * @param TcpStream|TlsStream stream An already-connected stream.
    * @param TypeRegistry registry
@@ -149,12 +154,13 @@ class Protocol {
   }
 
   /**
-   * Whether the connection has been closed.
+   * Whether the connection has been closed, or lost its place in the
+   * answers of the server because a request failed halfway.
    *
    * @returns bool
    */
   is_closed() {
-    return self._closed
+    return self._closed or self._is_waiting
   }
 
   /**
@@ -243,7 +249,7 @@ class Protocol {
       }
 
       if message.tag == READY_FOR_QUERY {
-        self._status = message.payload[0].chr()
+        self._ready(message.payload[0])
         break
       }
     }
@@ -309,7 +315,7 @@ class Protocol {
       }
 
       if message.tag == READY_FOR_QUERY {
-        self._status = message.payload[0].chr()
+        self._ready(message.payload[0])
         break
       }
     }
@@ -623,7 +629,7 @@ class Protocol {
       }
 
       if kind == _READY_FOR_QUERY {
-        self._status = reader.buffer[reader.start].chr()
+        self._ready(reader.buffer[reader.start])
         break
       }
 
@@ -665,6 +671,10 @@ class Protocol {
   }
 
   _close(kind, name) {
+    if self.is_closed() {
+      return
+    }
+
     var close = Writer()
     close.byte(kind.ord())
     close.cstring(name)
@@ -683,7 +693,7 @@ class Protocol {
       }
 
       if message.tag == READY_FOR_QUERY {
-        self._status = message.payload[0].chr()
+        self._ready(message.payload[0])
         break
       }
     }
@@ -779,6 +789,12 @@ class Protocol {
     return fields
   }
 
+  # Takes in the status that ends the answer to a request.
+  _ready(status) {
+    self._status = status.chr()
+    self._is_waiting = false
+  }
+
   # Sends bytes, turning a broken pipe into something that names the
   # connection rather than the socket.
   _send(payload) {
@@ -787,6 +803,8 @@ class Protocol {
         driver: 'postgres',
       })
     }
+
+    self._is_waiting = true
 
     catch {
       self._stream.write_all(payload)
@@ -867,7 +885,7 @@ class Protocol {
       }
 
       if message.tag == READY_FOR_QUERY {
-        self._status = message.payload[0].chr()
+        self._ready(message.payload[0])
         return
       }
 
